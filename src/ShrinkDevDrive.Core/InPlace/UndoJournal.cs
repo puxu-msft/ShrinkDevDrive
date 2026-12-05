@@ -27,6 +27,9 @@ public sealed class UndoJournal : IDisposable
     private static ReadOnlySpan<byte> MagicV1 => "SDDUNDO1"u8;
     private static ReadOnlySpan<byte> MagicV2 => "SDDUNDO2"u8;
 
+    private const int JournalBufferSizeBytes = 1024 * 1024; // 1 MiB sequential buffer with explicit WAL Flush() barriers
+    private const int RollbackCopyBufferSizeBytes = 8 * 1024 * 1024; // 8 MiB rollback replay buffer
+
     private readonly string _journalPath;
     private readonly FileStream _stream;
     private bool _disposed;
@@ -36,6 +39,7 @@ public sealed class UndoJournal : IDisposable
     public ulong OriginalFileLength { get; }
     public DateTimeOffset CreatedUtc { get; }
     public int EntryCount { get; private set; }
+    public ulong CurrentJournalSizeBytes => _disposed ? 0UL : (ulong)_stream.Length;
 
     private UndoJournal(
         string journalPath,
@@ -70,7 +74,7 @@ public sealed class UndoJournal : IDisposable
         var createdUtc = DateTimeOffset.UtcNow;
         var pathBytes = normalizedTarget is not null ? Encoding.UTF8.GetBytes(normalizedTarget) : [];
 
-        var stream = new FileStream(fullPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
+        var stream = new FileStream(fullPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.SequentialScan);
         try
         {
             var headerLen = 28 + pathBytes.Length + 4;
@@ -141,7 +145,7 @@ public sealed class UndoJournal : IDisposable
 
         try
         {
-            using var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, JournalBufferSizeBytes, FileOptions.SequentialScan);
             var (origLen, targetPath, createdUtc, headerValid) = ReadHeader(jfs);
             if (!headerValid)
             {
@@ -150,7 +154,7 @@ public sealed class UndoJournal : IDisposable
 
             var validEntries = 0;
             Span<byte> prefix = stackalloc byte[16];
-            var buf = new byte[65536];
+            var buf = new byte[1024 * 1024];
             while (jfs.Length - jfs.Position >= 16)
             {
                 ReadExact(jfs, prefix);
@@ -218,7 +222,7 @@ public sealed class UndoJournal : IDisposable
         ulong originalLength;
         string? headerTargetPath;
 
-        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read, JournalBufferSizeBytes, FileOptions.SequentialScan))
         {
             var (origLen, hdrTarget, _, headerValid) = ReadHeader(jfs);
             if (!headerValid)
@@ -230,7 +234,7 @@ public sealed class UndoJournal : IDisposable
             headerTargetPath = hdrTarget;
 
             Span<byte> prefix = stackalloc byte[16];
-            var crcBuf = new byte[65536];
+            var crcBuf = new byte[1024 * 1024];
             while (jfs.Position < jfs.Length)
             {
                 if (jfs.Length - jfs.Position < 16)
@@ -274,10 +278,10 @@ public sealed class UndoJournal : IDisposable
                 : InferTargetPathFromJournalName(fullJournalPath)
                     ?? throw new InvalidOperationException($"Cannot determine target VHDX path for undo journal '{fullJournalPath}'.");
 
-        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using (var tfs = new FileStream(resolvedTarget, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough))
+        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read, JournalBufferSizeBytes, FileOptions.RandomAccess))
+        using (var tfs = new FileStream(resolvedTarget, FileMode.Open, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.RandomAccess))
         {
-            var copyBuf = new byte[1024 * 1024];
+            var copyBuf = new byte[RollbackCopyBufferSizeBytes];
             for (var i = entryOffsetsInJournal.Count - 1; i >= 0; i--)
             {
                 var (dataPos, targetOff, length) = entryOffsetsInJournal[i];

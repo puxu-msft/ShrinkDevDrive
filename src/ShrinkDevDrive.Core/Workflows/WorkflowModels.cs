@@ -46,7 +46,8 @@ public sealed record ShrinkWorkflowOptions(
     string? StagingDirectory = null,
     MigrationOptions? MigrationOptions = null,
     bool ReclaimExcessMetadataPools = true,
-    Action<string>? InPlaceFaultInjectionHook = null);
+    Action<string>? InPlaceFaultInjectionHook = null,
+    bool ReclaimFreeLowRegionVhdxBlocks = true);
 
 public sealed record InPlaceShrinkResultSummary(
     ulong OldTotalContainers,
@@ -59,7 +60,13 @@ public sealed record InPlaceShrinkResultSummary(
     int PostShrinkChecksumsVerified,
     int PostShrinkChecksumsFailed,
     bool MountVerificationPassed,
-    bool RolledBack);
+    bool RolledBack,
+    ulong UnmappedLowRegionVhdxBlocks = 0,
+    ulong LowRegionHostBytesReclaimed = 0,
+    ulong Stage2HostBlocksMoved = 0,
+    ulong Stage2HostBytesMoved = 0,
+    ulong Stage1UndoJournalPeakBytes = 0,
+    bool Stage2CompactionCancelled = false);
 
 public sealed record ShrinkWorkflowResult(
     string VhdxPath,

@@ -541,13 +541,20 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         else if (selectedStrategy == ShrinkStrategy.ReFsInPlace && reFsProbe is { IsReFs: true, SupportsInPlaceShrink: true })
         {
             const ulong containerBytes = 64UL * 1024 * 1024;
-            var minContainersEstimate = (ulong)(reFsProbe.ActiveDataContainers + reFsProbe.RedoLogBands + 12);
-            var inPlaceMinSafe = minContainersEstimate * containerBytes + GptOverheadReserveBytes;
-            if (isDevDrive && inPlaceMinSafe < IVolumeService.DevDriveMinimumBytes)
+            if (reFsProbe.ActiveDataContainers > 0 || reFsProbe.ChecksumsFailed == 0)
             {
-                inPlaceMinSafe = IVolumeService.DevDriveMinimumBytes;
+                var minContainersEstimate = (ulong)(reFsProbe.ActiveDataContainers + reFsProbe.RedoLogBands + 12);
+                var inPlaceMinSafe = minContainersEstimate * containerBytes + GptOverheadReserveBytes;
+                if (isDevDrive && inPlaceMinSafe < IVolumeService.DevDriveMinimumBytes)
+                {
+                    inPlaceMinSafe = IVolumeService.DevDriveMinimumBytes;
+                }
+                estimatedMinSafe = inPlaceMinSafe;
             }
-            estimatedMinSafe = inPlaceMinSafe;
+            else if (primaryVolume is not null)
+            {
+                estimatedMinSafe = EstimateRebuildMinimumSafeBytes(primaryVolume.UsedBytes, devDriveFloorApplies);
+            }
 
             if (options.TargetVirtualSizeBytes < beforeDisk.VirtualSizeBytes)
             {
@@ -558,7 +565,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         roVhdx,
                         options.TargetVirtualSizeBytes,
                         reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
-                        allowLiveMountedSampling: inspection.WasAlreadyAttached);
+                        allowLiveMountedSampling: inspection.WasAlreadyAttached,
+                        reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
 
                     inPlaceSummary = new InPlaceShrinkPlanSummary(
                         OldTotalContainers: inPlacePlan.OldVolumeTotalContainers,
@@ -574,7 +582,12 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         EstimatedUndoJournalBytes: inPlacePlan.EstimatedUndoJournalBytes,
                         Checkpoint0Relocated: inPlacePlan.Checkpoint0Relocated,
                         Checkpoint1Relocated: inPlacePlan.Checkpoint1Relocated,
-                        IsLiveMountedSampling: inPlacePlan.IsLiveMountedSampling);
+                        IsLiveMountedSampling: inPlacePlan.IsLiveMountedSampling,
+                        UnmappedLowRegionVhdxBlocks: inPlacePlan.UnmappedLowRegionVhdxBlocks,
+                        EstimatedLowRegionHostBytesReclaimed: inPlacePlan.EstimatedLowRegionHostBytesReclaimed,
+                        EstimatedHighRegionHostBytesReclaimed: inPlacePlan.EstimatedHighRegionHostBytesReclaimed,
+                        EstimatedStage2HostBlocksToMove: inPlacePlan.EstimatedStage2HostBlocksToMove,
+                        EstimatedStage2HostMoveBytes: inPlacePlan.EstimatedStage2HostMoveBytes);
 
                     if (inPlacePlan.IsLiveMountedSampling)
                     {
@@ -802,28 +815,38 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             {
                 steps.Add("Open detached VHDX exclusively in user mode (no Administrator elevation required).");
             }
-            steps.Add($"Create crash-safe Undo Journal (.shrink-undo) in '{stagingDir}' to protect every overwritten sector.");
+            steps.Add($"Stage 1: Create WAL-protected Undo Journal (.shrink-undo, ~{FormatBytes(inPlaceSummary?.EstimatedUndoJournalBytes ?? (512UL * 1024 * 1024))}) in '{stagingDir}' covering only overwritten destination slots and metadata (no dead-tail backup).");
             if (inPlaceSummary is { ContainersToRelocate: > 0 })
             {
-                steps.Add($"Relocate {inPlaceSummary.ContainersToRelocate:N0} high-band container(s) ({FormatBytes(inPlaceSummary.AllocatedDataToRelocateBytes)} allocated data / {FormatBytes(inPlaceSummary.ContainerRelocationSpanBytes)} span) into free low slots via Container Table virtualization (zero file extent / Block Cloning / hardlink rewrites).");
+                steps.Add($"Stage 1: Relocate {inPlaceSummary.ContainersToRelocate:N0} high-band container(s) ({FormatBytes(inPlaceSummary.AllocatedDataToRelocateBytes)} allocated data / {FormatBytes(inPlaceSummary.ContainerRelocationSpanBytes)} span) into compact low free slots via Container Table virtualization.");
             }
             else
             {
-                steps.Add("No high-band containers need physical relocation; retain all existing file extents, hardlinks, and Block Cloning CoW references verbatim.");
+                steps.Add("Stage 1: No high-band containers need physical relocation; retain all existing file extents, hardlinks, and Block Cloning CoW references verbatim.");
             }
             if (options.ReclaimExcessMetadataPools && inPlaceSummary is { ReclaimedMetadataPoolBytes: > 0 })
             {
-                steps.Add($"Reclaim {inPlaceSummary.ReclaimedEmptyContainerAllocBands + inPlaceSummary.ReclaimedEmptySmallAllocBands:N0} empty metadata reserve pool container(s) ({FormatBytes(inPlaceSummary.ReclaimedMetadataPoolBytes)}) while preserving ReFS Redo Log intact.");
+                steps.Add($"Stage 1: Reclaim {inPlaceSummary.ReclaimedEmptyContainerAllocBands + inPlaceSummary.ReclaimedEmptySmallAllocBands:N0} empty metadata reserve pool container(s) ({FormatBytes(inPlaceSummary.ReclaimedMetadataPoolBytes)}) while preserving ReFS Redo Log intact.");
             }
-            steps.Add("Rebuild Container Table (#7/#8), Medium/Container/Small Allocators, Integrity State, Checkpoints, Backup Superblocks, and VBR with full CRC-64/NVME & CRC-32C checksums.");
-            steps.Add($"Update GPT & Protective MBR in place, truncate VHDX virtual capacity to {FormatBytes(options.TargetVirtualSizeBytes)}, compact host blocks, and run full offline Merkle checksum audit.");
-            if (inspection.WasAlreadyAttached)
+            steps.Add("Stage 1: Rebuild Container Table (#7/#8), Medium/Container/Small Allocators, Integrity State, Checkpoints, Backup Superblocks, and VBR with full CRC-64/NVME & CRC-32C checksums.");
+            var lowUnmapStepNote = options.ReclaimFreeLowRegionVhdxBlocks && inPlaceSummary is { UnmappedLowRegionVhdxBlocks: > 0 }
+                ? $" and unmap {inPlaceSummary.UnmappedLowRegionVhdxBlocks:N0} provably-free low-region VHDX block(s) (~{FormatBytes(inPlaceSummary.EstimatedLowRegionHostBytesReclaimed)})"
+                : string.Empty;
+            steps.Add($"Stage 1: Update GPT & Protective MBR in place, update VHDX virtual capacity to {FormatBytes(options.TargetVirtualSizeBytes)}, clear high BAT entries{lowUnmapStepNote}, and run full 13-tree Merkle checksum audit.");
+            if (inspection.WasAlreadyAttached || isAdmin)
             {
-                steps.Add("Re-attach VHDX and verify real Windows refs.sys mount, restore mount points and Dev Drive trust state BEFORE deleting the Undo Journal (auto-rollback to byte-identical original on any mount error).");
+                steps.Add("Stage 1: Verify real Windows refs.sys mount (read-only) BEFORE committing and deleting Stage 1 Undo Journal (auto-rollback to byte-identical original on any mount error).");
             }
             else
             {
-                steps.Add("Commit and remove the Undo Journal after full offline GPT & ReFS 3.14 checksum audit passes (0 mismatches).");
+                steps.Add("Stage 1: Commit and delete Stage 1 Undo Journal after full offline GPT & ReFS 3.14 13-tree checksum audit passes (0 mismatches).");
+            }
+            steps.Add(inPlaceSummary is { EstimatedStage2HostBlocksToMove: > 0 }
+                ? $"Stage 2: Crash-safe host VHDX compaction (move {inPlaceSummary.EstimatedStage2HostBlocksToMove:N0} block(s) / {FormatBytes(inPlaceSummary.EstimatedStage2HostMoveBytes)} into unreferenced holes, atomic BAT+Header commit, truncate tail — est. ~{FormatBytes(inPlaceSummary.EstimatedHostBytesReclaimed)} total reclaimed)."
+                : $"Stage 2: Crash-safe host VHDX tail truncation (est. ~{FormatBytes(inPlaceSummary?.EstimatedHostBytesReclaimed ?? 0)} total reclaimed) and lightweight offline verification.");
+            if (inspection.WasAlreadyAttached)
+            {
+                steps.Add("Finalize: Re-attach shrunk VHDX Read-Write, restore all mount points, Dev Drive trust state, and verify AT_BOOT registration.");
             }
         }
         else if (selectedStrategy == ShrinkStrategy.NativeNtfsInPlace)
@@ -1084,7 +1107,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     roVhdx,
                     options.TargetVirtualSizeBytes,
                     reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
-                    allowLiveMountedSampling: false);
+                    allowLiveMountedSampling: false,
+                    reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
 
                 if (!prePlan.CanProceed)
                 {
@@ -1111,15 +1135,17 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         ReFsInPlaceShrinkPhase.RebuildingMetadata => MigrationPhase.RebuildingMetadata,
                         ReFsInPlaceShrinkPhase.ShrinkingGptAndVhdx => MigrationPhase.ShrinkingGptAndVhdx,
                         ReFsInPlaceShrinkPhase.VerifyingMount => MigrationPhase.VerifyingMount,
+                        ReFsInPlaceShrinkPhase.CompactingHostVhdx => MigrationPhase.CompactingHostVhdx,
                         _ => MigrationPhase.Completed
                     };
 
+                    var isStage2 = p.Phase == ReFsInPlaceShrinkPhase.CompactingHostVhdx;
                     progress.Report(new MigrationProgress(
                         Phase: mappedPhase,
                         DirectoriesProcessed: 0,
                         TotalDirectories: 0,
-                        FilesProcessed: p.ContainersRelocated,
-                        TotalFiles: p.TotalContainersToRelocate,
+                        FilesProcessed: isStage2 ? (long)p.HostBlocksMoved : p.ContainersRelocated,
+                        TotalFiles: isStage2 ? (long)p.TotalHostBlocksToMove : p.TotalContainersToRelocate,
                         HardLinksCreated: 0,
                         ReparsePointsCreated: 0,
                         BytesCopied: (long)Math.Min(p.BytesRelocated, (ulong)long.MaxValue),
@@ -1128,10 +1154,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         ExplicitPercentOverride: p.PercentComplete));
                 });
 
-            // Mount validation gate: runs while Undo Journal is STILL intact so any refs.sys mount/restore failure
-            // automatically triggers Detach + byte-identical UndoJournal.Rollback!
+            // Stage 1 Mount validation gate: runs Read-Only while Stage 1 Undo Journal is STILL intact so:
+            //   1) Real Windows refs.sys parses GPT + ReFS 3.14 volume and proves readable mount;
+            //   2) Zero sectors are mutated by refs.sys during validation, guaranteeing 100% byte-identical UndoJournal rollback on failure;
+            //   3) Detaches cleanly before Stage 2 crash-safe host compaction begins!
             Action<string>? mountValidator = null;
             Action<string>? preRollbackCleanup = null;
+            Action<string>? preStage2Detach = null;
 
             if (inspection.WasAlreadyAttached || isAdmin)
             {
@@ -1144,22 +1173,42 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     }
                 };
 
+                preStage2Detach = pathToDetach =>
+                {
+                    var attachedPhys = _vhdx.TryGetPhysicalPath(pathToDetach);
+                    if (!string.IsNullOrEmpty(attachedPhys))
+                    {
+                        try
+                        {
+                            var diskNum = _volume.ParseDiskNumber(attachedPhys);
+                            foreach (var v in _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: false))
+                            {
+                                try { _volume.FlushAndDismountVolume(v.VolumeGuidPath); } catch { /* read-only volume may skip */ }
+                            }
+                        }
+                        catch
+                        {
+                            // Best-effort dismount before detach
+                        }
+                        _vhdx.Detach(pathToDetach);
+                        Thread.Sleep(400);
+                    }
+                };
+
                 mountValidator = shrunkPath =>
                 {
                     options.InPlaceFaultInjectionHook?.Invoke("BeforeMountValidation");
 
-                    if (inspection.WasAlreadyAttached)
+                    var roPhys = _vhdx.Attach(shrunkPath, new VirtualDiskAttachOptions(
+                        ReadOnly: true,
+                        NoDriveLetter: true,
+                        PermanentLifetime: true));
+                    Thread.Sleep(500);
+                    try
                     {
-                        var newPhys = _vhdx.Attach(shrunkPath, new VirtualDiskAttachOptions(
-                            ReadOnly: false,
-                            NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
-                            PermanentLifetime: true,
-                            AtBoot: wasAutoAttach));
-                        Thread.Sleep(600);
-
-                        var newDiskNum = _volume.ParseDiskNumber(newPhys);
-                        var mountedVol = _volume.EnumerateVolumesForDisk(newDiskNum, queryDevDrive: true).FirstOrDefault()
-                            ?? throw new InvalidOperationException("Shrunk VHDX attached, but Windows refs.sys did not mount a volume.");
+                        var diskNum = _volume.ParseDiskNumber(roPhys);
+                        var mountedVol = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: isDevDrive).FirstOrDefault()
+                            ?? throw new InvalidOperationException("Shrunk VHDX attached read-only, but Windows refs.sys did not mount a volume.");
 
                         if (!mountedVol.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
                         {
@@ -1172,80 +1221,29 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                                 $"Mounted ReFS volume TotalBytes ({mountedVol.TotalBytes:N0}) exceeds target virtual size ({options.TargetVirtualSizeBytes:N0}).");
                         }
 
-                        if (options.RestoreDriveLetter && originalMountPaths.Count > 0)
+                        if (isDevDrive && mountedVol.DevDrive?.IsDevDrive != true)
                         {
-                            RestoreAllMountPoints(mountedVol, originalMountPaths, notes);
+                            throw new InvalidOperationException("Dev Drive attribute was not preserved after ReFS in-place shrink.");
                         }
 
-                        if (isDevDrive)
+                        var volRoot = mountedVol.VolumeGuidPath.EndsWith('\\')
+                            ? mountedVol.VolumeGuidPath
+                            : mountedVol.VolumeGuidPath + "\\";
+                        if (Directory.Exists(volRoot))
                         {
-                            if (mountedVol.DevDrive?.IsDevDrive != true)
-                            {
-                                throw new InvalidOperationException("Dev Drive attribute was not preserved after ReFS in-place shrink.");
-                            }
-
-                            if (wasTrustedDevDrive && mountedVol.DevDrive?.IsTrusted != true)
-                            {
-                                var trustTarget = (options.RestoreDriveLetter ? originalMountPaths.FirstOrDefault() : null)
-                                    ?? mountedVol.PrimaryDriveLetter
-                                    ?? mountedVol.VolumeGuidPath;
-                                _volume.TrustDevDrive(trustTarget, forceDismount: true, cancellationToken);
-                                Thread.Sleep(500);
-                                notes.Add($"Restored Dev Drive trust state on {trustTarget}.");
-
-                                if (options.RestoreDriveLetter && originalMountPaths.Count > 0)
-                                {
-                                    var refreshedVol = _volume.EnumerateVolumesForDisk(newDiskNum, queryDevDrive: false).FirstOrDefault();
-                                    if (refreshedVol is not null)
-                                    {
-                                        RestoreAllMountPoints(refreshedVol, originalMountPaths, notes);
-                                    }
-                                }
-                            }
-                            else if (wasTrustedDevDrive)
-                            {
-                                notes.Add("Verified Dev Drive attribute and trusted state preserved natively in place.");
-                            }
+                            _ = Directory.EnumerateFileSystemEntries(volRoot).Take(1).ToList();
                         }
 
-                        if (wasAutoAttach)
-                        {
-                            var shrunkInfo = _vhdx.GetInfo(shrunkPath);
-                            var activeId = shrunkInfo.VirtualDiskId != Guid.Empty
-                                ? shrunkInfo.VirtualDiskId
-                                : shrunkInfo.Identifier;
-                            var pruned = _volume.CleanupStaleAutoAttachEntries(fullPath, activeId);
-                            notes.Add(pruned > 0
-                                ? $"Verified AT_BOOT auto-attach and pruned {pruned} stale AutoAttachVirtualDisks entry(ies)."
-                                : "Verified AT_BOOT auto-attach registration.");
-                        }
+                        options.InPlaceFaultInjectionHook?.Invoke("AfterMountValidation");
                     }
-                    else
+                    finally
                     {
-                        // Detached + elevated: briefly attach Read-Only to prove Windows refs.sys mounts the shrunk volume, then detach.
-                        var roPhys = _vhdx.Attach(shrunkPath, new VirtualDiskAttachOptions(
-                            ReadOnly: true,
-                            NoDriveLetter: true,
-                            PermanentLifetime: true));
-                        Thread.Sleep(500);
-                        try
-                        {
-                            var diskNum = _volume.ParseDiskNumber(roPhys);
-                            var mountedVol = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: false).FirstOrDefault()
-                                ?? throw new InvalidOperationException("Detached shrunk VHDX attached read-only, but refs.sys did not mount a volume.");
-                            if (!mountedVol.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
-                            {
-                                throw new InvalidOperationException($"Expected ReFS after shrink, got '{mountedVol.FileSystem}'.");
-                            }
-                        }
-                        finally
+                        if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(shrunkPath)))
                         {
                             _vhdx.Detach(shrunkPath);
-                            Thread.Sleep(300);
+                            Thread.Sleep(350);
                         }
                     }
-
-                    options.InPlaceFaultInjectionHook?.Invoke("AfterMountValidation");
                 };
             }
 
@@ -1260,9 +1258,81 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 PostShrinkMountValidator: mountValidator,
                 PreRollbackCleanup: preRollbackCleanup,
                 Progress: inPlaceProgress,
-                CancellationToken: cancellationToken));
+                CancellationToken: cancellationToken,
+                ReclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks,
+                PreStage2Detach: preStage2Detach));
 
             notes.AddRange(shrinkRes.Notes);
+
+            // Finalize: If source VHDX was originally attached, re-attach Read-Write after Stage 2 completes
+            // and restore all mount points, Dev Drive trust state, and AT_BOOT auto-attach registration.
+            if (inspection.WasAlreadyAttached)
+            {
+                var newPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
+                    ReadOnly: false,
+                    NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
+                    PermanentLifetime: true,
+                    AtBoot: wasAutoAttach));
+                Thread.Sleep(600);
+
+                var newDiskNum = _volume.ParseDiskNumber(newPhys);
+                var mountedVol = _volume.EnumerateVolumesForDisk(newDiskNum, queryDevDrive: true).FirstOrDefault()
+                    ?? throw new InvalidOperationException("Post-compaction VHDX attached, but Windows refs.sys did not mount a volume.");
+
+                if (!mountedVol.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Expected mounted volume to be ReFS after compaction, got '{mountedVol.FileSystem}'.");
+                }
+
+                if (options.RestoreDriveLetter && originalMountPaths.Count > 0)
+                {
+                    RestoreAllMountPoints(mountedVol, originalMountPaths, notes);
+                }
+
+                if (isDevDrive)
+                {
+                    if (mountedVol.DevDrive?.IsDevDrive != true)
+                    {
+                        throw new InvalidOperationException("Dev Drive attribute was not preserved after ReFS in-place shrink.");
+                    }
+
+                    if (wasTrustedDevDrive && mountedVol.DevDrive?.IsTrusted != true)
+                    {
+                        var trustTarget = (options.RestoreDriveLetter ? originalMountPaths.FirstOrDefault() : null)
+                            ?? mountedVol.PrimaryDriveLetter
+                            ?? mountedVol.VolumeGuidPath;
+                        _volume.TrustDevDrive(trustTarget, forceDismount: true, CancellationToken.None);
+                        Thread.Sleep(500);
+                        notes.Add($"Restored Dev Drive trust state on {trustTarget}.");
+
+                        if (options.RestoreDriveLetter && originalMountPaths.Count > 0)
+                        {
+                            var refreshedVol = _volume.EnumerateVolumesForDisk(newDiskNum, queryDevDrive: false).FirstOrDefault();
+                            if (refreshedVol is not null)
+                            {
+                                RestoreAllMountPoints(refreshedVol, originalMountPaths, notes);
+                            }
+                        }
+                    }
+                    else if (wasTrustedDevDrive)
+                    {
+                        notes.Add("Verified Dev Drive attribute and trusted state preserved natively in place.");
+                    }
+                }
+
+                if (wasAutoAttach)
+                {
+                    var shrunkInfo = _vhdx.GetInfo(fullPath);
+                    var activeId = shrunkInfo.VirtualDiskId != Guid.Empty
+                        ? shrunkInfo.VirtualDiskId
+                        : shrunkInfo.Identifier;
+                    var pruned = _volume.CleanupStaleAutoAttachEntries(fullPath, activeId);
+                    notes.Add(pruned > 0
+                        ? $"Verified AT_BOOT auto-attach and pruned {pruned} stale AutoAttachVirtualDisks entry(ies)."
+                        : "Verified AT_BOOT auto-attach registration.");
+                }
+            }
+
             var afterDisk = _vhdx.GetInfo(fullPath);
             sw.Stop();
 
@@ -1289,7 +1359,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     PostShrinkChecksumsVerified: shrinkRes.PostShrinkChecksumsVerified,
                     PostShrinkChecksumsFailed: shrinkRes.PostShrinkChecksumsFailed,
                     MountVerificationPassed: shrinkRes.MountVerificationPassed,
-                    RolledBack: shrinkRes.RolledBack));
+                    RolledBack: shrinkRes.RolledBack,
+                    UnmappedLowRegionVhdxBlocks: shrinkRes.UnmappedLowRegionVhdxBlocks,
+                    LowRegionHostBytesReclaimed: shrinkRes.LowRegionHostBytesReclaimed,
+                    Stage2HostBlocksMoved: shrinkRes.Stage2HostBlocksMoved,
+                    Stage2HostBytesMoved: shrinkRes.Stage2HostBytesMoved,
+                    Stage1UndoJournalPeakBytes: shrinkRes.Stage1UndoJournalPeakBytes,
+                    Stage2CompactionCancelled: shrinkRes.Stage2CompactionCancelled));
         }
         catch
         {

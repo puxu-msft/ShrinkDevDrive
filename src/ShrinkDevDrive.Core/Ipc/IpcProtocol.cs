@@ -54,7 +54,8 @@ public sealed record IpcShrinkPayload(
     bool DowngradeDevDriveToStandardReFs = false,
     bool AllowOnlineSource = false,
     string? StagingDirectory = null,
-    bool ReclaimExcessMetadataPools = true);
+    bool ReclaimExcessMetadataPools = true,
+    bool ReclaimFreeLowRegionVhdxBlocks = true);
 
 public sealed record IpcRecoverScanPayload(
     string Path,

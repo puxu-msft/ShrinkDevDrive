@@ -4,4 +4,8 @@
     <RootNamespace>ShrinkDevDrive.Core</RootNamespace>
     <AssemblyName>ShrinkDevDrive.Core</AssemblyName>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ShrinkDevDrive.Tests" />
+  </ItemGroup>
 </Project>

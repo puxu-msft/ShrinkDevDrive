@@ -50,7 +50,12 @@ public sealed record InPlaceShrinkPlanSummary(
     ulong EstimatedUndoJournalBytes,
     bool Checkpoint0Relocated,
     bool Checkpoint1Relocated,
-    bool IsLiveMountedSampling);
+    bool IsLiveMountedSampling,
+    ulong UnmappedLowRegionVhdxBlocks = 0,
+    ulong EstimatedLowRegionHostBytesReclaimed = 0,
+    ulong EstimatedHighRegionHostBytesReclaimed = 0,
+    ulong EstimatedStage2HostBlocksToMove = 0,
+    ulong EstimatedStage2HostMoveBytes = 0);
 
 public sealed record ShrinkPlan(
     string VhdxPath,

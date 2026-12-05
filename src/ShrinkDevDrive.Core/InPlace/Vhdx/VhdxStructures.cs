@@ -89,3 +89,23 @@ public sealed record VhdxTruncateResult(
     ulong NewHostFileSizeBytes,
     ulong FreedHighBatBlocks,
     ulong RelocatedHostBlocks);
+
+public sealed record VhdxLogicalShrinkResult(
+    ulong OldVirtualDiskSizeBytes,
+    ulong NewVirtualDiskSizeBytes,
+    ulong HostFileSizeBytes,
+    ulong FreedHighBatBlocks,
+    ulong UnmappedLowBatBlocks);
+
+public sealed record VhdxHostBlockMove(
+    ulong PayloadBlockIndex,
+    int BatEntryIndex,
+    ulong SourceHostOffset,
+    ulong DestinationHostOffset);
+
+public sealed record VhdxHostCompactionPlan(
+    ulong MinPayloadHostOffset,
+    ulong CurrentHostFileSizeBytes,
+    ulong ProjectedHostFileSizeBytes,
+    IReadOnlyList<VhdxHostBlockMove> Moves,
+    ulong TotalBytesToMove);

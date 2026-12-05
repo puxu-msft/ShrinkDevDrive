@@ -15,7 +15,8 @@ namespace ShrinkDevDrive.Core.InPlace.ReFs;
 public sealed class ReFsInPlaceShrinker
 {
     private const ulong OneMiB = 1024UL * 1024UL;
-    private const ulong UndoJournalMetadataOverheadBytes = 512UL * OneMiB;
+    private const ulong UndoJournalSafetyHeadroomBytes = 32UL * OneMiB;
+    private const int ContainerCopyBufferBytes = 16 * 1024 * 1024; // 16 MiB sequential NVMe copy buffer
     private const int PageSize = 16384;
     private const int ClusterSize4K = 4096;
 
@@ -36,12 +37,15 @@ public sealed class ReFsInPlaceShrinker
     {
         private readonly VhdxRawDisk _vhdx;
         private readonly UndoJournal _journal;
-        private readonly HashSet<ulong> _backedUpHostRegions = new();
+        private readonly ulong _originalHostFileLength;
+        private readonly byte[] _preImageBuf;
 
         public JournaledVhdxDevice(VhdxRawDisk vhdx, UndoJournal journal)
         {
             _vhdx = vhdx;
             _journal = journal;
+            _originalHostFileLength = vhdx.HostFileSizeBytes;
+            _preImageBuf = new byte[Math.Min((int)vhdx.BlockSizeBytes, ContainerCopyBufferBytes)];
         }
 
         public ulong VirtualDiskSizeBytes => _vhdx.VirtualDiskSizeBytes;
@@ -51,42 +55,111 @@ public sealed class ReFsInPlaceShrinker
 
         public void Read(ulong virtualOffset, Span<byte> destination) => _vhdx.Read(virtualOffset, destination);
 
+        public void RecordRawPreImageIfWithinOriginal(ulong hostOffset, byte[] originalBytes)
+        {
+            if (originalBytes.Length == 0 || hostOffset >= _originalHostFileLength)
+            {
+                return;
+            }
+            var len = (int)Math.Min((ulong)originalBytes.Length, _originalHostFileLength - hostOffset);
+            _journal.RecordPreImage(hostOffset, originalBytes.AsSpan(0, len));
+        }
+
+        /// <summary>
+        /// WAL batch barrier: logs pre-images for an entire virtual range (e.g. a 64 MiB container destination band)
+        /// and flushes the UndoJournal once to disk before the caller overwrites the target sectors.
+        /// </summary>
+        public void PreJournalVirtualRangeAndFlush(ulong virtualOffset, ulong length)
+        {
+            if (length == 0) return;
+            RecordVirtualRangePreImages(virtualOffset, length);
+            _journal.Flush();
+        }
+
+        /// <summary>
+        /// WAL batch barrier: logs pre-images for a collection of virtual ranges (e.g. a rebuilt B+ tree or
+        /// Checkpoints/Superblocks/VBRs) and flushes the UndoJournal once to disk before mutating any sector.
+        /// </summary>
+        public void PreJournalVirtualRangesAndFlush(IEnumerable<(ulong VirtualOffset, int Length)> ranges)
+        {
+            var recordedAny = false;
+            foreach (var (vOff, len) in ranges)
+            {
+                if (len <= 0) continue;
+                if (RecordVirtualRangePreImages(vOff, (ulong)len))
+                {
+                    recordedAny = true;
+                }
+            }
+            if (recordedAny)
+            {
+                _journal.Flush();
+            }
+        }
+
+        public void WritePreJournaled(ulong virtualOffset, ReadOnlySpan<byte> source)
+        {
+            if (source.IsEmpty) return;
+            _vhdx.Write(virtualOffset, source);
+        }
+
         public void Write(ulong virtualOffset, ReadOnlySpan<byte> source)
         {
             if (source.IsEmpty) return;
 
-            // Log pre-images of any existing host blocks before mutating them so rollback is byte-identical.
-            var remaining = source.Length;
-            var pos = 0;
-            var cur = virtualOffset;
-            var blkSize = _vhdx.BlockSizeBytes;
-
-            while (remaining > 0)
+            // Strict WAL invariant for non-batched writes (e.g., GPT/PMBR updates):
+            // log pre-image and flush UndoJournal to disk BEFORE mutating target sectors.
+            if (RecordVirtualRangePreImages(virtualOffset, (ulong)source.Length))
             {
-                var blockIdx = cur / blkSize;
-                var inBlk = (int)(cur % blkSize);
-                var chunk = Math.Min(remaining, (int)blkSize - inBlk);
-                var mapping = _vhdx.GetPayloadBlockMapping(blockIdx);
-
-                if (mapping.State == VhdxBatPayloadState.FullyPresent)
-                {
-                    var hostOff = mapping.HostFileOffsetBytes + (ulong)inBlk;
-                    // Record exact pre-image for this write slice (dedup whole-chunk only if identical start/len isn't needed;
-                    // reverse replay handles overlapping writes cleanly!)
-                    var pre = new byte[chunk];
-                    _vhdx.ReadRawHostFile(hostOff, pre);
-                    _journal.RecordPreImage(hostOff, pre);
-                }
-
-                cur += (ulong)chunk;
-                pos += chunk;
-                remaining -= chunk;
+                _journal.Flush();
             }
 
             _vhdx.Write(virtualOffset, source);
         }
 
-        public void Flush() => _vhdx.FlushWithJournal((off, pre) => _journal.RecordPreImage(off, pre));
+        public void Flush() => _vhdx.FlushWithJournal(
+            onBeforeRawFileOverwrite: RecordRawPreImageIfWithinOriginal,
+            onWalBarrier: () => _journal.Flush());
+
+        private bool RecordVirtualRangePreImages(ulong virtualOffset, ulong length)
+        {
+            var remaining = length;
+            var cur = virtualOffset;
+            var blkSize = (ulong)_vhdx.BlockSizeBytes;
+            var recordedAny = false;
+
+            while (remaining > 0)
+            {
+                var blockIdx = cur / blkSize;
+                var inBlk = cur % blkSize;
+                var chunk = Math.Min(remaining, blkSize - inBlk);
+                var mapping = _vhdx.GetPayloadBlockMapping(blockIdx);
+
+                if (mapping.State == VhdxBatPayloadState.FullyPresent)
+                {
+                    var hostOff = mapping.HostFileOffsetBytes + inBlk;
+                    if (hostOff < _originalHostFileLength)
+                    {
+                        var clampedChunk = Math.Min(chunk, _originalHostFileLength - hostOff);
+                        ulong subOff = 0;
+                        while (subOff < clampedChunk)
+                        {
+                            var sliceLen = (int)Math.Min((ulong)_preImageBuf.Length, clampedChunk - subOff);
+                            var slice = _preImageBuf.AsSpan(0, sliceLen);
+                            _vhdx.ReadRawHostFile(hostOff + subOff, slice);
+                            _journal.RecordPreImage(hostOff + subOff, slice);
+                            recordedAny = true;
+                            subOff += (ulong)sliceLen;
+                        }
+                    }
+                }
+
+                cur += chunk;
+                remaining -= chunk;
+            }
+
+            return recordedAny;
+        }
 
         public void Dispose() { }
     }
@@ -474,7 +547,8 @@ public sealed class ReFsInPlaceShrinker
         IVirtualBlockDevice device,
         ulong targetVirtualDiskSizeBytes,
         bool reclaimExcessMetadataPools = true,
-        bool allowLiveMountedSampling = false)
+        bool allowLiveMountedSampling = false,
+        bool reclaimFreeLowRegionVhdxBlocks = true)
     {
         ArgumentNullException.ThrowIfNull(device);
         var blockers = new List<string>();
@@ -613,25 +687,177 @@ public sealed class ReFsInPlaceShrinker
             totalAllocDataBytes += reloc.AllocatedClusters * ClusterSize4K;
         }
 
+        var cpc = vbr.ClustersPerContainer;
+        var bandBytes = vbr.BytesPerContainer;
+        var reclaimedPoolBytes = (ulong)(buildPlan.ReclaimedContainerAllocBands.Count + buildPlan.ReclaimedSmallAllocBands.Count)
+            * bandBytes;
+
         ulong highRegionVhdxHostBytes = 0;
+        ulong unmappedLowRegionVhdxBlocks = 0;
+        ulong estimatedLowRegionHostBytesReclaimed = 0;
+        ulong estimatedHighRegionHostBytesReclaimed = 0;
+        ulong estimatedHostReclaim = 0;
+        ulong estimatedStage2HostBlocksToMove = 0;
+        ulong estimatedStage2HostMoveBytes = 0;
+        ulong estimatedUndoBytes;
+
         if (device is VhdxRawDisk vhdxDev)
         {
+            var blockSize = (ulong)vhdxDev.BlockSizeBytes;
             var newPayloadBlocks = VhdxRawDisk.ComputePayloadBlockCount(targetVirtualDiskSizeBytes, vhdxDev.BlockSizeBytes);
+
+            var lowPresentBlocks = new List<(ulong PayloadIdx, int BatIdx, ulong HostOffset)>();
             foreach (var blk in vhdxDev.EnumeratePresentBlocks())
             {
                 if (blk.PayloadBlockIndex >= newPayloadBlocks)
                 {
-                    highRegionVhdxHostBytes += vhdxDev.BlockSizeBytes;
+                    highRegionVhdxHostBytes += blockSize;
+                }
+                else
+                {
+                    lowPresentBlocks.Add((blk.PayloadBlockIndex, blk.BatEntryIndex, blk.HostFileOffsetBytes));
                 }
             }
-        }
 
-        var reclaimedPoolBytes = (ulong)(buildPlan.ReclaimedContainerAllocBands.Count + buildPlan.ReclaimedSmallAllocBands.Count)
-            * vbr.ClustersPerContainer * ClusterSize4K;
-        var estimatedHostReclaim = highRegionVhdxHostBytes > buildPlan.TotalRelocationDataBytes
-            ? highRegionVhdxHostBytes - buildPlan.TotalRelocationDataBytes
-            : 0UL;
-        var estimatedUndoBytes = buildPlan.TotalRelocationDataBytes + UndoJournalMetadataOverheadBytes;
+            // Compute exact Stage 1 relocation destination pre-image bytes (only FullyPresent slices)
+            // and exact newly allocated low-region VHDX blocks (NotPresent destination/tail/GPT blocks).
+            ulong relocPreImageBytes = 0;
+            var newlyAllocatedLowBlocks = new HashSet<ulong>();
+            foreach (var reloc in buildPlan.Relocations)
+            {
+                if (reloc.AllocatedClusters == 0) continue;
+                var vStart = partOffset + reloc.DestinationBand * bandBytes;
+                var vEnd = vStart + bandBytes;
+                var cur = vStart;
+                while (cur < vEnd)
+                {
+                    var blkIdx = cur / blockSize;
+                    var inBlk = cur % blockSize;
+                    var chunk = Math.Min(vEnd - cur, blockSize - inBlk);
+                    if (blkIdx < newPayloadBlocks)
+                    {
+                        var mapping = vhdxDev.GetPayloadBlockMapping(blkIdx);
+                        if (mapping.State == VhdxBatPayloadState.FullyPresent)
+                        {
+                            relocPreImageBytes += chunk;
+                        }
+                        else
+                        {
+                            newlyAllocatedLowBlocks.Add(blkIdx);
+                        }
+                    }
+                    cur += chunk;
+                }
+            }
+
+            // Tail Backup SUPB/VBR & Backup GPT writes at the new disk end may allocate up to 1-2 new blocks if currently NotPresent
+            var newTailStart = partOffset + (targetTotalContainers - 1) * bandBytes + (cpc - 4) * ClusterSize4K;
+            var newTailBlk = newTailStart / blockSize;
+            if (newTailBlk < newPayloadBlocks && vhdxDev.GetPayloadBlockMapping(newTailBlk).State != VhdxBatPayloadState.FullyPresent)
+            {
+                newlyAllocatedLowBlocks.Add(newTailBlk);
+            }
+            if (newPayloadBlocks > 0)
+            {
+                var backupGptBlk = newPayloadBlocks - 1;
+                if (vhdxDev.GetPayloadBlockMapping(backupGptBlk).State != VhdxBatPayloadState.FullyPresent)
+                {
+                    newlyAllocatedLowBlocks.Add(backupGptBlk);
+                }
+            }
+
+            // Compute provably-free low bands and low-region unmappable VHDX blocks
+            HashSet<ulong> lowBlocksToUnmapSet = [];
+            if (reclaimFreeLowRegionVhdxBlocks && !vhdxDev.LeaveBlocksAllocated && blockers.Count == 0)
+            {
+                var finalCaBands = buildPlan.FinalContainerAllocBitmaps.Keys.Select(k => k / cpc).ToHashSet();
+                var finalSaBands = buildPlan.FinalSmallAllocBitmaps.Keys.Select(k => k / cpc).ToHashSet();
+                var provablyFreeBands = ComputeProvablyFreeLowBands(
+                    buildPlan.FinalBandsByIndex,
+                    targetTotalContainers,
+                    buildPlan.Relocations,
+                    buildPlan.FinalChkp0Lcn / cpc,
+                    buildPlan.FinalChkp1Lcn / cpc,
+                    finalCaBands,
+                    finalSaBands,
+                    visitedSystemTreeBands: null);
+
+                var unmappableLowBlocks = FindUnmappableLowRegionVhdxBlocks(
+                    partOffset,
+                    targetTotalContainers,
+                    bandBytes,
+                    vhdxDev.BlockSizeBytes,
+                    targetVirtualDiskSizeBytes,
+                    provablyFreeBands,
+                    blk => vhdxDev.GetPayloadBlockMapping(blk).State);
+
+                unmappedLowRegionVhdxBlocks = (ulong)unmappableLowBlocks.Count;
+                estimatedLowRegionHostBytesReclaimed = unmappedLowRegionVhdxBlocks * blockSize;
+                lowBlocksToUnmapSet = unmappableLowBlocks.ToHashSet();
+            }
+
+            var newRelocHostBytesAllocated = (ulong)newlyAllocatedLowBlocks.Count * blockSize;
+            if (!vhdxDev.LeaveBlocksAllocated)
+            {
+                if (highRegionVhdxHostBytes >= newRelocHostBytesAllocated)
+                {
+                    estimatedHighRegionHostBytesReclaimed = highRegionVhdxHostBytes - newRelocHostBytesAllocated;
+                    estimatedHostReclaim = estimatedHighRegionHostBytesReclaimed + estimatedLowRegionHostBytesReclaimed;
+                }
+                else
+                {
+                    var deficit = newRelocHostBytesAllocated - highRegionVhdxHostBytes;
+                    estimatedHighRegionHostBytesReclaimed = 0;
+                    estimatedHostReclaim = estimatedLowRegionHostBytesReclaimed > deficit
+                        ? estimatedLowRegionHostBytesReclaimed - deficit
+                        : 0UL;
+                }
+
+                // Exact Stage 2 host compaction simulation on the projected post-Stage-1 BAT
+                var simulatedRetained = new List<(ulong PayloadIdx, int BatIdx, ulong HostOffset)>(lowPresentBlocks.Count + newlyAllocatedLowBlocks.Count);
+                foreach (var item in lowPresentBlocks)
+                {
+                    if (!lowBlocksToUnmapSet.Contains(item.PayloadIdx))
+                    {
+                        simulatedRetained.Add(item);
+                    }
+                }
+
+                var simNextHostOff = ((vhdxDev.HostFileSizeBytes + OneMiB - 1) / OneMiB) * OneMiB;
+                foreach (var newBlk in newlyAllocatedLowBlocks.OrderBy(x => x))
+                {
+                    simulatedRetained.Add((newBlk, vhdxDev.PayloadBlockToBatIndex(newBlk), simNextHostOff));
+                    simNextHostOff += blockSize;
+                }
+
+                var simStage1HostLen = newlyAllocatedLowBlocks.Count > 0 ? simNextHostOff : vhdxDev.HostFileSizeBytes;
+                try
+                {
+                    var stage2Sim = VhdxRawDisk.ComputeHostCompactionPlan(
+                        vhdxDev.ReservedSystemRegions,
+                        simStage1HostLen,
+                        vhdxDev.BlockSizeBytes,
+                        simulatedRetained);
+                    estimatedStage2HostBlocksToMove = (ulong)stage2Sim.Moves.Count;
+                    estimatedStage2HostMoveBytes = stage2Sim.TotalBytesToMove;
+                }
+                catch
+                {
+                    // On a live mounted VHDX with transient pending BAT updates, skip compaction simulation gracefully.
+                }
+            }
+
+            var ctPagesEst = ((targetTotalContainers + 79) / 80 + 8) * 2;
+            var metadataEstBytes = (ctPagesEst + 256) * (ulong)PageSize;
+            var batAndHeaderBytes = (ulong)vhdxDev.BatRegionLength + 64UL * 1024;
+            estimatedUndoBytes = relocPreImageBytes + metadataEstBytes + batAndHeaderBytes + UndoJournalSafetyHeadroomBytes;
+        }
+        else
+        {
+            var ctPagesEst = ((targetTotalContainers + 79) / 80 + 8) * 2;
+            var metadataEstBytes = (ctPagesEst + 256) * (ulong)PageSize;
+            estimatedUndoBytes = buildPlan.TotalRelocationDataBytes + metadataEstBytes + UndoJournalSafetyHeadroomBytes;
+        }
 
         return new ReFsInPlaceShrinkPlan(
             CanProceed: blockers.Count == 0,
@@ -657,13 +883,21 @@ public sealed class ReFsInPlaceShrinker
             HighRegionVhdxHostBytes: highRegionVhdxHostBytes,
             EstimatedHostBytesReclaimed: estimatedHostReclaim,
             EstimatedUndoJournalBytes: estimatedUndoBytes,
-            IsLiveMountedSampling: isLiveSample);
+            IsLiveMountedSampling: isLiveSample,
+            UnmappedLowRegionVhdxBlocks: unmappedLowRegionVhdxBlocks,
+            EstimatedLowRegionHostBytesReclaimed: estimatedLowRegionHostBytesReclaimed,
+            EstimatedHighRegionHostBytesReclaimed: estimatedHighRegionHostBytesReclaimed,
+            EstimatedStage2HostBlocksToMove: estimatedStage2HostBlocksToMove,
+            EstimatedStage2HostMoveBytes: estimatedStage2HostMoveBytes);
     }
 
     /// <summary>
-    /// Executes an offline in-place ReFS 3.14 + GPT + VHDX shrink on a detached .vhdx file,
-    /// wrapped in a crash-safe Undo Journal (.shrink-undo) that automatically restores the exact original .vhdx
-    /// (byte-for-byte identical SHA-256) if any error, cancellation, fault injection, or post-shrink mount validation failure occurs.
+    /// Executes an offline two-stage in-place ReFS 3.14 + GPT + VHDX shrink on a detached .vhdx file:
+    /// Stage 1 (UndoJournal-protected): container relocation, metadata pool reclamation, 13-tree rebuild,
+    /// GPT shrink, VHDX logical VirtualDiskSize update + high &amp; provably-free low BAT unmap (without
+    /// moving host blocks or truncating host tail), full 13-tree Merkle audit, and optional real refs.sys mount validation.
+    /// Stage 2 (after Stage 1 commits &amp; deletes UndoJournal): zero-dead-tail-backup crash-safe host block
+    /// compaction into unreferenced holes, tiny BAT+Header mini-journal commit, and safe host tail truncation.
     /// </summary>
     public ReFsInPlaceShrinkResult ShrinkVhdx(ReFsInPlaceShrinkOptions options)
     {
@@ -687,16 +921,25 @@ public sealed class ReFsInPlaceShrinker
         var rollbackEntries = 0;
 
         progress?.Report(new ReFsInPlaceShrinkProgress(
-            ReFsInPlaceShrinkPhase.PreCheck, 5, 0, 0, 0, 0, "Verifying VHDX, GPT, and ReFS 3.14 baseline checksums..."));
+            ReFsInPlaceShrinkPhase.PreCheck, 3, 0, 0, 0, 0, "Stage 1: Verifying VHDX, GPT, and ReFS 3.14 baseline checksums..."));
 
+        ReFsInPlaceShrinkResult stage1Result;
+        ulong stage1JournalPeakBytes = 0;
+        ulong unmappedLowBatBlocks = 0;
+        ulong lowRegionHostBytesReclaimed = 0;
+
+        // =========================================================================
+        // STAGE 1: UndoJournal-protected logical shrink + refs.sys mount validation
+        //          (NO host block compaction, NO SetLength tail truncation!)
+        // =========================================================================
         UndoJournal? journal = null;
         try
         {
             progress?.Report(new ReFsInPlaceShrinkProgress(
-                ReFsInPlaceShrinkPhase.CreatingUndoJournal, 10, 0, 0, 0, 0, $"Creating crash-safe Undo Journal '{Path.GetFileName(journalPath)}'..."));
+                ReFsInPlaceShrinkPhase.CreatingUndoJournal, 6, 0, 0, 0, 0,
+                $"Stage 1: Creating WAL-protected Undo Journal '{Path.GetFileName(journalPath)}'..."));
 
             journal = UndoJournal.Create(journalPath, originalHostSize, targetVhdxPath: fullVhdxPath);
-            ReFsInPlaceShrinkResult innerResult;
 
             using (var vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
             {
@@ -707,62 +950,85 @@ public sealed class ReFsInPlaceShrinker
 
                 var journaled = new JournaledVhdxDevice(vhdx, journal);
 
-                // 1. Shrink ReFS 3.14 volume metadata + relocate containers + self-audit 0-mismatch
-                innerResult = ShrinkReFsAndGptOnDevice(
+                // 1. Shrink ReFS 3.14 volume metadata + relocate containers + self-audit 0-mismatch + GPT shrink
+                var (innerResult, provablyFreeBands, partOff, bytesPerContainer) = ShrinkReFsAndGptOnDeviceInternal(
                     journaled,
                     options.TargetVirtualDiskSizeBytes,
                     options.ReclaimExcessMetadataPools,
                     options.FaultInjectionHook,
                     notes,
                     progress,
+                    progressScaleMaxForReloc: options.CompactHostVhdxFile ? 52.0 : 70.0,
                     ct);
 
                 ct.ThrowIfCancellationRequested();
-                journaled.Flush();
-                journal.Flush();
+
+                // 2. Identify provably-free low-region VHDX payload blocks (< newPayloadBlocks) safe to unmap in BAT
+                List<ulong>? lowBlocksToUnmap = null;
+                if (options.ReclaimFreeLowRegionVhdxBlocks && !vhdx.LeaveBlocksAllocated && provablyFreeBands.Count > 0)
+                {
+                    lowBlocksToUnmap = FindUnmappableLowRegionVhdxBlocks(
+                        partOff,
+                        innerResult.NewTotalContainers,
+                        bytesPerContainer,
+                        vhdx.BlockSizeBytes,
+                        options.TargetVirtualDiskSizeBytes,
+                        provablyFreeBands,
+                        blk => vhdx.GetPayloadBlockMapping(blk).State);
+                }
 
                 options.FaultInjectionHook?.Invoke("BeforeVhdxTruncate");
 
                 progress?.Report(new ReFsInPlaceShrinkProgress(
                     ReFsInPlaceShrinkPhase.ShrinkingGptAndVhdx,
-                    85,
+                    options.CompactHostVhdxFile ? 64 : 85,
                     innerResult.ContainersRelocated,
                     innerResult.ContainersRelocated,
                     innerResult.DataBytesRelocated,
                     innerResult.DataBytesRelocated,
-                    "Truncating VHDX virtual size, clearing high BAT entries, and compacting host blocks..."));
+                    lowBlocksToUnmap is { Count: > 0 }
+                        ? $"Stage 1: Updating VHDX VirtualDiskSize, clearing high BAT, and unmapping {lowBlocksToUnmap.Count:N0} free low-region VHDX block(s)..."
+                        : "Stage 1: Updating VHDX VirtualDiskSize and clearing high BAT entries (host compaction deferred to Stage 2)..."));
 
-                // 2. Truncate VHDX virtual size, clear high BAT entries, and compact host file blocks
-                var truncRes = vhdx.TruncateVirtualDisk(
+                // 3. Stage 1 VHDX logical shrink ONLY (VirtualDiskSize + high BAT clear + provably-free low BAT unmap)
+                //    NO host block compaction and NO SetLength tail truncation -> UndoJournal stays small (~relocation + metadata)!
+                var logicalRes = vhdx.CommitLogicalShrinkWithoutCompaction(
                     options.TargetVirtualDiskSizeBytes,
-                    compactHostFile: options.CompactHostVhdxFile,
-                    onBeforeRawFileOverwrite: (off, pre) => journal.RecordPreImage(off, pre));
+                    lowBlocksToUnmap,
+                    onBeforeRawFileOverwrite: journaled.RecordRawPreImageIfWithinOriginal,
+                    onWalBarrier: () => journal.Flush());
 
-                journal.Flush();
+                unmappedLowBatBlocks = logicalRes.UnmappedLowBatBlocks;
+                lowRegionHostBytesReclaimed = unmappedLowBatBlocks * vhdx.BlockSizeBytes;
+                stage1JournalPeakBytes = journal.CurrentJournalSizeBytes;
+
                 notes.Add(
-                    $"VHDX truncated: virtual {truncRes.OldVirtualDiskSizeBytes:N0} -> {truncRes.NewVirtualDiskSizeBytes:N0}, " +
-                    $"host {truncRes.OldHostFileSizeBytes:N0} -> {truncRes.NewHostFileSizeBytes:N0} " +
-                    $"(freedHighBat={truncRes.FreedHighBatBlocks}, relocatedHostBlocks={truncRes.RelocatedHostBlocks}).");
+                    $"Stage 1 logical VHDX shrink committed: virtual {logicalRes.OldVirtualDiskSizeBytes:N0} -> {logicalRes.NewVirtualDiskSizeBytes:N0}, " +
+                    $"freedHighBat={logicalRes.FreedHighBatBlocks:N0}, unmappedLowBat={logicalRes.UnmappedLowBatBlocks:N0} " +
+                    $"({lowRegionHostBytesReclaimed:N0} B), Stage1UndoJournalPeak={stage1JournalPeakBytes:N0} B.");
 
                 options.FaultInjectionHook?.Invoke("AfterVhdxTruncate");
 
-                innerResult = innerResult with
+                stage1Result = innerResult with
                 {
                     OldHostFileSizeBytes = originalHostSize,
-                    NewHostFileSizeBytes = truncRes.NewHostFileSizeBytes,
+                    NewHostFileSizeBytes = logicalRes.HostFileSizeBytes,
+                    UnmappedLowRegionVhdxBlocks = unmappedLowBatBlocks,
+                    LowRegionHostBytesReclaimed = lowRegionHostBytesReclaimed,
+                    Stage1UndoJournalPeakBytes = stage1JournalPeakBytes,
                     Notes = notes
                 };
             }
 
             ct.ThrowIfCancellationRequested();
 
-            // 3. Final post-truncate read-only full 13-tree verification on reopened VHDX
+            // 4. Stage 1 full 13-tree reopened read-only Merkle verification (verifies GPT + ReFS AFTER low-region BAT unmap!)
             using (var verifyVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
             {
                 var verifyGpt = GptDiskParser.Parse(verifyVhdx);
                 if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
                 {
-                    throw new InvalidDataException("Post-truncate GPT verification failed.");
+                    throw new InvalidDataException("Stage 1 post-shrink GPT verification failed.");
                 }
                 var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
                 var verifyReader = new ReFsVolumeReader(
@@ -772,54 +1038,42 @@ public sealed class ReFsInPlaceShrinker
                 var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true);
                 if (verifySnap.TotalChecksumsFailed != 0)
                 {
-                    throw new InvalidDataException($"Post-truncate ReFS verification found {verifySnap.TotalChecksumsFailed} checksum failure(s).");
+                    throw new InvalidDataException($"Stage 1 post-shrink ReFS verification found {verifySnap.TotalChecksumsFailed} checksum failure(s).");
                 }
-                innerResult = innerResult with
+                stage1Result = stage1Result with
                 {
                     PostShrinkChecksumsVerified = verifySnap.TotalChecksumsVerified,
                     PostShrinkChecksumsFailed = verifySnap.TotalChecksumsFailed
                 };
             }
 
-            // 4. Optional post-shrink real refs.sys mount verification gate BEFORE committing/deleting Undo Journal!
-            //    If mount validation fails, PreRollbackCleanup detaches the VHDX and UndoJournal restores byte-identical original.
+            // 5. Optional Stage 1 real Windows refs.sys mount verification gate BEFORE committing/deleting Stage 1 Undo Journal!
             var mountVerified = false;
             if (options.PostShrinkMountValidator is not null)
             {
                 progress?.Report(new ReFsInPlaceShrinkProgress(
                     ReFsInPlaceShrinkPhase.VerifyingMount,
-                    92,
-                    innerResult.ContainersRelocated,
-                    innerResult.ContainersRelocated,
-                    innerResult.DataBytesRelocated,
-                    innerResult.DataBytesRelocated,
-                    "Verifying real Windows refs.sys mount and restoring mount points before committing..."));
+                    options.CompactHostVhdxFile ? 72 : 92,
+                    stage1Result.ContainersRelocated,
+                    stage1Result.ContainersRelocated,
+                    stage1Result.DataBytesRelocated,
+                    stage1Result.DataBytesRelocated,
+                    "Stage 1: Verifying real Windows refs.sys mount before committing Undo Journal..."));
 
                 options.PostShrinkMountValidator(fullVhdxPath);
                 mountVerified = true;
-                notes.Add("Post-shrink refs.sys mount verification gate passed.");
+                notes.Add("Stage 1 refs.sys mount verification gate passed.");
             }
 
-            innerResult = innerResult with { MountVerificationPassed = mountVerified };
+            stage1Result = stage1Result with { MountVerificationPassed = mountVerified };
 
-            // 5. Commit: delete Undo Journal ONLY after offline checksum audit and mount validation succeed!
+            // 6. Commit Stage 1: delete Stage 1 Undo Journal ONLY after full 13-tree Merkle audit & mount verification pass!
             journal.CommitAndDelete();
             journal = null;
-
-            progress?.Report(new ReFsInPlaceShrinkProgress(
-                ReFsInPlaceShrinkPhase.Completed,
-                100,
-                innerResult.ContainersRelocated,
-                innerResult.ContainersRelocated,
-                innerResult.DataBytesRelocated,
-                innerResult.DataBytesRelocated,
-                "In-place ReFS 3.14 shrink completed and verified."));
-
-            return innerResult;
         }
         catch (Exception ex)
         {
-            notes.Add($"Shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
+            notes.Add($"Stage 1 shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
             if (journal is not null)
             {
                 try { journal.Flush(); } catch { /* ignore */ }
@@ -845,15 +1099,217 @@ public sealed class ReFsInPlaceShrinker
             if (ex is OperationCanceledException oce)
             {
                 throw new OperationCanceledException(
-                    $"In-place ReFS shrink was cancelled and automatically rolled back ({rollbackEntries} journal entries replayed).",
+                    $"In-place ReFS shrink was cancelled during Stage 1 and automatically rolled back ({rollbackEntries} journal entries replayed).",
                     oce,
                     ct);
             }
 
             throw new InvalidOperationException(
-                $"In-place ReFS shrink failed and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
+                $"In-place ReFS shrink failed during Stage 1 and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
                 ex);
         }
+
+        // =========================================================================
+        // STAGE 2: Crash-safe host block compaction & tail truncation
+        //          (NO dead-tail UndoJournal backup; safe cancel keeps valid VHDX!)
+        // =========================================================================
+        ulong stage2BlocksMoved = 0;
+        ulong stage2BytesMoved = 0;
+        var stage2Cancelled = false;
+
+        if (options.CompactHostVhdxFile)
+        {
+            // Ensure VHDX is cleanly dismounted and detached if Stage 1 mount validation briefly attached it
+            options.PreStage2Detach?.Invoke(fullVhdxPath);
+
+            if (ct.IsCancellationRequested)
+            {
+                stage2Cancelled = true;
+                notes.Add("Stage 2 host compaction cancelled before start; Stage 1 shrunk VHDX remains 100% valid.");
+            }
+            else
+            {
+                UndoJournal? miniBatJournal = null;
+                var batCommitCompleted = false;
+                try
+                {
+                    using var stage2Vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath);
+                    var compPlan = stage2Vhdx.PlanHostCompaction();
+
+                    progress?.Report(new ReFsInPlaceShrinkProgress(
+                        ReFsInPlaceShrinkPhase.CompactingHostVhdx,
+                        75,
+                        stage1Result.ContainersRelocated,
+                        stage1Result.ContainersRelocated,
+                        0,
+                        compPlan.TotalBytesToMove,
+                        compPlan.Moves.Count > 0
+                            ? $"Stage 2: Compacting {compPlan.Moves.Count:N0} host block(s) ({compPlan.TotalBytesToMove / OneMiB:N0} MiB) into unreferenced holes..."
+                            : "Stage 2: Trimming unreferenced host file tail...",
+                        HostBlocksMoved: 0,
+                        TotalHostBlocksToMove: (ulong)compPlan.Moves.Count));
+
+                    if (!stage2Vhdx.LeaveBlocksAllocated
+                        && (compPlan.Moves.Count > 0 || compPlan.ProjectedHostFileSizeBytes < stage2Vhdx.HostFileSizeBytes))
+                    {
+                        // Phase 2A: Copy retained high host blocks into unreferenced free holes (100% crash-safe without journal)
+                        var (movedBlocks, movedBytes, copyCancelled) = stage2Vhdx.CopyHostBlocksForCompaction(
+                            compPlan.Moves,
+                            onBlockMovedProgress: (doneBlks, totalBlks, doneBytes, totalBytes) =>
+                            {
+                                var pct = totalBlks > 0
+                                    ? 75.0 + 19.0 * ((double)doneBlks / totalBlks)
+                                    : 94.0;
+                                progress?.Report(new ReFsInPlaceShrinkProgress(
+                                    ReFsInPlaceShrinkPhase.CompactingHostVhdx,
+                                    Math.Min(94.0, pct),
+                                    stage1Result.ContainersRelocated,
+                                    stage1Result.ContainersRelocated,
+                                    doneBytes,
+                                    totalBytes,
+                                    $"Stage 2: Compacted host block {doneBlks:N0}/{totalBlks:N0} ({doneBytes / OneMiB:N0}/{totalBytes / OneMiB:N0} MiB)",
+                                    HostBlocksMoved: doneBlks,
+                                    TotalHostBlocksToMove: totalBlks));
+                            },
+                            faultInjectionHook: options.FaultInjectionHook,
+                            cancellationToken: ct);
+
+                        if (copyCancelled)
+                        {
+                            stage2Cancelled = true;
+                            notes.Add("Stage 2 host compaction cancelled during block copy; on-disk BAT untouched and Stage 1 shrunk VHDX remains 100% valid.");
+                        }
+                        else
+                        {
+                            if (compPlan.Moves.Count > 0)
+                            {
+                                // Flush ALL newly copied host blocks to physical disk BEFORE modifying BAT/Headers!
+                                stage2Vhdx.FlushStreamToDisk();
+                            }
+
+                            if (ct.IsCancellationRequested)
+                            {
+                                stage2Cancelled = true;
+                                notes.Add("Stage 2 host compaction cancelled before BAT commit; on-disk BAT untouched and Stage 1 shrunk VHDX remains 100% valid.");
+                            }
+                            else
+                            {
+                                options.FaultInjectionHook?.Invoke("Stage2BeforeBatCommit");
+
+                                // Phase 2B: Atomic BAT + dual Header commit protected by tiny BAT-only UndoJournal (~16 MiB max)
+                                if (compPlan.Moves.Count > 0)
+                                {
+                                    miniBatJournal = UndoJournal.Create(journalPath, stage2Vhdx.HostFileSizeBytes, targetVhdxPath: fullVhdxPath);
+                                    stage2Vhdx.ApplyCompactionBatAndHeaders(
+                                        compPlan.Moves,
+                                        onBeforeRawFileOverwrite: (off, pre) => miniBatJournal.RecordPreImage(off, pre),
+                                        onWalBarrier: () => miniBatJournal.Flush());
+
+                                    options.FaultInjectionHook?.Invoke("Stage2BeforeMiniJournalCommit");
+
+                                    // Commit & delete mini BAT journal BEFORE SetLength so a post-truncate crash
+                                    // can NEVER replay an old BAT pointing into truncated tail space!
+                                    miniBatJournal.CommitAndDelete();
+                                    miniBatJournal = null;
+                                    batCommitCompleted = true;
+                                }
+
+                                options.FaultInjectionHook?.Invoke("Stage2BeforeTruncate");
+
+                                // Phase 2C: Truncate host file tail AFTER updated BAT+Headers are durable & mini-journal removed!
+                                var hostBeforeTrunc = stage2Vhdx.HostFileSizeBytes;
+                                if (compPlan.ProjectedHostFileSizeBytes < hostBeforeTrunc)
+                                {
+                                    stage2Vhdx.TruncateHostFileTail(compPlan.ProjectedHostFileSizeBytes);
+                                }
+
+                                stage2BlocksMoved = movedBlocks;
+                                stage2BytesMoved = movedBytes;
+                                notes.Add(
+                                    $"Stage 2 host compaction completed: host {originalHostSize:N0} -> {stage2Vhdx.HostFileSizeBytes:N0} B " +
+                                    $"(movedHostBlocks={stage2BlocksMoved:N0}, movedBytes={stage2BytesMoved:N0} B).");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        notes.Add("Stage 2 host compaction skipped: VHDX host file is already compact.");
+                    }
+                }
+                catch (Exception ex) when (miniBatJournal is not null && !batCommitCompleted)
+                {
+                    // stage2Vhdx is already disposed (FileShare.None released), so Rollback can safely restore old BAT + Headers!
+                    try { miniBatJournal.Flush(); } catch { /* ignore */ }
+                    miniBatJournal.Dispose();
+                    miniBatJournal = null;
+
+                    var miniReplayed = 0;
+                    if (File.Exists(journalPath))
+                    {
+                        miniReplayed = UndoJournal.Rollback(journalPath, fullVhdxPath);
+                        try { File.Delete(journalPath); } catch { /* best effort */ }
+                    }
+
+                    throw new InvalidOperationException(
+                        $"Stage 2 BAT commit failed and rolled back {miniReplayed} mini-journal frame(s) to valid Stage 1 VHDX: {ex.Message}",
+                        ex);
+                }
+                finally
+                {
+                    miniBatJournal?.Dispose();
+                }
+            }
+
+            // Lightweight Stage 2 offline verification on reopened VHDX (verifies GPT + VBR + SUPB + CHKP + CT7/8 + allocators)
+            using (var postStage2Vhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+            {
+                var verifyGpt = GptDiskParser.Parse(postStage2Vhdx);
+                if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
+                {
+                    throw new InvalidDataException("Post-Stage-2 GPT verification failed.");
+                }
+                var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+                var verifyReader = new ReFsVolumeReader(
+                    postStage2Vhdx,
+                    verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
+                    verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
+                var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, onlyRootIndices: PlanningRootIndices);
+                if (verifySnap.TotalChecksumsFailed != 0 || !verifySnap.ContainerTablesMatch)
+                {
+                    throw new InvalidDataException(
+                        $"Post-Stage-2 ReFS lightweight verification failed (checksumFailures={verifySnap.TotalChecksumsFailed}, ctMatch={verifySnap.ContainerTablesMatch}).");
+                }
+            }
+        }
+
+        var finalHostSize = (ulong)new FileInfo(fullVhdxPath).Length;
+        var finalResult = stage1Result with
+        {
+            OldHostFileSizeBytes = originalHostSize,
+            NewHostFileSizeBytes = finalHostSize,
+            UnmappedLowRegionVhdxBlocks = unmappedLowBatBlocks,
+            LowRegionHostBytesReclaimed = lowRegionHostBytesReclaimed,
+            Stage2HostBlocksMoved = stage2BlocksMoved,
+            Stage2HostBytesMoved = stage2BytesMoved,
+            Stage1UndoJournalPeakBytes = stage1JournalPeakBytes,
+            Stage2CompactionCancelled = stage2Cancelled,
+            Notes = notes
+        };
+
+        progress?.Report(new ReFsInPlaceShrinkProgress(
+            ReFsInPlaceShrinkPhase.Completed,
+            100,
+            finalResult.ContainersRelocated,
+            finalResult.ContainersRelocated,
+            stage2BytesMoved > 0 ? stage2BytesMoved : finalResult.DataBytesRelocated,
+            stage2BytesMoved > 0 ? stage2BytesMoved : finalResult.DataBytesRelocated,
+            stage2Cancelled
+                ? "In-place ReFS 3.14 Stage 1 completed (Stage 2 compaction cancelled safely; VHDX is valid)."
+                : "In-place ReFS 3.14 shrink and crash-safe host compaction completed and verified.",
+            HostBlocksMoved: stage2BlocksMoved,
+            TotalHostBlocksToMove: stage2BlocksMoved));
+
+        return finalResult;
     }
 
     /// <summary>
@@ -868,6 +1324,25 @@ public sealed class ReFsInPlaceShrinker
         List<string>? externalNotes = null,
         IProgress<ReFsInPlaceShrinkProgress>? progress = null,
         CancellationToken cancellationToken = default)
+        => ShrinkReFsAndGptOnDeviceInternal(
+            device,
+            targetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools,
+            faultInjectionHook,
+            externalNotes,
+            progress,
+            progressScaleMaxForReloc: 70.0,
+            cancellationToken).Result;
+
+    private (ReFsInPlaceShrinkResult Result, HashSet<ulong> ProvablyFreeBands, ulong PartitionOffsetBytes, ulong BytesPerContainer) ShrinkReFsAndGptOnDeviceInternal(
+        IVirtualBlockDevice device,
+        ulong targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        Action<string>? faultInjectionHook,
+        List<string>? externalNotes,
+        IProgress<ReFsInPlaceShrinkProgress>? progress,
+        double progressScaleMaxForReloc,
+        CancellationToken cancellationToken)
     {
         var notes = externalNotes ?? [];
         cancellationToken.ThrowIfCancellationRequested();
@@ -902,26 +1377,30 @@ public sealed class ReFsInPlaceShrinker
         var volumeSig = BinaryPrimitives.ReadUInt32LittleEndian(snap.PrimarySuperblock.RawBytes.AsSpan(0x0C, 4));
         var newVClock = snap.ActiveCheckpoint.VirtualClock + 2;
         var newAClock = snap.ActiveCheckpoint.AllocatorClock + 2;
+        var journaledDevice = device as JournaledVhdxDevice;
 
         // ------------------------------------------------------------------
         // STEP 1: Copy physical container payloads for all relocated containers
+        //         using 16 MiB sequential buffer + 1 WAL barrier per 64 MiB container
         // ------------------------------------------------------------------
-        var copyBuf = new byte[4 * 1024 * 1024]; // 4 MiB copy buffer
+        var copyBuf = new byte[ContainerCopyBufferBytes]; // 16 MiB sequential copy buffer
         ulong bytesCopied = 0;
         var totalRelocCount = computed.Relocations.Count;
         var totalExpectedBytes = computed.TotalRelocationDataBytes;
         var relocatedIdx = 0;
+        var relocStartPct = progressScaleMaxForReloc < 60.0 ? 8.0 : 15.0;
+        var relocSpanPct = progressScaleMaxForReloc - relocStartPct;
 
         progress?.Report(new ReFsInPlaceShrinkProgress(
             ReFsInPlaceShrinkPhase.RelocatingContainers,
-            15,
+            relocStartPct,
             0,
             totalRelocCount,
             0,
             totalExpectedBytes,
             totalRelocCount > 0
-                ? $"Relocating {totalRelocCount} high-band container(s) ({totalExpectedBytes / OneMiB:N0} MiB span)..."
-                : "No high-band containers require physical relocation."));
+                ? $"Stage 1: Relocating {totalRelocCount} high-band container(s) ({totalExpectedBytes / OneMiB:N0} MiB span)..."
+                : "Stage 1: No high-band containers require physical relocation."));
 
         foreach (var reloc in computed.Relocations)
         {
@@ -932,28 +1411,38 @@ public sealed class ReFsInPlaceShrinker
                 var dstVolOff = reloc.DestinationBand * cpc * ClusterSize4K;
                 var totalBandBytes = cpc * ClusterSize4K;
 
+                // WAL barrier: pre-journal entire 64 MiB destination band and flush UndoJournal ONCE before mutating target sectors!
+                journaledDevice?.PreJournalVirtualRangeAndFlush(partOff + dstVolOff, totalBandBytes);
+
                 for (ulong off = 0; off < totalBandBytes; off += (ulong)copyBuf.Length)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var len = (int)Math.Min((ulong)copyBuf.Length, totalBandBytes - off);
                     var slice = copyBuf.AsSpan(0, len);
                     device.Read(partOff + srcVolOff + off, slice);
-                    device.Write(partOff + dstVolOff + off, slice);
+                    if (journaledDevice is not null)
+                    {
+                        journaledDevice.WritePreJournaled(partOff + dstVolOff + off, slice);
+                    }
+                    else
+                    {
+                        device.Write(partOff + dstVolOff + off, slice);
+                    }
                     bytesCopied += (ulong)len;
                 }
             }
             relocatedIdx++;
             var pct = totalExpectedBytes > 0
-                ? 15.0 + 55.0 * ((double)bytesCopied / totalExpectedBytes)
-                : 15.0 + 55.0 * ((double)relocatedIdx / Math.Max(1, totalRelocCount));
+                ? relocStartPct + relocSpanPct * ((double)bytesCopied / totalExpectedBytes)
+                : relocStartPct + relocSpanPct * ((double)relocatedIdx / Math.Max(1, totalRelocCount));
             progress?.Report(new ReFsInPlaceShrinkProgress(
                 ReFsInPlaceShrinkPhase.RelocatingContainers,
-                Math.Min(70.0, pct),
+                Math.Min(progressScaleMaxForReloc, pct),
                 relocatedIdx,
                 totalRelocCount,
                 bytesCopied,
                 totalExpectedBytes,
-                $"Relocated container 0x{reloc.ContainerId:X} (Band {reloc.SourceBand} -> {reloc.DestinationBand}) [{relocatedIdx}/{totalRelocCount}]"));
+                $"Stage 1: Relocated container 0x{reloc.ContainerId:X} (Band {reloc.SourceBand} -> {reloc.DestinationBand}) [{relocatedIdx}/{totalRelocCount}]"));
         }
         notes.Add($"Relocated {computed.Relocations.Count} container(s) ({bytesCopied:N0} bytes copied).");
         faultInjectionHook?.Invoke("AfterContainerRelocation");
@@ -961,12 +1450,12 @@ public sealed class ReFsInPlaceShrinker
         cancellationToken.ThrowIfCancellationRequested();
         progress?.Report(new ReFsInPlaceShrinkProgress(
             ReFsInPlaceShrinkPhase.RebuildingMetadata,
-            74,
+            progressScaleMaxForReloc < 60.0 ? 56.0 : 74.0,
             totalRelocCount,
             totalRelocCount,
             bytesCopied,
             totalExpectedBytes,
-            "Rebuilding Container Table (#7/#8), Medium/Container/Small Allocators, Checkpoints, Superblocks, and VBR..."));
+            "Stage 1: Rebuilding Container Table (#7/#8), Medium/Container/Small Allocators, Checkpoints, Superblocks, and VBR..."));
 
         // ------------------------------------------------------------------
         // STEP 2: Apply band state transitions in memory to produce final
@@ -1242,11 +1731,10 @@ public sealed class ReFsInPlaceShrinker
         PatchCheckpointRootRef(chkpTemplate, snap.ActiveCheckpoint.Roots[11], builtR11.RootPage.PageRef);
         PatchCheckpointRootRef(chkpTemplate, snap.ActiveCheckpoint.Roots[12], builtSa.RootPage.PageRef);
 
-        // Write CHKP#0 (vClock) and CHKP#1 (vClock + 1) so both slots are valid & consistent
+        // Write CHKP#0 (vClock) and CHKP#1 (vClock + 1), Primary & Backup SUPBs, and Primary & Backup VBRs
+        // under ONE WAL batch barrier so all 7 structures are pre-journaled and flushed before mutation.
         var chkp0Page = FinalizeCheckpointPage(chkpTemplate, chkp0Lcn, newVClock, newAClock, snap.ActiveCheckpoint.SelfDescriptorOffset, snap.ActiveCheckpoint.SelfDescriptorLength);
         var chkp1Page = FinalizeCheckpointPage(chkpTemplate, chkp1Lcn, newVClock + 1, newAClock + 1, snap.ActiveCheckpoint.SelfDescriptorOffset, snap.ActiveCheckpoint.SelfDescriptorLength);
-        device.Write(partOff + chkp0Lcn * ClusterSize4K, chkp0Page);
-        device.Write(partOff + chkp1Lcn * ClusterSize4K, chkp1Page);
 
         // Update Primary SUPB (0x1E) and write new Backup SUPB1 (targetClusters - 2) and Backup SUPB2 (targetClusters - 3)
         var supbTemplate = (byte[])snap.PrimarySuperblock.RawBytes.Clone();
@@ -1258,10 +1746,6 @@ public sealed class ReFsInPlaceShrinker
         var backupSupb1Bytes = FinalizeSuperblockPage(supbTemplate, targetClusters - 2, snap.PrimarySuperblock.SelfDescriptorOffset, snap.PrimarySuperblock.SelfDescriptorLength);
         var backupSupb2Bytes = FinalizeSuperblockPage(supbTemplate, targetClusters - 3, snap.PrimarySuperblock.SelfDescriptorOffset, snap.PrimarySuperblock.SelfDescriptorLength);
 
-        device.Write(partOff + ReFsVolumeReader.PrimarySuperblockLcn * ClusterSize4K, primarySupbBytes);
-        device.Write(partOff + (targetClusters - 2) * ClusterSize4K, backupSupb1Bytes);
-        device.Write(partOff + (targetClusters - 3) * ClusterSize4K, backupSupb2Bytes);
-
         // Update Primary VBR (sector 0) and write new Backup VBR (last sector of shrunk volume)
         var newTotalSectors = targetClusters * vbr.SectorsPerCluster;
         var vbrBytes = (byte[])vbr.RawBytes.Clone();
@@ -1269,8 +1753,32 @@ public sealed class ReFsInPlaceShrinker
         var newVbrCk = ReFsChecksums.ComputeVbrChecksum(vbrBytes, vbr.Length);
         BinaryPrimitives.WriteUInt16LittleEndian(vbrBytes.AsSpan(0x16, 2), newVbrCk);
 
-        device.Write(partOff, vbrBytes);
-        device.Write(partOff + (newTotalSectors - 1) * vbr.BytesPerSector, vbrBytes);
+        var coreWrites = new (ulong VirtualOffset, byte[] Data)[]
+        {
+            (partOff + chkp0Lcn * ClusterSize4K, chkp0Page),
+            (partOff + chkp1Lcn * ClusterSize4K, chkp1Page),
+            (partOff + ReFsVolumeReader.PrimarySuperblockLcn * ClusterSize4K, primarySupbBytes),
+            (partOff + (targetClusters - 2) * ClusterSize4K, backupSupb1Bytes),
+            (partOff + (targetClusters - 3) * ClusterSize4K, backupSupb2Bytes),
+            (partOff, vbrBytes),
+            (partOff + (newTotalSectors - 1) * vbr.BytesPerSector, vbrBytes)
+        };
+
+        if (journaledDevice is not null)
+        {
+            journaledDevice.PreJournalVirtualRangesAndFlush(coreWrites.Select(w => (w.VirtualOffset, w.Data.Length)));
+            foreach (var (vOff, data) in coreWrites)
+            {
+                journaledDevice.WritePreJournaled(vOff, data);
+            }
+        }
+        else
+        {
+            foreach (var (vOff, data) in coreWrites)
+            {
+                device.Write(vOff, data);
+            }
+        }
 
         faultInjectionHook?.Invoke("AfterReFsMetadataWrite");
 
@@ -1315,7 +1823,19 @@ public sealed class ReFsInPlaceShrinker
         var reclaimedPoolBytes = (ulong)(computed.ReclaimedContainerAllocBands.Count + computed.ReclaimedSmallAllocBands.Count)
             * cpc * ClusterSize4K;
 
-        return new ReFsInPlaceShrinkResult(
+        var finalCaBands = containerAllocBitmaps.Keys.Select(k => k / cpc).ToHashSet();
+        var finalSaBands = smallAllocBitmaps.Keys.Select(k => k / cpc).ToHashSet();
+        var provablyFreeBands = ComputeProvablyFreeLowBands(
+            finalBands,
+            targetContainers,
+            computed.Relocations,
+            chkp0Lcn / cpc,
+            chkp1Lcn / cpc,
+            finalCaBands,
+            finalSaBands,
+            postSnap.VisitedSystemTreeBands);
+
+        var result = new ReFsInPlaceShrinkResult(
             Succeeded: true,
             OldVirtualDiskSizeBytes: plan.OldVirtualDiskSizeBytes,
             NewVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
@@ -1334,6 +1854,8 @@ public sealed class ReFsInPlaceShrinker
             Notes: notes,
             MountVerificationPassed: false,
             ReclaimedMetadataPoolBytes: reclaimedPoolBytes);
+
+        return (result, provablyFreeBands, partOff, vbr.BytesPerContainer);
     }
 
     private sealed record ComputedRelocationModel(
@@ -1601,17 +2123,41 @@ public sealed class ReFsInPlaceShrinker
             st.Flags14 == FlagFreeContainer
             || (st.Flags14 == FlagPartialData && st.HasBitmap && st.AllocatedClusters == 0);
 
-        // 5. Build list of all low free destination bands in [1 .. newLastBand - 1]
-        var freeLowBands = new Queue<ulong>();
+        // 5. Build compactly-ordered low free destination bands in [1 .. newLastBand - 1]
+        //    Consumes short free runs first and packs any partial remainder contiguously at the front
+        //    of the earliest remaining free run to maximize contiguous free bands (and 32 MiB boundary BAT unmaps).
+        var rawFreeLowBands = new List<ulong>();
         for (ulong b = 1; b < newLastBand; b++)
         {
             var st = oldBands[b];
             if (st is null) continue;
             if (IsEmptyDataContainer(st) || reclaimedSet.Contains(b))
             {
-                freeLowBands.Enqueue(b);
+                rawFreeLowBands.Add(b);
             }
         }
+
+        var neededRelocSlots = 0;
+        var hasLowCaPool = retainedCaBands.Any(b => b < newLastBand);
+        var hasLowSaPool = retainedSaBands.Any(b => b < newLastBand);
+        var willRelocateHighCaPool = false;
+        for (ulong b = newLastBand; b < oldContainers; b++)
+        {
+            if (b == oldLastBand) continue;
+            var src = oldBands[b];
+            if (src is null) continue;
+            if (IsEmptyDataContainer(src) || reclaimedSet.Contains(b)) continue;
+            if (b != origChkp0Band && b != origChkp1Band && saPinnedNonRebuiltBands.Contains(b)) continue;
+            neededRelocSlots++;
+            if (src.Flags14 == FlagContainerAllocPool)
+            {
+                willRelocateHighCaPool = true;
+            }
+        }
+        if (!hasLowCaPool && !willRelocateHighCaPool) neededRelocSlots++;
+        if (!hasLowSaPool) neededRelocSlots++;
+
+        var freeLowBands = new Queue<ulong>(SelectCompactLowDestinationBands(rawFreeLowBands, neededRelocSlots));
 
         // 6. Initialize finalBands[0 .. targetContainers - 1] starting with low bands that stay in place
         var finalBands = new MutableBandState[targetContainers];
@@ -1959,10 +2505,200 @@ public sealed class ReFsInPlaceShrinker
 
     private static void WriteBuiltTree(IVirtualBlockDevice device, ulong partOff, ReFsBuiltTree tree)
     {
+        if (device is JournaledVhdxDevice jdev)
+        {
+            jdev.PreJournalVirtualRangesAndFlush(tree.AllPages.Select(p => (partOff + p.PhysicalLcn * ClusterSize4K, p.RawPage.Length)));
+            foreach (var p in tree.AllPages)
+            {
+                jdev.WritePreJournaled(partOff + p.PhysicalLcn * ClusterSize4K, p.RawPage);
+            }
+            return;
+        }
+
         foreach (var p in tree.AllPages)
         {
             device.Write(partOff + p.PhysicalLcn * ClusterSize4K, p.RawPage);
         }
+    }
+
+    /// <summary>
+    /// Orders low free destination bands to maximize contiguous surviving free runs (and thus maximize
+    /// 32 MiB boundary VHDX BAT block unmaps under 16 MiB GPT partition offset):
+    /// 1) Completely fills maximal short free runs (Length &lt;= remaining, shortest first, tie-broken by lowest Start)
+    ///    so isolated holes are eliminated without fragmenting large free runs;
+    /// 2) Packs any remaining needed slots contiguously from the front of the earliest remaining free run,
+    ///    keeping large contiguous free stretches unbroken.
+    /// </summary>
+    internal static List<ulong> SelectCompactLowDestinationBands(IReadOnlyList<ulong> sortedFreeLowBands, int neededCount)
+    {
+        if (sortedFreeLowBands.Count == 0 || neededCount <= 0)
+        {
+            return sortedFreeLowBands.ToList();
+        }
+
+        var runs = new List<(ulong Start, ulong Length)>();
+        var runStart = sortedFreeLowBands[0];
+        ulong runLen = 1;
+        for (var i = 1; i < sortedFreeLowBands.Count; i++)
+        {
+            if (sortedFreeLowBands[i] == runStart + runLen)
+            {
+                runLen++;
+            }
+            else
+            {
+                runs.Add((runStart, runLen));
+                runStart = sortedFreeLowBands[i];
+                runLen = 1;
+            }
+        }
+        runs.Add((runStart, runLen));
+
+        var result = new List<ulong>(sortedFreeLowBands.Count);
+        var consumed = new ulong[runs.Count];
+        var remaining = (ulong)neededCount;
+
+        // Step A: Consume entire short runs (Length <= remaining) ordered by (Length asc, Start asc)
+        var shortCandidates = Enumerable.Range(0, runs.Count)
+            .OrderBy(i => runs[i].Length)
+            .ThenBy(i => runs[i].Start)
+            .ToList();
+
+        foreach (var idx in shortCandidates)
+        {
+            if (remaining == 0) break;
+            if (runs[idx].Length <= remaining)
+            {
+                for (ulong k = 0; k < runs[idx].Length; k++)
+                {
+                    result.Add(runs[idx].Start + k);
+                }
+                consumed[idx] = runs[idx].Length;
+                remaining -= runs[idx].Length;
+            }
+        }
+
+        // Step B: Pack remaining needed slots contiguously at the front of the earliest remaining free run(s)
+        for (var i = 0; i < runs.Count && remaining > 0; i++)
+        {
+            var avail = runs[i].Length - consumed[i];
+            if (avail == 0) continue;
+            var take = Math.Min(remaining, avail);
+            var startOff = runs[i].Start + consumed[i];
+            for (ulong k = 0; k < take; k++)
+            {
+                result.Add(startOff + k);
+            }
+            consumed[i] += take;
+            remaining -= take;
+        }
+
+        // Step C: Append any unused trailing bands in ascending order as fallback reserve
+        for (var i = 0; i < runs.Count; i++)
+        {
+            for (ulong k = consumed[i]; k < runs[i].Length; k++)
+            {
+                result.Add(runs[i].Start + k);
+            }
+        }
+
+        return result;
+    }
+
+    private static HashSet<ulong> ComputeProvablyFreeLowBands(
+        MutableBandState[] finalBands,
+        ulong targetContainers,
+        IReadOnlyList<ReFsContainerRelocationPlan> relocations,
+        ulong finalChkp0Band,
+        ulong finalChkp1Band,
+        IReadOnlySet<ulong> finalContainerAllocBands,
+        IReadOnlySet<ulong> finalSmallAllocBands,
+        IReadOnlySet<ulong>? visitedSystemTreeBands)
+    {
+        var relocDestBands = new HashSet<ulong>(relocations.Count);
+        foreach (var r in relocations)
+        {
+            relocDestBands.Add(r.DestinationBand);
+        }
+
+        var provablyFree = new HashSet<ulong>();
+        // Strictly exclude Band 0 (VBR/SUPB/boot) and targetContainers - 1 (Backup SUPB/VBR tail band)
+        for (ulong b = 1; b + 1 < targetContainers; b++)
+        {
+            var st = finalBands[b];
+            if (st is null) continue;
+            if (st.Flags14 != FlagFreeContainer) continue;
+            if (st.AllocatedClusters != 0 || st.HasBitmap || !st.IsAllFreeShortRun) continue;
+            if (relocDestBands.Contains(b)) continue;
+            if (b == finalChkp0Band || b == finalChkp1Band) continue;
+            if (finalContainerAllocBands.Contains(b) || finalSmallAllocBands.Contains(b)) continue;
+            if (visitedSystemTreeBands is not null && visitedSystemTreeBands.Contains(b)) continue;
+
+            provablyFree.Add(b);
+        }
+
+        return provablyFree;
+    }
+
+    /// <summary>
+    /// Geometry-exact low-region VHDX BAT unmap filter (zero hardcoded alignment or block size assumptions).
+    /// A FullyPresent VHDX payload block [blockStart, blockEnd) below newPayloadBlocks is eligible for BAT unmap
+    /// IF AND ONLY IF it lies completely inside [partitionOffsetBytes, partitionOffsetBytes + targetTotalContainers * bytesPerContainer]
+    /// and EVERY ReFS band intersecting [blockStart, blockEnd) belongs to provablyFreeBands (excluding Band 0 and tail band).
+    /// </summary>
+    internal static List<ulong> FindUnmappableLowRegionVhdxBlocks(
+        ulong partitionOffsetBytes,
+        ulong targetTotalContainers,
+        ulong bytesPerContainer,
+        uint vhdxBlockSizeBytes,
+        ulong targetVirtualDiskSizeBytes,
+        IReadOnlySet<ulong> provablyFreeBands,
+        Func<ulong, VhdxBatPayloadState> getBlockState)
+    {
+        var result = new List<ulong>();
+        if (bytesPerContainer == 0 || vhdxBlockSizeBytes == 0 || targetTotalContainers <= 2 || provablyFreeBands.Count == 0)
+        {
+            return result;
+        }
+
+        var blockSize = (ulong)vhdxBlockSizeBytes;
+        var newPayloadBlocks = VhdxRawDisk.ComputePayloadBlockCount(targetVirtualDiskSizeBytes, vhdxBlockSizeBytes);
+        var volumeEnd = partitionOffsetBytes + targetTotalContainers * bytesPerContainer;
+
+        for (ulong blk = 0; blk < newPayloadBlocks; blk++)
+        {
+            if (getBlockState(blk) != VhdxBatPayloadState.FullyPresent)
+            {
+                continue;
+            }
+
+            var blockStart = blk * blockSize;
+            var blockEnd = blockStart + blockSize;
+            if (blockStart < partitionOffsetBytes || blockEnd > volumeEnd)
+            {
+                continue;
+            }
+
+            var firstBand = (blockStart - partitionOffsetBytes) / bytesPerContainer;
+            var lastBand = (blockEnd - 1 - partitionOffsetBytes) / bytesPerContainer;
+
+            var allBandsProvablyFree = true;
+            for (var band = firstBand; band <= lastBand; band++)
+            {
+                if (band == 0 || band + 1 >= targetTotalContainers || !provablyFreeBands.Contains(band))
+                {
+                    allBandsProvablyFree = false;
+                    break;
+                }
+            }
+
+            if (allBandsProvablyFree)
+            {
+                result.Add(blk);
+            }
+        }
+
+        return result;
     }
 
     private static void PatchCheckpointRootRef(byte[] chkpBuf, ReFsCheckpointRootEntry entry, ReFsPageReference newRef)

@@ -259,7 +259,8 @@ public sealed class WorkerIpcHandler
                         or MigrationPhase.RelocatingContainers
                         or MigrationPhase.RebuildingMetadata
                         or MigrationPhase.ShrinkingGptAndVhdx
-                        or MigrationPhase.VerifyingMount;
+                        or MigrationPhase.VerifyingMount
+                        or MigrationPhase.CompactingHostVhdx;
 
                     var prog = new IpcProgressPayload(
                         Phase: mp.Phase.ToString(),
@@ -377,7 +378,8 @@ public sealed class WorkerIpcHandler
         DowngradeDevDriveToStandardReFs: p.DowngradeDevDriveToStandardReFs,
         AllowOnlineSource: p.AllowOnlineSource,
         StagingDirectory: p.StagingDirectory,
-        ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools);
+        ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
+        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
 
     private static Task EmitProgressAsync(
         Stream pipe,

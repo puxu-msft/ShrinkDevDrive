@@ -69,6 +69,66 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
     public bool HasPendingLog => _activeHeader.LogGuid != Guid.Empty;
     public ulong HostFileSizeBytes => (ulong)_stream.Length;
 
+    /// <summary>
+    /// Returns all [Start, End) host-file intervals occupied by [MS-VHDX] system regions
+    /// (Header/RegionTables, Log, BAT, Metadata, and any other active Region Table entries).
+    /// Note: Windows vhdmp.sys may relocate the BAT region into the middle of payload blocks when
+    /// a VHDX is expanded (e.g., to 64 TiB), so compaction MUST treat every system region as a
+    /// protected obstacle interval rather than assuming all system regions precede all payload blocks.
+    /// </summary>
+    public IReadOnlyList<(ulong Start, ulong End)> ReservedSystemRegions
+    {
+        get
+        {
+            var regions = new List<(ulong Start, ulong End)>
+            {
+                (0UL, OneMiB)
+            };
+
+            if (_activeHeader.LogLength > 0)
+            {
+                regions.Add((_activeHeader.LogOffset, AlignUp(_activeHeader.LogOffset + _activeHeader.LogLength, OneMiB)));
+            }
+
+            var activeRegion = _regionTable1.IsChecksumValid && _regionTable1.IsValidSignature
+                ? _regionTable1
+                : _regionTable2;
+
+            foreach (var entry in activeRegion.Entries)
+            {
+                if (entry.Length > 0)
+                {
+                    regions.Add((entry.FileOffset, AlignUp(entry.FileOffset + entry.Length, OneMiB)));
+                }
+            }
+
+            // Ensure BAT and Metadata are always included even if already listed in activeRegion.Entries
+            if (_batRegionLength > 0)
+            {
+                regions.Add((_batRegionOffset, AlignUp(_batRegionOffset + _batRegionLength, OneMiB)));
+            }
+            if (_metadataRegionLength > 0)
+            {
+                regions.Add((_metadataRegionOffset, AlignUp(_metadataRegionOffset + _metadataRegionLength, OneMiB)));
+            }
+
+            return NormalizeIntervals(regions);
+        }
+    }
+
+    public ulong MinRequiredHostEndOffset
+    {
+        get
+        {
+            ulong maxEnd = OneMiB;
+            foreach (var (_, end) in ReservedSystemRegions)
+            {
+                if (end > maxEnd) maxEnd = end;
+            }
+            return AlignUp(maxEnd, OneMiB);
+        }
+    }
+
     private VhdxRawDisk(
         string filePath,
         FileStream stream,
@@ -187,7 +247,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 65536,
+            bufferSize: 1024 * 1024,
             FileOptions.RandomAccess);
         try
         {
@@ -209,7 +269,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             FileMode.Open,
             FileAccess.ReadWrite,
             FileShare.None,
-            bufferSize: 65536,
+            bufferSize: 1024 * 1024,
             FileOptions.RandomAccess);
         try
         {
@@ -430,10 +490,381 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         }
     }
 
+    /// <summary>
+    /// Stage 1 logical VHDX shrink: updates VirtualDiskSize metadata, clears high BAT entries (&gt;= newPayloadBlocks),
+    /// and optionally clears provably-free low-region BAT entries (&lt; newPayloadBlocks) without moving host blocks
+    /// or truncating the host file tail. Enforces strict WAL barrier ordering before mutating any on-disk byte.
+    /// </summary>
+    public VhdxLogicalShrinkResult CommitLogicalShrinkWithoutCompaction(
+        ulong newVirtualDiskSizeBytes,
+        IReadOnlyCollection<ulong>? lowPayloadBlocksToUnmap = null,
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
+        Action? onWalBarrier = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+
+        if (newVirtualDiskSizeBytes == 0 || newVirtualDiskSizeBytes % LogicalSectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(newVirtualDiskSizeBytes),
+                $"New virtual disk size {newVirtualDiskSizeBytes} must be a non-zero multiple of logical sector size {LogicalSectorSizeBytes}.");
+        }
+        if (newVirtualDiskSizeBytes > _virtualDiskSizeBytes)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(newVirtualDiskSizeBytes),
+                $"CommitLogicalShrinkWithoutCompaction cannot grow disk from {_virtualDiskSizeBytes} to {newVirtualDiskSizeBytes}.");
+        }
+
+        var oldVirtualSize = _virtualDiskSizeBytes;
+        var oldPayloadBlocks = ComputePayloadBlockCount(oldVirtualSize, BlockSizeBytes);
+        var newPayloadBlocks = ComputePayloadBlockCount(newVirtualDiskSizeBytes, BlockSizeBytes);
+
+        ulong freedHighCount = 0;
+        for (ulong blk = newPayloadBlocks; blk < oldPayloadBlocks; blk++)
+        {
+            var batIdx = PayloadBlockToBatIndex(blk);
+            var raw = _bat[batIdx];
+            var state = (VhdxBatPayloadState)(raw & 0x7UL);
+            if (state == VhdxBatPayloadState.FullyPresent)
+            {
+                freedHighCount++;
+            }
+            if (raw != 0)
+            {
+                _bat[batIdx] = 0;
+                _batDirty = true;
+            }
+        }
+
+        var newBatEntries = ComputeBatEntryCount(newPayloadBlocks, ChunkRatio, HasParent);
+        for (var i = (int)newBatEntries; i < _bat.Length; i++)
+        {
+            if (_bat[i] != 0)
+            {
+                _bat[i] = 0;
+                _batDirty = true;
+            }
+        }
+
+        ulong unmappedLowCount = 0;
+        if (!LeaveBlocksAllocated && lowPayloadBlocksToUnmap is not null)
+        {
+            foreach (var blk in lowPayloadBlocksToUnmap)
+            {
+                if (blk >= newPayloadBlocks)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(lowPayloadBlocksToUnmap),
+                        $"Low payload block index {blk} must be strictly less than newPayloadBlocks {newPayloadBlocks}.");
+                }
+                var batIdx = PayloadBlockToBatIndex(blk);
+                var raw = _bat[batIdx];
+                var state = (VhdxBatPayloadState)(raw & 0x7UL);
+                if (state == VhdxBatPayloadState.FullyPresent)
+                {
+                    _bat[batIdx] = 0;
+                    _batDirty = true;
+                    unmappedLowCount++;
+                }
+            }
+        }
+
+        CommitMetadataBatAndHeaders(
+            newVirtualDiskSizeBytes,
+            onBeforeRawFileOverwrite,
+            onWalBarrier);
+
+        return new VhdxLogicalShrinkResult(
+            OldVirtualDiskSizeBytes: oldVirtualSize,
+            NewVirtualDiskSizeBytes: _virtualDiskSizeBytes,
+            HostFileSizeBytes: HostFileSizeBytes,
+            FreedHighBatBlocks: freedHighCount,
+            UnmappedLowBatBlocks: unmappedLowCount);
+    }
+
+    /// <summary>
+    /// Computes the exact Stage 2 crash-safe host block compaction plan by scanning all unreferenced
+    /// BlockSize holes across the entire host file (respecting every [MS-VHDX] system region obstacle,
+    /// including mid-file relocated BAT regions on expanded VHDXs) and greedily pairing the highest
+    /// retained host blocks into the lowest unreferenced holes.
+    /// </summary>
+    public VhdxHostCompactionPlan PlanHostCompaction()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var systemRegions = ReservedSystemRegions;
+        if (LeaveBlocksAllocated)
+        {
+            return new VhdxHostCompactionPlan(MinRequiredHostEndOffset, HostFileSizeBytes, HostFileSizeBytes, [], 0);
+        }
+
+        var totalBlocks = TotalPayloadBlocks;
+        var retained = new List<(ulong PayloadBlockIndex, int BatEntryIndex, ulong HostOffset)>();
+        for (ulong blk = 0; blk < totalBlocks; blk++)
+        {
+            var mapping = GetPayloadBlockMapping(blk);
+            if (mapping.State == VhdxBatPayloadState.FullyPresent)
+            {
+                retained.Add((blk, mapping.BatEntryIndex, mapping.HostFileOffsetBytes));
+            }
+        }
+
+        return ComputeHostCompactionPlan(systemRegions, HostFileSizeBytes, BlockSizeBytes, retained);
+    }
+
+    /// <summary>
+    /// Pure deterministic interval-gap planner shared by read-only Dry-Run estimation and Stage 2 execution.
+    /// Treats every reserved system region (Header, Log, BAT, Metadata — even when located mid-file) and every
+    /// currently retained payload block as immutable obstacles, guaranteeing every move destination is 1 MiB-aligned,
+    /// strictly below its source, disjoint from every system region, disjoint from every retained block, and
+    /// disjoint from every other move destination.
+    /// </summary>
+    public static VhdxHostCompactionPlan ComputeHostCompactionPlan(
+        IReadOnlyList<(ulong Start, ulong End)> reservedSystemRegions,
+        ulong currentHostFileSizeBytes,
+        uint blockSizeBytes,
+        IReadOnlyList<(ulong PayloadBlockIndex, int BatEntryIndex, ulong HostOffset)> retainedBlocks)
+    {
+        var normalizedSys = NormalizeIntervals(reservedSystemRegions);
+        ulong minRequiredEnd = OneMiB;
+        foreach (var (_, end) in normalizedSys)
+        {
+            if (end > minRequiredEnd) minRequiredEnd = end;
+        }
+        minRequiredEnd = AlignUp(minRequiredEnd, OneMiB);
+
+        if (retainedBlocks.Count == 0)
+        {
+            return new VhdxHostCompactionPlan(
+                minRequiredEnd,
+                currentHostFileSizeBytes,
+                Math.Min(minRequiredEnd, currentHostFileSizeBytes),
+                [],
+                0);
+        }
+
+        var sortedRetained = retainedBlocks.OrderBy(r => r.HostOffset).ToList();
+        for (var i = 0; i < sortedRetained.Count; i++)
+        {
+            var rStart = sortedRetained[i].HostOffset;
+            var rEnd = rStart + blockSizeBytes;
+            if (rStart < OneMiB)
+            {
+                throw new InvalidDataException(
+                    $"VHDX payload block {sortedRetained[i].PayloadBlockIndex} host offset 0x{rStart:X} overlaps VHDX header (< 1 MiB).");
+            }
+            if (i > 0 && sortedRetained[i - 1].HostOffset + blockSizeBytes > rStart)
+            {
+                throw new InvalidDataException(
+                    $"VHDX payload blocks {sortedRetained[i - 1].PayloadBlockIndex} and {sortedRetained[i].PayloadBlockIndex} have overlapping host extents.");
+            }
+            foreach (var (sStart, sEnd) in normalizedSys)
+            {
+                if (rStart < sEnd && sStart < rEnd)
+                {
+                    throw new InvalidDataException(
+                        $"VHDX payload block {sortedRetained[i].PayloadBlockIndex} [0x{rStart:X}..0x{rEnd:X}) overlaps reserved VHDX system region [0x{sStart:X}..0x{sEnd:X}).");
+                }
+            }
+        }
+
+        // Build unified sorted obstacle list: all reserved system regions + all currently retained payload blocks
+        var allObstacles = new List<(ulong Start, ulong End)>(normalizedSys.Count + sortedRetained.Count);
+        allObstacles.AddRange(normalizedSys);
+        foreach (var item in sortedRetained)
+        {
+            allObstacles.Add((item.HostOffset, AlignUp(item.HostOffset + blockSizeBytes, OneMiB)));
+        }
+        var mergedObstacles = NormalizeIntervals(allObstacles);
+
+        var freeSlots = new List<ulong>();
+        var cursor = OneMiB;
+        foreach (var (obsStart, obsEnd) in mergedObstacles)
+        {
+            while (cursor + blockSizeBytes <= obsStart)
+            {
+                freeSlots.Add(cursor);
+                cursor += blockSizeBytes;
+            }
+            var alignedEnd = AlignUp(obsEnd, OneMiB);
+            if (alignedEnd > cursor)
+            {
+                cursor = alignedEnd;
+            }
+        }
+
+        var moves = new List<VhdxHostBlockMove>();
+        var finalHostOffsets = new Dictionary<ulong, ulong>(sortedRetained.Count);
+        foreach (var item in sortedRetained)
+        {
+            finalHostOffsets[item.PayloadBlockIndex] = item.HostOffset;
+        }
+
+        var freeCursor = 0;
+        for (var i = sortedRetained.Count - 1; i >= 0 && freeCursor < freeSlots.Count; i--)
+        {
+            var item = sortedRetained[i];
+            var targetSlot = freeSlots[freeCursor];
+            if (targetSlot >= item.HostOffset)
+            {
+                break;
+            }
+
+            moves.Add(new VhdxHostBlockMove(item.PayloadBlockIndex, item.BatEntryIndex, item.HostOffset, targetSlot));
+            finalHostOffsets[item.PayloadBlockIndex] = targetSlot;
+            freeCursor++;
+        }
+
+        ulong maxRequiredEnd = minRequiredEnd;
+        foreach (var hostOff in finalHostOffsets.Values)
+        {
+            var end = hostOff + blockSizeBytes;
+            if (end > maxRequiredEnd)
+            {
+                maxRequiredEnd = end;
+            }
+        }
+        maxRequiredEnd = AlignUp(maxRequiredEnd, OneMiB);
+
+        return new VhdxHostCompactionPlan(
+            MinPayloadHostOffset: minRequiredEnd,
+            CurrentHostFileSizeBytes: currentHostFileSizeBytes,
+            ProjectedHostFileSizeBytes: Math.Min(currentHostFileSizeBytes, maxRequiredEnd),
+            Moves: moves,
+            TotalBytesToMove: (ulong)moves.Count * blockSizeBytes);
+    }
+
+    private static List<(ulong Start, ulong End)> NormalizeIntervals(IReadOnlyList<(ulong Start, ulong End)> intervals)
+    {
+        if (intervals.Count == 0)
+        {
+            return [];
+        }
+
+        var sorted = intervals
+            .Where(x => x.End > x.Start)
+            .OrderBy(x => x.Start)
+            .ThenBy(x => x.End)
+            .ToList();
+
+        var merged = new List<(ulong Start, ulong End)>(sorted.Count);
+        foreach (var interval in sorted)
+        {
+            if (merged.Count == 0 || interval.Start > merged[^1].End)
+            {
+                merged.Add(interval);
+            }
+            else if (interval.End > merged[^1].End)
+            {
+                merged[^1] = (merged[^1].Start, interval.End);
+            }
+        }
+        return merged;
+    }
+
+    /// <summary>
+    /// Stage 2 Phase A: Copies retained host blocks into unreferenced free holes without touching the on-disk BAT.
+    /// Safe to cancel or crash at any byte because every destination hole is unreferenced by the committed BAT.
+    /// </summary>
+    public (ulong BlocksMoved, ulong BytesMoved, bool Cancelled) CopyHostBlocksForCompaction(
+        IReadOnlyList<VhdxHostBlockMove> moves,
+        Action<ulong, ulong, ulong, ulong>? onBlockMovedProgress = null,
+        Action<string>? faultInjectionHook = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+
+        if (moves.Count == 0)
+        {
+            return (0, 0, false);
+        }
+
+        var copyBuf = new byte[Math.Min(BlockSizeBytes, 16 * 1024 * 1024)];
+        var totalBlocks = (ulong)moves.Count;
+        var totalBytes = totalBlocks * BlockSizeBytes;
+
+        for (var i = 0; i < moves.Count; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return (0, 0, true);
+            }
+
+            var move = moves[i];
+            CopyHostBlock(move.SourceHostOffset, move.DestinationHostOffset, copyBuf);
+            faultInjectionHook?.Invoke("Stage2DuringBlockCopy");
+
+            var movedBlocks = (ulong)(i + 1);
+            onBlockMovedProgress?.Invoke(movedBlocks, totalBlocks, movedBlocks * BlockSizeBytes, totalBytes);
+        }
+
+        return (totalBlocks, totalBytes, false);
+    }
+
+    public void FlushStreamToDisk()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+        _stream.Flush(flushToDisk: true);
+    }
+
+    /// <summary>
+    /// Stage 2 Phase B: Atomically commits the compacted BAT entries and dual VHDX Headers under a tiny
+    /// WAL-protected mini-journal covering only BAT + Header 1 + Header 2.
+    /// </summary>
+    public void ApplyCompactionBatAndHeaders(
+        IReadOnlyList<VhdxHostBlockMove> moves,
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
+        Action? onWalBarrier = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+
+        foreach (var move in moves)
+        {
+            _bat[move.BatEntryIndex] = move.DestinationHostOffset | (ulong)VhdxBatPayloadState.FullyPresent;
+            _batDirty = true;
+        }
+
+        FlushBatAndHeaders(onBeforeRawFileOverwrite, onWalBarrier);
+    }
+
+    /// <summary>
+    /// Stage 2 Phase C: Truncates the unreferenced host tail AFTER the updated BAT and Headers are durably persisted.
+    /// Verifies that no FullyPresent BAT entry references any byte at or beyond newHostFileLengthBytes.
+    /// </summary>
+    public void TruncateHostFileTail(ulong newHostFileLengthBytes)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+
+        var alignedEnd = AlignUp(Math.Max(newHostFileLengthBytes, MinRequiredHostEndOffset), OneMiB);
+        var totalBlocks = TotalPayloadBlocks;
+        for (ulong blk = 0; blk < totalBlocks; blk++)
+        {
+            var mapping = GetPayloadBlockMapping(blk);
+            if (mapping.State == VhdxBatPayloadState.FullyPresent
+                && mapping.HostFileOffsetBytes + BlockSizeBytes > alignedEnd)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to truncate host VHDX to 0x{alignedEnd:X}: retained block {blk} extends to 0x{mapping.HostFileOffsetBytes + BlockSizeBytes:X}.");
+            }
+        }
+
+        if (alignedEnd < (ulong)_stream.Length)
+        {
+            _stream.SetLength((long)alignedEnd);
+            _stream.Flush(flushToDisk: true);
+        }
+    }
+
     public VhdxTruncateResult TruncateVirtualDisk(
         ulong newVirtualDiskSizeBytes,
         bool compactHostFile = true,
-        Action<ulong, byte[]>? onBeforeRawFileOverwrite = null)
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
+        Action? onWalBarrier = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
@@ -454,12 +885,11 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var oldVirtualSize = _virtualDiskSizeBytes;
         var oldHostSize = HostFileSizeBytes;
 
-        FlushBatAndHeaders(onBeforeRawFileOverwrite);
+        FlushBatAndHeaders(onBeforeRawFileOverwrite, onWalBarrier);
 
         var oldPayloadBlocks = ComputePayloadBlockCount(oldVirtualSize, BlockSizeBytes);
         var newPayloadBlocks = ComputePayloadBlockCount(newVirtualDiskSizeBytes, BlockSizeBytes);
 
-        var freedHostOffsets = new List<ulong>();
         ulong freedCount = 0;
         for (ulong blk = newPayloadBlocks; blk < oldPayloadBlocks; blk++)
         {
@@ -468,8 +898,6 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             var state = (VhdxBatPayloadState)(raw & 0x7UL);
             if (state == VhdxBatPayloadState.FullyPresent)
             {
-                var hostOffset = raw & 0xFFFF_FFFF_FFF0_0000UL;
-                freedHostOffsets.Add(hostOffset);
                 freedCount++;
             }
             if (raw != 0)
@@ -492,88 +920,44 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         ulong relocatedCount = 0;
         if (compactHostFile && !LeaveBlocksAllocated)
         {
-            ulong minPayloadHostOffset = OneMiB;
-            minPayloadHostOffset = Math.Max(minPayloadHostOffset, AlignUp(_activeHeader.LogOffset + _activeHeader.LogLength, OneMiB));
-            minPayloadHostOffset = Math.Max(minPayloadHostOffset, AlignUp(_batRegionOffset + _batRegionLength, OneMiB));
-            minPayloadHostOffset = Math.Max(minPayloadHostOffset, AlignUp(_metadataRegionOffset + _metadataRegionLength, OneMiB));
-
             var retained = new List<(ulong PayloadIdx, int BatIdx, ulong HostOffset)>();
-            var occupiedOffsets = new HashSet<ulong>();
             for (ulong blk = 0; blk < newPayloadBlocks; blk++)
             {
                 var mapping = GetPayloadBlockMapping(blk);
                 if (mapping.State == VhdxBatPayloadState.FullyPresent)
                 {
                     retained.Add((blk, mapping.BatEntryIndex, mapping.HostFileOffsetBytes));
-                    occupiedOffsets.Add(mapping.HostFileOffsetBytes);
                 }
             }
 
-            var freeSlots = freedHostOffsets
-                .Where(off => off >= minPayloadHostOffset && !occupiedOffsets.Contains(off))
-                .Distinct()
-                .OrderBy(off => off)
-                .ToList();
-
-            retained.Sort((a, b) => b.HostOffset.CompareTo(a.HostOffset));
-
-            var copyBuf = new byte[Math.Min(BlockSizeBytes, 4 * 1024 * 1024)];
-            var freeCursor = 0;
-            foreach (var item in retained)
+            var compPlan = ComputeHostCompactionPlan(ReservedSystemRegions, HostFileSizeBytes, BlockSizeBytes, retained);
+            var copyBuf = new byte[Math.Min(BlockSizeBytes, 16 * 1024 * 1024)];
+            foreach (var move in compPlan.Moves)
             {
-                if (freeCursor >= freeSlots.Count)
-                {
-                    break;
-                }
-                var targetSlot = freeSlots[freeCursor];
-                if (targetSlot >= item.HostOffset)
-                {
-                    break;
-                }
-
                 if (onBeforeRawFileOverwrite is not null)
                 {
                     var backup = new byte[BlockSizeBytes];
-                    ReadExactFile(targetSlot, backup);
-                    onBeforeRawFileOverwrite(targetSlot, backup);
+                    ReadExactFile(move.DestinationHostOffset, backup);
+                    onBeforeRawFileOverwrite(move.DestinationHostOffset, backup);
+                    onWalBarrier?.Invoke();
                 }
 
-                CopyHostBlock(item.HostOffset, targetSlot, copyBuf);
-                _bat[item.BatIdx] = targetSlot | (ulong)VhdxBatPayloadState.FullyPresent;
+                CopyHostBlock(move.SourceHostOffset, move.DestinationHostOffset, copyBuf);
+                _bat[move.BatEntryIndex] = move.DestinationHostOffset | (ulong)VhdxBatPayloadState.FullyPresent;
                 _batDirty = true;
-                occupiedOffsets.Remove(item.HostOffset);
-                occupiedOffsets.Add(targetSlot);
-                freeCursor++;
                 relocatedCount++;
             }
 
-            ulong maxRequiredEnd = minPayloadHostOffset;
-            for (ulong blk = 0; blk < newPayloadBlocks; blk++)
-            {
-                var mapping = GetPayloadBlockMapping(blk);
-                if (mapping.State == VhdxBatPayloadState.FullyPresent)
-                {
-                    var end = mapping.HostFileOffsetBytes + BlockSizeBytes;
-                    if (end > maxRequiredEnd)
-                    {
-                        maxRequiredEnd = end;
-                    }
-                }
-            }
-            maxRequiredEnd = AlignUp(maxRequiredEnd, OneMiB);
+            CommitMetadataBatAndHeaders(newVirtualDiskSizeBytes, onBeforeRawFileOverwrite, onWalBarrier);
 
-            UpdateVirtualDiskSizeMetadata(newVirtualDiskSizeBytes, onBeforeRawFileOverwrite);
-            _virtualDiskSizeBytes = newVirtualDiskSizeBytes;
-            FlushBatAndHeaders(onBeforeRawFileOverwrite);
-
-            if (maxRequiredEnd < (ulong)_stream.Length)
+            if (compPlan.ProjectedHostFileSizeBytes < (ulong)_stream.Length)
             {
-                // Back up the soon-to-be-truncated host tail bytes before SetLength so UndoJournal rollback is 100% byte-identical.
+                // Back up the soon-to-be-truncated host tail bytes before SetLength so single-stage rollback stays byte-identical.
                 if (onBeforeRawFileOverwrite is not null)
                 {
                     var curLen = (ulong)_stream.Length;
-                    const ulong chunkCap = 4UL * 1024 * 1024;
-                    var tailOff = maxRequiredEnd;
+                    const ulong chunkCap = 16UL * 1024 * 1024;
+                    var tailOff = compPlan.ProjectedHostFileSizeBytes;
                     while (tailOff < curLen)
                     {
                         var len = (int)Math.Min(chunkCap, curLen - tailOff);
@@ -582,16 +966,15 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
                         onBeforeRawFileOverwrite(tailOff, tailPre);
                         tailOff += (ulong)len;
                     }
+                    onWalBarrier?.Invoke();
                 }
-                _stream.SetLength((long)maxRequiredEnd);
+                _stream.SetLength((long)compPlan.ProjectedHostFileSizeBytes);
                 _stream.Flush(flushToDisk: true);
             }
         }
         else
         {
-            UpdateVirtualDiskSizeMetadata(newVirtualDiskSizeBytes, onBeforeRawFileOverwrite);
-            _virtualDiskSizeBytes = newVirtualDiskSizeBytes;
-            FlushBatAndHeaders(onBeforeRawFileOverwrite);
+            CommitMetadataBatAndHeaders(newVirtualDiskSizeBytes, onBeforeRawFileOverwrite, onWalBarrier);
         }
 
         return new VhdxTruncateResult(
@@ -610,14 +993,14 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         {
             return;
         }
-        FlushBatAndHeaders(onBeforeRawFileOverwrite: null);
+        FlushBatAndHeaders(onBeforeRawFileOverwrite: null, onWalBarrier: null);
     }
 
-    public void FlushWithJournal(Action<ulong, byte[]>? onBeforeRawFileOverwrite)
+    public void FlushWithJournal(Action<ulong, byte[]>? onBeforeRawFileOverwrite, Action? onWalBarrier = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
-        FlushBatAndHeaders(onBeforeRawFileOverwrite);
+        FlushBatAndHeaders(onBeforeRawFileOverwrite, onWalBarrier);
     }
 
     public void ReadRawHostFile(ulong hostOffset, Span<byte> destination)
@@ -626,21 +1009,72 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         ReadExactFile(hostOffset, destination);
     }
 
-    private void UpdateVirtualDiskSizeMetadata(ulong newVirtualDiskSizeBytes, Action<ulong, byte[]>? onBeforeRawFileOverwrite)
+    private void CommitMetadataBatAndHeaders(
+        ulong newVirtualDiskSizeBytes,
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite,
+        Action? onWalBarrier)
+    {
+        // Step 1: Record ALL pre-images (VirtualDiskSize, BAT, Header 1, Header 2) BEFORE any on-disk mutation
+        if (onBeforeRawFileOverwrite is not null)
+        {
+            var oldVds = new byte[8];
+            ReadExactFile(_virtualDiskSizeMetadataFileOffset, oldVds);
+            onBeforeRawFileOverwrite(_virtualDiskSizeMetadataFileOffset, oldVds);
+
+            if (_batDirty)
+            {
+                var oldBat = new byte[_batRegionLength];
+                ReadExactFile(_batRegionOffset, oldBat);
+                onBeforeRawFileOverwrite(_batRegionOffset, oldBat);
+            }
+
+            var oldH1 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header1Offset, oldH1);
+            onBeforeRawFileOverwrite(Header1Offset, oldH1);
+
+            var oldH2 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header2Offset, oldH2);
+            onBeforeRawFileOverwrite(Header2Offset, oldH2);
+
+            // Step 2: Single WAL flush barrier before mutating any on-disk byte
+            onWalBarrier?.Invoke();
+        }
+
+        // Step 3: Write VirtualDiskSize, BAT, and both Headers, then flush to disk
+        Span<byte> newVds = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(newVds, newVirtualDiskSizeBytes);
+        WriteExactFile(_virtualDiskSizeMetadataFileOffset, newVds);
+        _virtualDiskSizeBytes = newVirtualDiskSizeBytes;
+
+        WriteDirtyBatAndDualHeadersCore();
+    }
+
+    private void FlushBatAndHeaders(Action<ulong, byte[]>? onBeforeRawFileOverwrite, Action? onWalBarrier)
     {
         if (onBeforeRawFileOverwrite is not null)
         {
-            var oldBytes = new byte[8];
-            ReadExactFile(_virtualDiskSizeMetadataFileOffset, oldBytes);
-            onBeforeRawFileOverwrite(_virtualDiskSizeMetadataFileOffset, oldBytes);
+            if (_batDirty)
+            {
+                var oldBat = new byte[_batRegionLength];
+                ReadExactFile(_batRegionOffset, oldBat);
+                onBeforeRawFileOverwrite(_batRegionOffset, oldBat);
+            }
+
+            var oldH1 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header1Offset, oldH1);
+            onBeforeRawFileOverwrite(Header1Offset, oldH1);
+
+            var oldH2 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header2Offset, oldH2);
+            onBeforeRawFileOverwrite(Header2Offset, oldH2);
+
+            onWalBarrier?.Invoke();
         }
 
-        Span<byte> newBytes = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(newBytes, newVirtualDiskSizeBytes);
-        WriteExactFile(_virtualDiskSizeMetadataFileOffset, newBytes);
+        WriteDirtyBatAndDualHeadersCore();
     }
 
-    private void FlushBatAndHeaders(Action<ulong, byte[]>? onBeforeRawFileOverwrite)
+    private void WriteDirtyBatAndDualHeadersCore()
     {
         if (_batDirty)
         {
@@ -648,13 +1082,6 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             for (var i = 0; i < _bat.Length; i++)
             {
                 BinaryPrimitives.WriteUInt64LittleEndian(batBytes.AsSpan(i * 8, 8), _bat[i]);
-            }
-
-            if (onBeforeRawFileOverwrite is not null)
-            {
-                var oldBat = new byte[_batRegionLength];
-                ReadExactFile(_batRegionOffset, oldBat);
-                onBeforeRawFileOverwrite(_batRegionOffset, oldBat);
             }
 
             WriteExactFile(_batRegionOffset, batBytes);
@@ -666,8 +1093,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var firstSlot = _activeHeader.SlotIndex == 1 ? 2 : 1;
         var secondSlot = _activeHeader.SlotIndex;
 
-        WriteUpdatedHeaderSlot(firstSlot, _activeHeader.SequenceNumber + 1, newFileWriteGuid, newDataWriteGuid, onBeforeRawFileOverwrite);
-        WriteUpdatedHeaderSlot(secondSlot, _activeHeader.SequenceNumber + 2, newFileWriteGuid, newDataWriteGuid, onBeforeRawFileOverwrite);
+        WriteUpdatedHeaderSlot(firstSlot, _activeHeader.SequenceNumber + 1, newFileWriteGuid, newDataWriteGuid);
+        WriteUpdatedHeaderSlot(secondSlot, _activeHeader.SequenceNumber + 2, newFileWriteGuid, newDataWriteGuid);
 
         _header1 = ParseHeader(1, Header1Offset);
         _header2 = ParseHeader(2, Header2Offset);
@@ -680,17 +1107,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         int slotIndex,
         ulong sequenceNumber,
         Guid fileWriteGuid,
-        Guid dataWriteGuid,
-        Action<ulong, byte[]>? onBeforeRawFileOverwrite)
+        Guid dataWriteGuid)
     {
         var offset = slotIndex == 1 ? Header1Offset : Header2Offset;
         var buf = new byte[HeaderChecksummedSize];
-        ReadExactFile(offset, buf);
-
-        if (onBeforeRawFileOverwrite is not null)
-        {
-            onBeforeRawFileOverwrite(offset, (byte[])buf.Clone());
-        }
 
         ReadExactFile(_activeHeader.FileOffset, buf);
         HeaderSignature.CopyTo(buf.AsSpan(0, 4));
@@ -712,7 +1132,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var newEnd = alignedStart + BlockSizeBytes;
 
         _stream.SetLength((long)newEnd);
-        var zeros = new byte[Math.Min(BlockSizeBytes, 1024 * 1024)];
+        var zeros = new byte[Math.Min(BlockSizeBytes, 4 * 1024 * 1024)];
         ulong written = 0;
         while (written < BlockSizeBytes)
         {

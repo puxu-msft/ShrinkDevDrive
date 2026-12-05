@@ -48,6 +48,7 @@ public enum MigrationPhase
     RebuildingMetadata,
     ShrinkingGptAndVhdx,
     VerifyingMount,
+    CompactingHostVhdx,
     Completed
 }
 

@@ -109,6 +109,15 @@ public sealed class ReFsVolumeReader
         TrackSuperblockChecksum(backupSupb1, ref verifiedCount, failures);
         TrackSuperblockChecksum(backupSupb2, ref verifiedCount, failures);
 
+        var visitedSystemTreeBands = new HashSet<ulong>();
+        var cpc = primaryVbr.ClustersPerContainer;
+        if (cpc > 0)
+        {
+            visitedSystemTreeBands.Add(primarySupb.PhysicalLcn / cpc);
+            visitedSystemTreeBands.Add(backupSupb1.PhysicalLcn / cpc);
+            visitedSystemTreeBands.Add(backupSupb2.PhysicalLcn / cpc);
+        }
+
         var checkpoints = new List<ReFsCheckpoint>();
         for (var i = 0; i < primarySupb.CheckpointLcns.Count; i++)
         {
@@ -120,6 +129,10 @@ public sealed class ReFsVolumeReader
             var chkp = ReadCheckpoint(i, lcn, primaryVbr);
             TrackCheckpointChecksum(chkp, ref verifiedCount, failures);
             checkpoints.Add(chkp);
+            if (cpc > 0)
+            {
+                visitedSystemTreeBands.Add(chkp.PhysicalLcn / cpc);
+            }
         }
 
         if (checkpoints.Count == 0)
@@ -165,6 +178,7 @@ public sealed class ReFsVolumeReader
                 primaryVbr,
                 containerMap,
                 pages,
+                visitedSystemTreeBands,
                 ref verifiedCount,
                 failures,
                 maxPagesPerTree);
@@ -216,6 +230,7 @@ public sealed class ReFsVolumeReader
                     primaryVbr,
                     containerMap,
                     pages,
+                    visitedSystemTreeBands,
                     ref verifiedCount,
                     failures,
                     maxPagesPerTree);
@@ -242,7 +257,8 @@ public sealed class ReFsVolumeReader
             TotalChecksumsVerified: verifiedCount,
             TotalChecksumsFailed: failures.Count,
             ChecksumFailures: failures,
-            DiagnosticNotes: diagnostics);
+            DiagnosticNotes: diagnostics,
+            VisitedSystemTreeBands: visitedSystemTreeBands);
     }
 
     public ReFsSuperblock ReadSuperblock(string role, ulong physicalLcn, ReFsVbr vbr)
@@ -497,6 +513,7 @@ public sealed class ReFsVolumeReader
         ReFsVbr vbr,
         IReadOnlyDictionary<ulong, ReFsContainerMapping> containerMap,
         List<ReFsBPlusPage> collectedPages,
+        HashSet<ulong> visitedSystemTreeBands,
         ref int verifiedCount,
         List<ReFsChecksumFailure> globalFailures,
         int maxPages)
@@ -516,6 +533,8 @@ public sealed class ReFsVolumeReader
         ulong tableIdLow = 0;
         ulong tableIdHigh = 0;
         byte[] rootDesc = [];
+        var cpc = vbr.ClustersPerContainer;
+        var clustersPerPage = (int)vbr.ClustersPerMetadataPage;
 
         while (queue.Count > 0 && totalPages < maxPages)
         {
@@ -529,6 +548,17 @@ public sealed class ReFsVolumeReader
             try
             {
                 page = ReadBPlusPage(currentRef, isPhysicalAddressed, vbr, containerMap, out var failure);
+                if (cpc > 0)
+                {
+                    var refLcns = new[] { currentRef.Lcn0, currentRef.Lcn1, currentRef.Lcn2, currentRef.Lcn3 };
+                    for (var ci = 0; ci < clustersPerPage; ci++)
+                    {
+                        var lcn = refLcns[ci];
+                        if (lcn == 0 && ci > 0) lcn = refLcns[0] + (ulong)ci;
+                        var plcn = isPhysicalAddressed ? lcn : TranslateVlcnToPlcn(lcn, vbr, containerMap);
+                        visitedSystemTreeBands.Add(plcn / cpc);
+                    }
+                }
                 if (failure is not null)
                 {
                     ckFailed++;

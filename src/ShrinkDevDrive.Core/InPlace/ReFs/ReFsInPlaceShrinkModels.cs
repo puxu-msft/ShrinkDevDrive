@@ -8,6 +8,7 @@ public enum ReFsInPlaceShrinkPhase
     RebuildingMetadata,
     ShrinkingGptAndVhdx,
     VerifyingMount,
+    CompactingHostVhdx,
     Completed
 }
 
@@ -18,7 +19,9 @@ public sealed record ReFsInPlaceShrinkProgress(
     int TotalContainersToRelocate,
     ulong BytesRelocated,
     ulong TotalBytesToRelocate,
-    string Message);
+    string Message,
+    ulong HostBlocksMoved = 0,
+    ulong TotalHostBlocksToMove = 0);
 
 public sealed record ReFsOfflineProbeSummary(
     bool IsReFs,
@@ -51,7 +54,9 @@ public sealed record ReFsInPlaceShrinkOptions(
     Action<string>? PostShrinkMountValidator = null,
     Action<string>? PreRollbackCleanup = null,
     IProgress<ReFsInPlaceShrinkProgress>? Progress = null,
-    CancellationToken CancellationToken = default);
+    CancellationToken CancellationToken = default,
+    bool ReclaimFreeLowRegionVhdxBlocks = true,
+    Action<string>? PreStage2Detach = null);
 
 public sealed record ReFsContainerRelocationPlan(
     ulong ContainerId,
@@ -84,7 +89,12 @@ public sealed record ReFsInPlaceShrinkPlan(
     ulong HighRegionVhdxHostBytes = 0,
     ulong EstimatedHostBytesReclaimed = 0,
     ulong EstimatedUndoJournalBytes = 0,
-    bool IsLiveMountedSampling = false);
+    bool IsLiveMountedSampling = false,
+    ulong UnmappedLowRegionVhdxBlocks = 0,
+    ulong EstimatedLowRegionHostBytesReclaimed = 0,
+    ulong EstimatedHighRegionHostBytesReclaimed = 0,
+    ulong EstimatedStage2HostBlocksToMove = 0,
+    ulong EstimatedStage2HostMoveBytes = 0);
 
 public sealed record ReFsInPlaceShrinkResult(
     bool Succeeded,
@@ -104,4 +114,10 @@ public sealed record ReFsInPlaceShrinkResult(
     int RollbackEntriesReplayed,
     IReadOnlyList<string> Notes,
     bool MountVerificationPassed = false,
-    ulong ReclaimedMetadataPoolBytes = 0);
+    ulong ReclaimedMetadataPoolBytes = 0,
+    ulong UnmappedLowRegionVhdxBlocks = 0,
+    ulong LowRegionHostBytesReclaimed = 0,
+    ulong Stage2HostBlocksMoved = 0,
+    ulong Stage2HostBytesMoved = 0,
+    ulong Stage1UndoJournalPeakBytes = 0,
+    bool Stage2CompactionCancelled = false);

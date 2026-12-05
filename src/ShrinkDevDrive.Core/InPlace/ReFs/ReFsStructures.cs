@@ -197,4 +197,5 @@ public sealed record ReFsVolumeSnapshot(
     int TotalChecksumsVerified,
     int TotalChecksumsFailed,
     IReadOnlyList<ReFsChecksumFailure> ChecksumFailures,
-    IReadOnlyList<string> DiagnosticNotes);
+    IReadOnlyList<string> DiagnosticNotes,
+    IReadOnlySet<ulong>? VisitedSystemTreeBands = null);
