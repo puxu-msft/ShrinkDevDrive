@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>shrinkdevdrive</AssemblyName>
+    <RootNamespace>ShrinkDevDrive.Cli</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.CommandLine" Version="3.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ShrinkDevDrive.Core\ShrinkDevDrive.Core.csproj" />
+  </ItemGroup>
+</Project>

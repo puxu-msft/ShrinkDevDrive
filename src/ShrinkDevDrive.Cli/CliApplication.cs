@@ -1,0 +1,714 @@
+using System.CommandLine;
+using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.Ipc;
+using ShrinkDevDrive.Core.Migration;
+using ShrinkDevDrive.Core.Native;
+using ShrinkDevDrive.Core.Utilities;
+using ShrinkDevDrive.Core.Volume;
+using ShrinkDevDrive.Core.Workflows;
+
+namespace ShrinkDevDrive.Cli;
+
+public sealed class CliApplication
+{
+    private readonly IShrinkOrchestrator _orchestrator;
+    private readonly IVolumeService _volumeService;
+    private readonly IRecoveryService _recoveryService;
+    private readonly IVhdxDiscoveryService _discoveryService;
+    private readonly Func<PrivilegeActivationResult> _privilegeProvider;
+    private readonly Action _hardenElevatedPrivileges;
+    private readonly TextWriter _stdout;
+    private readonly TextWriter _stderr;
+    private readonly Func<string, bool> _confirmPrompt;
+    private readonly CliOutputFormatter _formatter;
+
+    public CliApplication(
+        IShrinkOrchestrator? orchestrator = null,
+        IVolumeService? volumeService = null,
+        IRecoveryService? recoveryService = null,
+        IVhdxDiscoveryService? discoveryService = null,
+        Func<PrivilegeActivationResult>? privilegeProvider = null,
+        Action? hardenElevatedPrivileges = null,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        Func<string, bool>? confirmPrompt = null,
+        bool? isInteractiveTerminal = null)
+    {
+        _orchestrator = orchestrator ?? new ShrinkOrchestrator();
+        _volumeService = volumeService ?? new VolumeService();
+        _recoveryService = recoveryService ?? new RecoveryService();
+        _discoveryService = discoveryService ?? new VhdxDiscoveryService(volume: _volumeService);
+        _privilegeProvider = privilegeProvider ?? PrivilegeManager.TryEnableMigrationPrivileges;
+        _hardenElevatedPrivileges = hardenElevatedPrivileges ?? DefaultHardenElevatedPrivileges;
+        _stdout = stdout ?? Console.Out;
+        _stderr = stderr ?? Console.Error;
+        var interactive = isInteractiveTerminal ?? (!Console.IsOutputRedirected && !Console.IsInputRedirected);
+        _confirmPrompt = confirmPrompt ?? (prompt => DefaultConfirmPrompt(prompt, interactive, _stdout, _stderr));
+        _formatter = new CliOutputFormatter(_stdout, _stderr, interactive);
+    }
+
+    private static void DefaultHardenElevatedPrivileges()
+    {
+        if (PrivilegeManager.IsAdministrator())
+        {
+            _ = PrivilegeManager.HardenProcessPrivileges();
+        }
+    }
+
+    public static CliApplication CreateDefault() => new();
+
+    public Task<int> InvokeAsync(string[] args, CancellationToken cancellationToken = default)
+    {
+        var root = BuildRootCommand();
+        var parseResult = root.Parse(args);
+        if (parseResult.Errors.Count > 0)
+        {
+            var jsonRequested = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
+            var message = string.Join("; ", parseResult.Errors.Select(e => e.Message));
+            _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "PARSE_ERROR", message, jsonRequested);
+            return Task.FromResult(ExitCodes.InvalidArgumentsOrPrecheckBlocked);
+        }
+
+        var config = new InvocationConfiguration
+        {
+            Output = _stdout,
+            Error = _stderr,
+            EnableDefaultExceptionHandler = false
+        };
+
+        return parseResult.InvokeAsync(config, cancellationToken);
+    }
+
+    public RootCommand BuildRootCommand()
+    {
+        var root = new RootCommand("ShrinkDevDrive — Compact and shrink VHDX, ReFS, Dev Drive, and NTFS virtual disks without Hyper-V.");
+
+        var jsonOption = new Option<bool>("--json")
+        {
+            Description = "Emit machine-readable JSON output to stdout.",
+            Recursive = true
+        };
+        root.Add(jsonOption);
+
+        root.Add(BuildEnvCommand(jsonOption));
+        root.Add(BuildDiscoverCommand(jsonOption));
+        root.Add(BuildInspectCommand(jsonOption));
+        root.Add(BuildCompactCommand(jsonOption));
+        root.Add(BuildShrinkCommand(jsonOption));
+        root.Add(BuildRecoverCommand(jsonOption));
+        root.Add(BuildWorkerCommand());
+
+        return root;
+    }
+
+    private Command BuildEnvCommand(Option<bool> jsonOption)
+    {
+        var cmd = new Command("env", "Check OS version, Administrator privileges, tokens, Dev Drive support, and AutoAttach VHDXs.");
+        cmd.SetAction((parseResult, _) =>
+        {
+            var json = parseResult.GetValue(jsonOption);
+            return ExecuteGuarded(json, () =>
+            {
+                var privs = _privilegeProvider();
+                var devDrive = _volumeService.QueryDevDriveStatus();
+                var autoAttach = _volumeService.GetAutoAttachVirtualDisks();
+                var tokenPrivileges = PrivilegeManager.GetTokenPrivileges();
+                var payload = new EnvCheckPayload(
+                    OsVersion: Environment.OSVersion.ToString(),
+                    DotNetRuntime: Environment.Version.ToString(),
+                    IsAdministrator: privs.IsAdministrator,
+                    Privileges: privs,
+                    DevDriveStatus: devDrive,
+                    AutoAttachVirtualDisks: autoAttach,
+                    TokenPrivileges: tokenPrivileges);
+
+                _formatter.WriteEnvCheck(payload, json);
+                return ExitCodes.Success;
+            });
+        });
+        return cmd;
+    }
+
+    private Command BuildDiscoverCommand(Option<bool> jsonOption)
+    {
+        var cmd = new Command("discover", "Discover local VHDX files and mounted Dev Drives without requiring Administrator privileges.");
+        cmd.SetAction((parseResult, ct) =>
+        {
+            var json = parseResult.GetValue(jsonOption);
+            return ExecuteGuarded(json, () =>
+            {
+                var report = _discoveryService.Discover(ct);
+                _formatter.WriteDiscovery(report, json);
+                return ExitCodes.Success;
+            });
+        });
+        return cmd;
+    }
+
+    private Command BuildWorkerCommand()
+    {
+        var pipeOpt = new Option<string>("--pipe") { Description = "Host Named Pipe identifier.", Required = true };
+        var tokenFileOpt = new Option<string>("--token-file") { Description = "Path to one-time ACL-protected auth token file.", Required = true };
+
+        var cmd = new Command("worker", "Internal short-lived Named Pipe IPC worker endpoint.")
+        {
+            Hidden = true
+        };
+        cmd.Add(pipeOpt);
+        cmd.Add(tokenFileOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var pipeName = parseResult.GetValue(pipeOpt)!;
+            var tokenFile = parseResult.GetValue(tokenFileOpt)!;
+
+            try
+            {
+                var handler = new WorkerIpcHandler(_orchestrator, _volumeService, _recoveryService, _discoveryService);
+                return await handler.RunAsync(pipeName, tokenFile, outerCancellation: ct).ConfigureAwait(false);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                _stderr.WriteLine($"[WORKER AUTH ERROR] {ex.Message}");
+                return ExitCodes.ExecutionFailed;
+            }
+            catch (OperationCanceledException)
+            {
+                return ExitCodes.CancelledByUser;
+            }
+            catch (Exception ex)
+            {
+                _stderr.WriteLine($"[WORKER ERROR] {ex.Message}");
+                return ExitCodes.ExecutionFailed;
+            }
+        });
+
+        return cmd;
+    }
+
+    private Command BuildInspectCommand(Option<bool> jsonOption)
+    {
+        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
+        var attachRoOpt = new Option<bool>("--attach-ro")
+        {
+            Description = "Temporarily attach a detached VHDX read-only (requires Administrator) to inspect partitions and volumes."
+        };
+
+        var cmd = new Command("inspect", "Inspect VHDX metadata, partition layout, volume usage, Dev Drive status, and safe minimum shrink size.");
+        cmd.Add(vhdxArg);
+        cmd.Add(attachRoOpt);
+
+        cmd.SetAction((parseResult, _) =>
+        {
+            var vhdxPath = parseResult.GetValue(vhdxArg)!;
+            var attachRo = parseResult.GetValue(attachRoOpt);
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                var report = _orchestrator.Inspect(vhdxPath, attachReadOnlyIfDetached: attachRo);
+                var (minSafe, basis) = EstimateMinimumSafeForInspect(report);
+                _formatter.WriteInspection(new InspectPayload(report, minSafe, basis), json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
+    private Command BuildCompactCommand(Option<bool> jsonOption)
+    {
+        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
+        var noRetrimOpt = new Option<bool>("--no-retrim") { Description = "Skip ReTrim (TRIM/UNMAP) before CompactVirtualDisk." };
+        var noZeroScanOpt = new Option<bool>("--no-zero-scan") { Description = "Pass COMPACT_VIRTUAL_DISK_FLAG_NO_ZERO_SCAN (faster trim-only compaction)." };
+        var dryRunOpt = new Option<bool>("--dry-run") { Description = "Preview the compact plan without modifying the VHDX." };
+        var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
+
+        var cmd = new Command("compact", "ReTrim volume(s) and compact a dynamic VHDX using virtdisk.dll without Hyper-V.");
+        cmd.Add(vhdxArg);
+        cmd.Add(noRetrimOpt);
+        cmd.Add(noZeroScanOpt);
+        cmd.Add(dryRunOpt);
+        cmd.Add(yesOpt);
+
+        cmd.SetAction((parseResult, ct) =>
+        {
+            var vhdxPath = parseResult.GetValue(vhdxArg)!;
+            var reTrim = !parseResult.GetValue(noRetrimOpt);
+            var zeroScan = !parseResult.GetValue(noZeroScanOpt);
+            var dryRun = parseResult.GetValue(dryRunOpt);
+            var yes = parseResult.GetValue(yesOpt);
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                var options = new CompactWorkflowOptions(vhdxPath, ReTrimBeforeCompact: reTrim, ZeroScan: zeroScan);
+                var plan = _orchestrator.PlanCompact(options, ct);
+
+                if (dryRun)
+                {
+                    _formatter.WriteCompactPlan(plan, dryRun: true, json);
+                    return ResolvePlanExitCode(plan.Blockers);
+                }
+
+                if (!plan.CanProceed)
+                {
+                    _formatter.WriteCompactPlan(plan, dryRun: false, json);
+                    return ResolvePlanExitCode(plan.Blockers);
+                }
+
+                if (!yes)
+                {
+                    if (!json)
+                    {
+                        _formatter.WriteCompactPlan(plan, dryRun: false, json: false);
+                    }
+                    if (!_confirmPrompt($"Proceed with compacting '{plan.VhdxPath}'? [y/N]: "))
+                    {
+                        _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Operation cancelled by user (pass --yes for non-interactive execution).", json);
+                        return ExitCodes.CancelledByUser;
+                    }
+                }
+
+                _hardenElevatedPrivileges();
+                var result = _orchestrator.Compact(options, ct);
+                _formatter.WriteCompactResult(result, json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
+    private Command BuildShrinkCommand(Option<bool> jsonOption)
+    {
+        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
+        var sizeOpt = new Option<string>("--size", "-s")
+        {
+            Description = "Target virtual size (e.g. 50G, 50GiB, 50GB, 512M, 1.5T, 107374182400). K/M/G/T & *iB are binary (1024); KB/MB/GB/TB are decimal (1000).",
+            Required = true
+        };
+        var strategyOpt = new Option<string>("--strategy")
+        {
+            Description = "Shrink strategy: auto (default, prefers ReFsInPlace / NativeNtfsInPlace), refs-inplace, ntfs-inplace, inplace (auto by FS), or rebuild.",
+            DefaultValueFactory = _ => "auto"
+        };
+        var noReclaimPoolsOpt = new Option<bool>("--no-reclaim-metadata-pools")
+        {
+            Description = "Do not reclaim excess empty ContainerAlloc/SmallAlloc metadata reserve pools during ReFS in-place shrink (default reclaims them)."
+        };
+        var stagingDirOpt = new Option<string?>("--staging-dir")
+        {
+            Description = "Optional directory for staging VHDX (RebuildAndMigrate) or temporary .shrink-undo journal (ReFsInPlace)."
+        };
+        var downgradeDevDriveOpt = new Option<bool>("--downgrade-devdrive")
+        {
+            Description = "Rebuild a Dev Drive as a standard ReFS volume to allow shrinking below the Windows 50 GiB minimum (requires --strategy rebuild)."
+        };
+        var noHashVerifyOpt = new Option<bool>("--no-hash-verify")
+        {
+            Description = "Skip SHA-256 content hashing during post-migration verification (RebuildAndMigrate only)."
+        };
+        var deleteBackupOpt = new Option<bool>("--delete-backup")
+        {
+            Description = "Delete the original VHDX backup after post-swap validation succeeds (RebuildAndMigrate only)."
+        };
+        var allowOnlineSourceOpt = new Option<bool>("--allow-online-source")
+        {
+            Description = "Skip read-only quiesce remount for a live RW mounted source (RebuildAndMigrate only; risk of inconsistent copy)."
+        };
+        var noRestoreMountsOpt = new Option<bool>("--no-restore-mounts")
+        {
+            Description = "Do not automatically restore original drive letters and mount points after shrink."
+        };
+        var dryRunOpt = new Option<bool>("--dry-run")
+        {
+            Description = "Analyze the VHDX and emit the full ShrinkPlan without modifying any files or disks."
+        };
+        var yesOpt = new Option<bool>("--yes", "-y")
+        {
+            Description = "Skip interactive confirmation prompt."
+        };
+
+        var cmd = new Command("shrink", "Shrink a VHDX virtual disk (in-place ReFS 3.14 / NTFS shrink by default, or high-fidelity rebuild+migrate fallback).");
+        cmd.Add(vhdxArg);
+        cmd.Add(sizeOpt);
+        cmd.Add(strategyOpt);
+        cmd.Add(noReclaimPoolsOpt);
+        cmd.Add(stagingDirOpt);
+        cmd.Add(downgradeDevDriveOpt);
+        cmd.Add(noHashVerifyOpt);
+        cmd.Add(deleteBackupOpt);
+        cmd.Add(allowOnlineSourceOpt);
+        cmd.Add(noRestoreMountsOpt);
+        cmd.Add(dryRunOpt);
+        cmd.Add(yesOpt);
+
+        cmd.SetAction((parseResult, ct) =>
+        {
+            var vhdxPath = parseResult.GetValue(vhdxArg)!;
+            var rawSize = parseResult.GetValue(sizeOpt)!;
+            var strategyText = parseResult.GetValue(strategyOpt) ?? "auto";
+            var reclaimPools = !parseResult.GetValue(noReclaimPoolsOpt);
+            var stagingDir = parseResult.GetValue(stagingDirOpt);
+            var downgradeDevDrive = parseResult.GetValue(downgradeDevDriveOpt);
+            var noHashVerify = parseResult.GetValue(noHashVerifyOpt);
+            var deleteBackup = parseResult.GetValue(deleteBackupOpt);
+            var allowOnline = parseResult.GetValue(allowOnlineSourceOpt);
+            var restoreMounts = !parseResult.GetValue(noRestoreMountsOpt);
+            var dryRun = parseResult.GetValue(dryRunOpt);
+            var yes = parseResult.GetValue(yesOpt);
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                if (!ByteSizeParser.TryParse(rawSize, out var parsedSize, out var sizeError) || parsedSize is null)
+                {
+                    _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "INVALID_SIZE", sizeError ?? "Invalid size.", json);
+                    return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                }
+
+                if (!TryParseStrategy(strategyText, vhdxPath, out var strategy))
+                {
+                    _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "INVALID_STRATEGY",
+                        $"Unsupported --strategy '{strategyText}'. Allowed values: auto, refs-inplace, ntfs-inplace, inplace, rebuild.", json);
+                    return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                }
+
+                var options = new ShrinkWorkflowOptions(
+                    VhdxPath: vhdxPath,
+                    TargetVirtualSizeBytes: parsedSize.Bytes,
+                    Strategy: strategy,
+                    VerifyContentHashes: !noHashVerify,
+                    KeepBackup: !deleteBackup,
+                    RestoreDriveLetter: restoreMounts,
+                    DowngradeDevDriveToStandardReFs: downgradeDevDrive,
+                    AllowOnlineSource: allowOnline,
+                    StagingDirectory: stagingDir,
+                    ReclaimExcessMetadataPools: reclaimPools);
+
+                var plan = _orchestrator.PlanShrink(options, ct);
+
+                if (dryRun)
+                {
+                    _formatter.WriteShrinkPlan(plan, parsedSize, dryRun: true, json);
+                    return ResolvePlanExitCode(plan.Blockers);
+                }
+
+                if (!plan.CanProceed)
+                {
+                    _formatter.WriteShrinkPlan(plan, parsedSize, dryRun: false, json);
+                    return ResolvePlanExitCode(plan.Blockers);
+                }
+
+                if (!yes)
+                {
+                    if (!json)
+                    {
+                        _formatter.WriteShrinkPlan(plan, parsedSize, dryRun: false, json: false);
+                    }
+                    if (!_confirmPrompt($"Proceed with shrinking '{plan.VhdxPath}' to {parsedSize.FormatBinary()} via {plan.SelectedStrategy}? [y/N]: "))
+                    {
+                        _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Operation cancelled by user (pass --yes for non-interactive execution).", json);
+                        return ExitCodes.CancelledByUser;
+                    }
+                }
+
+                _hardenElevatedPrivileges();
+                var progress = _formatter.CreateMigrationProgressReporter(json);
+                var result = _orchestrator.Shrink(options, progress, ct);
+                _formatter.WriteShrinkResult(result, json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
+    private Command BuildRecoverCommand(Option<bool> jsonOption)
+    {
+        var pathArg = new Argument<string>("path") { Description = "Path to a VHDX file, .shrink-journal.json file, or directory to scan." };
+        var recursiveOpt = new Option<bool>("--recursive", "-r") { Description = "Scan subdirectories recursively." };
+        var listOpt = new Option<bool>("--list") { Description = "List pending journals, orphan staging VHDXs, and backups (read-only)." };
+        var applyOpt = new Option<bool>("--apply") { Description = "Apply full safe recovery (equivalent to --rollback --cleanup-staging)." };
+        var rollbackOpt = new Option<bool>("--rollback") { Description = "Roll back incomplete swap journals and restore original backups." };
+        var cleanupStagingOpt = new Option<bool>("--cleanup-staging") { Description = "Detach (if needed) and delete orphan .shrink-staging-*.vhdx files." };
+        var deleteJournalOpt = new Option<bool>("--delete-journal") { Description = "Remove journal file after successful rollback." };
+        var dryRunOpt = new Option<bool>("--dry-run") { Description = "Preview recovery actions without modifying files." };
+        var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
+
+        var cmd = new Command("recover", "Scan, roll back incomplete swap journals, and clean up orphan staging VHDX files.");
+        cmd.Add(pathArg);
+        cmd.Add(recursiveOpt);
+        cmd.Add(listOpt);
+        cmd.Add(applyOpt);
+        cmd.Add(rollbackOpt);
+        cmd.Add(cleanupStagingOpt);
+        cmd.Add(deleteJournalOpt);
+        cmd.Add(dryRunOpt);
+        cmd.Add(yesOpt);
+
+        cmd.SetAction((parseResult, _) =>
+        {
+            var path = parseResult.GetValue(pathArg)!;
+            var recursive = parseResult.GetValue(recursiveOpt);
+            var listOnly = parseResult.GetValue(listOpt);
+            var applyAll = parseResult.GetValue(applyOpt);
+            var doRollback = applyAll || parseResult.GetValue(rollbackOpt);
+            var doCleanup = applyAll || parseResult.GetValue(cleanupStagingOpt);
+            var deleteJournal = parseResult.GetValue(deleteJournalOpt);
+            var dryRun = parseResult.GetValue(dryRunOpt);
+            var yes = parseResult.GetValue(yesOpt);
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                var scan = _recoveryService.Scan(path, recursive);
+
+                // Default to listing when no mutating action flag is passed (or when --list / --dry-run is passed).
+                if (listOnly || dryRun || (!doRollback && !doCleanup))
+                {
+                    _formatter.WriteRecoveryScan(scan, json);
+                    return ExitCodes.Success;
+                }
+
+                var journalsToRollback = doRollback
+                    ? scan.Journals.Where(j => j.NeedsRollback).ToList()
+                    : new List<DiscoveredJournal>();
+                var undoJournalsToRollback = doRollback
+                    ? scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback).ToList()
+                    : new List<DiscoveredUndoJournal>();
+                var staleUndoToClean = doCleanup
+                    ? scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback).ToList()
+                    : new List<DiscoveredUndoJournal>();
+                var initialStagingToClean = doCleanup
+                    ? scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || doRollback).ToList()
+                    : new List<OrphanStagingFile>();
+
+                if (journalsToRollback.Count == 0
+                    && undoJournalsToRollback.Count == 0
+                    && staleUndoToClean.Count == 0
+                    && initialStagingToClean.Count == 0)
+                {
+                    _formatter.WriteRecoveryAction(
+                        new RecoveryActionResult(Array.Empty<string>(), Array.Empty<string>(), ["Nothing to roll back or clean up."], Array.Empty<string>(), Array.Empty<string>()),
+                        scan,
+                        json);
+                    return ExitCodes.Success;
+                }
+
+                if (!yes)
+                {
+                    if (!json)
+                    {
+                        _formatter.WriteRecoveryScan(scan, json: false);
+                    }
+                    var stagingPromptHint = doCleanup
+                        ? $"{initialStagingToClean.Count} existing (plus any restored during rollback)"
+                        : "0";
+                    if (!_confirmPrompt($"Proceed with rolling back {journalsToRollback.Count} swap journal(s), {undoJournalsToRollback.Count} undo journal(s), and deleting {stagingPromptHint} orphan staging file(s) + {staleUndoToClean.Count} stale undo file(s)? [y/N]: "))
+                    {
+                        _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Recovery cancelled by user (pass --yes for non-interactive execution).", json);
+                        return ExitCodes.CancelledByUser;
+                    }
+                }
+
+                _hardenElevatedPrivileges();
+                var rolledBack = new List<string>();
+                var rolledBackUndo = new List<string>();
+                var cleanedUndo = new List<string>();
+                var notes = new List<string>();
+
+                foreach (var j in journalsToRollback)
+                {
+                    _recoveryService.RollbackJournal(j.JournalPath, deleteJournalAfterRollback: deleteJournal);
+                    rolledBack.Add(j.JournalPath);
+                }
+
+                foreach (var u in undoJournalsToRollback)
+                {
+                    var replayed = _recoveryService.RollbackUndoJournal(u.JournalPath, deleteJournalAfterRollback: true);
+                    rolledBackUndo.Add(u.JournalPath);
+                    notes.Add($"Rolled back in-place undo journal '{u.JournalPath}' ({replayed} frame(s) replayed).");
+                }
+
+                var cleaned = new List<string>();
+                if (doCleanup)
+                {
+                    // Re-scan after rollback so aborted replacement files moved back to NewPath are discovered and unprotected.
+                    var refreshed = doRollback ? _recoveryService.Scan(path, recursive) : scan;
+                    var protectedPaths = refreshed.Journals
+                        .Where(j => j.NeedsRollback)
+                        .SelectMany(j => new[] { Path.GetFullPath(j.Journal.NewPath), Path.GetFullPath(j.Journal.BackupPath) })
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    var cleanupTargets = refreshed.OrphanStagingFiles
+                        .Where(s => !protectedPaths.Contains(Path.GetFullPath(s.Path)))
+                        .Select(s => s.Path)
+                        .ToList();
+
+                    if (cleanupTargets.Count > 0)
+                    {
+                        var cleanupRes = _recoveryService.CleanupOrphanStagingFiles(cleanupTargets, protectedPaths);
+                        cleaned.AddRange(cleanupRes.CleanedStagingFiles);
+                        notes.AddRange(cleanupRes.Notes);
+                    }
+
+                    foreach (var staleUndo in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback))
+                    {
+                        if (_recoveryService.CleanupUndoJournal(staleUndo.JournalPath))
+                        {
+                            cleanedUndo.Add(staleUndo.JournalPath);
+                            notes.Add($"Deleted stale undo journal '{staleUndo.JournalPath}'.");
+                        }
+                    }
+                }
+
+                _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo), scan, json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
+    private Task<int> ExecuteGuarded(bool json, Func<int> body)
+    {
+        try
+        {
+            return Task.FromResult(body());
+        }
+        catch (ElevationRequiredException ex)
+        {
+            _formatter.WriteError(ExitCodes.ElevationRequired, "ELEVATION_REQUIRED", ex.Message, json);
+            return Task.FromResult(ExitCodes.ElevationRequired);
+        }
+        catch (VolumeInUseException ex)
+        {
+            _formatter.WriteError(ExitCodes.VolumeLocked, "VOLUME_IN_USE", ex.Message, json, ex.OccupyingProcesses);
+            return Task.FromResult(ExitCodes.VolumeLocked);
+        }
+        catch (OperationCanceledException)
+        {
+            _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Operation cancelled.", json);
+            return Task.FromResult(ExitCodes.CancelledByUser);
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or FileNotFoundException)
+        {
+            _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "INVALID_INPUT", ex.Message, json);
+            return Task.FromResult(ExitCodes.InvalidArgumentsOrPrecheckBlocked);
+        }
+        catch (Exception ex)
+        {
+            _formatter.WriteError(ExitCodes.ExecutionFailed, "EXECUTION_FAILED", ex.Message, json);
+            return Task.FromResult(ExitCodes.ExecutionFailed);
+        }
+    }
+
+    private static int ResolvePlanExitCode(IReadOnlyList<PlanBlocker> blockers)
+    {
+        if (blockers.Count == 0) return ExitCodes.Success;
+        if (blockers.Any(b => b.Code == "ELEVATION_REQUIRED")) return ExitCodes.ElevationRequired;
+        if (blockers.Any(b => b.Code == "VOLUME_IN_USE")) return ExitCodes.VolumeLocked;
+        return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+    }
+
+    private bool TryParseStrategy(string text, string vhdxPath, out ShrinkStrategy strategy)
+    {
+        switch (text.Trim().ToLowerInvariant())
+        {
+            case "auto":
+                strategy = ShrinkStrategy.Auto;
+                return true;
+            case "refs-inplace" or "refs":
+                strategy = ShrinkStrategy.ReFsInPlace;
+                return true;
+            case "ntfs-inplace" or "ntfs" or "native":
+                strategy = ShrinkStrategy.NativeNtfsInPlace;
+                return true;
+            case "inplace":
+                strategy = ResolveGenericInPlaceStrategy(vhdxPath);
+                return true;
+            case "rebuild" or "migrate":
+                strategy = ShrinkStrategy.RebuildAndMigrate;
+                return true;
+            default:
+                strategy = ShrinkStrategy.Auto;
+                return false;
+        }
+    }
+
+    private ShrinkStrategy ResolveGenericInPlaceStrategy(string vhdxPath)
+    {
+        try
+        {
+            var report = _orchestrator.Inspect(vhdxPath, attachReadOnlyIfDetached: false);
+            var vol = report.Volumes.FirstOrDefault();
+            if (vol is not null && vol.FileSystem.Equals("NTFS", StringComparison.OrdinalIgnoreCase))
+            {
+                return ShrinkStrategy.NativeNtfsInPlace;
+            }
+            if (report.ReFsInPlaceSummary?.IsReFs == true
+                || (vol is not null && vol.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase)))
+            {
+                return ShrinkStrategy.ReFsInPlace;
+            }
+        }
+        catch
+        {
+            // Fall through to ReFsInPlace / NativeNtfsInPlace pre-check validation
+        }
+        return ShrinkStrategy.NativeNtfsInPlace;
+    }
+
+    private static (ulong? MinSafe, string? Basis) EstimateMinimumSafeForInspect(VhdxInspectionReport report)
+    {
+        var vol = report.Volumes.FirstOrDefault();
+        if (vol is null)
+        {
+            if (report.ReFsInPlaceSummary is { IsReFs: true, SupportsInPlaceShrink: true } probe)
+            {
+                const ulong containerBytes = 64UL * 1024 * 1024;
+                var minSafeOffline = (ulong)(probe.ActiveDataContainers + probe.RedoLogBands + 12) * containerBytes + 64UL * 1024 * 1024;
+                return (minSafeOffline, $"ReFS {probe.Version} offline in-place estimate ({probe.ActiveDataContainers} active data containers + {probe.RedoLogBands} Redo Log bands)");
+            }
+            return (null, "Attach VHDX (or pass --attach-ro as Administrator) to inspect volume usage and estimate safe shrink minimum.");
+        }
+
+        var isDevDrive = vol.DevDrive?.IsDevDrive == true;
+        if (report.ReFsInPlaceSummary is { IsReFs: true, SupportsInPlaceShrink: true } reFsProbe)
+        {
+            const ulong containerBytes = 64UL * 1024 * 1024;
+            var minSafeInPlace = (ulong)(reFsProbe.ActiveDataContainers + reFsProbe.RedoLogBands + 12) * containerBytes + 64UL * 1024 * 1024;
+            if (isDevDrive && minSafeInPlace < IVolumeService.DevDriveMinimumBytes)
+            {
+                minSafeInPlace = IVolumeService.DevDriveMinimumBytes;
+            }
+            var inPlaceBasis = isDevDrive
+                ? $"ReFS {reFsProbe.Version} in-place (Dev Drive 50 GiB floor / {reFsProbe.ActiveDataContainers} active containers; pass --strategy rebuild --downgrade-devdrive for <50 GiB)"
+                : $"ReFS {reFsProbe.Version} in-place ({reFsProbe.ActiveDataContainers} active containers + {reFsProbe.RedoLogBands} Redo Log bands)";
+            return (minSafeInPlace, inPlaceBasis);
+        }
+
+        var minSafe = ShrinkOrchestrator.EstimateRebuildMinimumSafeBytes(vol.UsedBytes, isDevDrive);
+        var basis = isDevDrive
+            ? "Dev Drive 50 GiB minimum / used + 10% + 256 MiB (pass --downgrade-devdrive for standard ReFS)"
+            : $"{vol.FileSystem} rebuild estimate (used + 10% + 256 MiB)";
+        return (minSafe, basis);
+    }
+
+    private static bool DefaultConfirmPrompt(string prompt, bool isInteractive, TextWriter stdout, TextWriter stderr)
+    {
+        if (!isInteractive)
+        {
+            stderr.WriteLine("Non-interactive terminal detected; pass --yes (-y) to confirm mutating operations.");
+            return false;
+        }
+
+        stdout.Write(prompt);
+        stdout.Flush();
+        var answer = Console.ReadLine()?.Trim();
+        return string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase);
+    }
+}

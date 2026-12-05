@@ -1,0 +1,531 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.Migration;
+using ShrinkDevDrive.Core.Native;
+using ShrinkDevDrive.Core.Utilities;
+using ShrinkDevDrive.Core.Volume;
+using ShrinkDevDrive.Core.Workflows;
+
+namespace ShrinkDevDrive.Cli;
+
+public sealed record CliErrorEnvelope(
+    bool Ok,
+    int ExitCode,
+    string ErrorCode,
+    string Message,
+    IReadOnlyList<OccupyingProcessInfo>? OccupyingProcesses = null);
+
+public sealed record EnvCheckPayload(
+    string OsVersion,
+    string DotNetRuntime,
+    bool IsAdministrator,
+    PrivilegeActivationResult Privileges,
+    DevDriveStatus DevDriveStatus,
+    IReadOnlyList<AutoAttachVirtualDiskEntry> AutoAttachVirtualDisks,
+    IReadOnlyList<TokenPrivilegeInfo>? TokenPrivileges = null);
+
+public sealed record InspectPayload(
+    VhdxInspectionReport Report,
+    ulong? EstimatedMinimumSafeVirtualSizeBytes,
+    string? MinimumSafeBasis);
+
+public sealed class CliOutputFormatter
+{
+    public static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
+
+    private readonly TextWriter _stdout;
+    private readonly TextWriter _stderr;
+    private readonly bool _isInteractiveTerminal;
+
+    public CliOutputFormatter(TextWriter stdout, TextWriter stderr, bool isInteractiveTerminal)
+    {
+        _stdout = stdout;
+        _stderr = stderr;
+        _isInteractiveTerminal = isInteractiveTerminal;
+    }
+
+    public void WriteJson<T>(T payload)
+    {
+        _stdout.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
+    }
+
+    public void WriteError(int exitCode, string errorCode, string message, bool json, IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null)
+    {
+        if (json)
+        {
+            WriteJson(new CliErrorEnvelope(false, exitCode, errorCode, message, occupyingProcesses));
+            return;
+        }
+
+        _stderr.WriteLine($"[ERROR] ({errorCode}) {message}");
+        if (occupyingProcesses is { Count: > 0 })
+        {
+            _stderr.WriteLine("Occupying processes:");
+            foreach (var p in occupyingProcesses)
+            {
+                var detail = !string.IsNullOrWhiteSpace(p.ExecutablePath) ? p.ExecutablePath : p.DisplayName ?? string.Empty;
+                _stderr.WriteLine($"  - PID {p.ProcessId,-7} {p.ProcessName,-22} [{p.DetectionSource}] {detail}");
+            }
+        }
+    }
+
+    public void WriteEnvCheck(EnvCheckPayload payload, bool json)
+    {
+        if (json)
+        {
+            WriteJson(payload);
+            return;
+        }
+
+        WriteSection("Environment Check");
+        WriteRow("OS Version", payload.OsVersion);
+        WriteRow(".NET Runtime", payload.DotNetRuntime);
+        WriteRow("Administrator", payload.IsAdministrator ? "Yes" : "No (attach/format/resize require elevation)");
+        WriteRow("SeBackupPrivilege", payload.Privileges.BackupEnabled ? "Enabled" : "Not held");
+        WriteRow("SeRestorePrivilege", payload.Privileges.RestoreEnabled ? "Enabled" : "Not held");
+        WriteRow("SeSecurityPrivilege", payload.Privileges.SecurityEnabled ? "Enabled" : "Not held");
+        WriteRow("SeTakeOwnershipPriv", payload.Privileges.TakeOwnershipEnabled ? "Enabled" : "Not held");
+        WriteRow("Dev Drive Support", payload.DevDriveStatus.SystemDevDriveEnabled ? "Enabled" : "Disabled/Unavailable");
+        if (payload.TokenPrivileges is { Count: > 0 } tokenPrivs)
+        {
+            WriteRow("Token Privileges", $"{tokenPrivs.Count} ({string.Join(", ", tokenPrivs.Select(p => p.Name))})");
+        }
+        WriteRow("AutoAttach VHDXs", payload.AutoAttachVirtualDisks.Count.ToString());
+        foreach (var entry in payload.AutoAttachVirtualDisks)
+        {
+            _stdout.WriteLine($"  - {entry.KeyName} => {entry.RegisteredPath}");
+        }
+    }
+
+    public void WriteDiscovery(VhdxDiscoveryReport report, bool json)
+    {
+        if (json)
+        {
+            WriteJson(report);
+            return;
+        }
+
+        WriteSection("VHDX & Dev Drive Discovery");
+        WriteRow("Administrator", report.IsAdministrator ? "Yes" : "No (non-elevated scan)");
+        WriteRow("Dev Drive OS Support", report.SystemDevDriveEnabled ? "Enabled" : "Disabled/Unavailable");
+        WriteRow("Discovered Items", report.Items.Count.ToString());
+
+        foreach (var item in report.Items)
+        {
+            var fsLabel = item.FileSystem ?? "Unknown FS";
+            var devTag = item.IsDevDrive == true
+                ? (item.IsDevDriveTrusted == true ? " [DevDrive:Trusted]" : " [DevDrive:Untrusted]")
+                : string.Empty;
+            var hostStr = item.HostFileSizeBytes is { } h ? ByteSizeParser.FormatBinary(h) : "N/A";
+            var virtStr = item.VirtualSizeBytes is { } v ? ByteSizeParser.FormatBinary(v) : "N/A";
+            var mounts = item.MountPaths.Count > 0 ? string.Join(", ", item.MountPaths) : "(detached/GUID)";
+
+            _stdout.WriteLine($"\n  * {item.DisplayName}{devTag}");
+            _stdout.WriteLine($"      Path        : {item.VhdxPath ?? "(direct volume / unresolved)"} (Exists={item.ExistsOnDisk}, Attached={item.IsCurrentlyAttached}, AutoAttach={item.IsAutoAttachRegistered})");
+            _stdout.WriteLine($"      Size        : Host={hostStr} / Virtual={virtStr} ({item.AllocationType?.ToString() ?? "Unknown"})");
+            _stdout.WriteLine($"      Volume      : {fsLabel} | Mounts={mounts}");
+            if (item.UsedVolumeBytes is { } used && item.TotalVolumeBytes is { } total)
+            {
+                _stdout.WriteLine($"      Usage       : {ByteSizeParser.FormatBinary(used)} / {ByteSizeParser.FormatBinary(total)}");
+            }
+            _stdout.WriteLine($"      Sources     : {string.Join(", ", item.DiscoverySources)}");
+        }
+
+        if (report.Warnings.Count > 0)
+        {
+            _stdout.WriteLine("\nWarnings:");
+            foreach (var w in report.Warnings)
+            {
+                _stdout.WriteLine($"  - {w}");
+            }
+        }
+    }
+
+    public void WriteInspection(InspectPayload payload, bool json)
+    {
+        if (json)
+        {
+            WriteJson(payload);
+            return;
+        }
+
+        var report = payload.Report;
+        var d = report.DiskInfo;
+
+        WriteSection("VHDX Inspection");
+        WriteRow("Path", d.Path);
+        WriteRow("Format / Allocation", $"{d.Format} / {d.AllocationType}");
+        WriteRow("Virtual Size", $"{ByteSizeParser.FormatBinary(d.VirtualSizeBytes)} ({d.VirtualSizeBytes:N0} B)");
+        WriteRow("Physical Size (VHDX)", $"{ByteSizeParser.FormatBinary(d.PhysicalSizeBytes)} ({d.PhysicalSizeBytes:N0} B)");
+        WriteRow("Host File Size", $"{ByteSizeParser.FormatBinary(d.HostFileSizeBytes)} ({d.HostFileSizeBytes:N0} B)");
+        WriteRow("Block / Sector (L/P)", $"{ByteSizeParser.FormatBinary(d.BlockSizeBytes)} / {d.LogicalSectorSizeBytes} B / {d.PhysicalSectorSizeBytes} B");
+        WriteRow("Identifier / DiskId", $"{d.Identifier} / {d.VirtualDiskId}");
+        WriteRow("4K Aligned / Loaded", $"{d.Is4kAligned} / {d.IsLoaded}");
+        WriteRow("AutoAttach Registered", report.AutoAttachEntry is not null ? $"Yes ({report.AutoAttachEntry.KeyName})" : "No");
+        WriteRow("Currently Attached", report.WasAlreadyAttached ? $"Yes ({report.PhysicalDrivePath})" : "No (detached)");
+
+        if (payload.EstimatedMinimumSafeVirtualSizeBytes is { } minSafe)
+        {
+            WriteRow("Est. Min Safe Shrink", $"{ByteSizeParser.FormatBinary(minSafe)} ({payload.MinimumSafeBasis})");
+        }
+        else if (!string.IsNullOrEmpty(payload.MinimumSafeBasis))
+        {
+            WriteRow("Est. Min Safe Shrink", payload.MinimumSafeBasis);
+        }
+
+        if (report.ReFsInPlaceSummary is { IsReFs: true } probe)
+        {
+            WriteSection($"Offline ReFS {probe.Version ?? "?"} In-Place Probe (Read-Only)");
+            WriteRow("In-Place Eligible", probe.SupportsInPlaceShrink ? "Yes (ReFS 3.14 + 4 KiB clusters + GPT)" : $"No ({probe.UnsupportedReason})");
+            WriteRow("Containers / Cluster", $"{probe.TotalContainers:N0} x 64 MiB ({probe.ClusterSizeBytes} B cluster)");
+            WriteRow("Active Data Containers", $"{probe.ActiveDataContainers:N0} ({ByteSizeParser.FormatBinary(probe.AllocatedDataBytes)} allocated data)");
+            WriteRow("Reclaimable Meta Pools", $"{probe.EmptyContainerAllocPoolBands + probe.EmptySmallAllocPoolBands:N0} empty pool bands ({ByteSizeParser.FormatBinary(probe.ReclaimableMetadataPoolBytes)})");
+            WriteRow("Redo Log Bands (Pinned)", $"{probe.RedoLogBands:N0} ({ByteSizeParser.FormatBinary((ulong)probe.RedoLogBands * 64UL * 1024 * 1024)})");
+            WriteRow("Clean Dismount / Log", $"Clean={probe.IsCleanlyDismounted}, PendingVhdxLog={probe.HasPendingVhdxLog}, Checksums={probe.ChecksumsVerified:N0} ok / {probe.ChecksumsFailed} failed");
+        }
+
+        if (report.DiskLayout is { } layout)
+        {
+            WriteSection($"Disk #{layout.DiskNumber} Partition Layout ({layout.Style})");
+            foreach (var p in layout.Partitions)
+            {
+                _stdout.WriteLine($"  Partition #{p.PartitionNumber,-2} | Offset: {ByteSizeParser.FormatBinary(p.StartingOffsetBytes),10} | Length: {ByteSizeParser.FormatBinary(p.LengthBytes),10} | {p.Name}");
+            }
+        }
+
+        foreach (var v in report.Volumes)
+        {
+            WriteSection($"Volume {v.VolumeGuidPath}");
+            WriteRow("File System / Label", $"{v.FileSystem} / '{v.Label}' (Cluster: {v.ClusterSizeBytes} B)");
+            WriteRow("Mount Paths", v.MountPaths.Count > 0 ? string.Join(", ", v.MountPaths) : "(GUID only)");
+            WriteRow("Used / Total / Free", $"{ByteSizeParser.FormatBinary(v.UsedBytes)} / {ByteSizeParser.FormatBinary(v.TotalBytes)} / {ByteSizeParser.FormatBinary(v.FreeBytes)}");
+            if (v.DevDrive is { } dd)
+            {
+                WriteRow("Dev Drive / Trusted", $"{dd.IsDevDrive} / {dd.IsTrusted}");
+            }
+        }
+    }
+
+    public void WriteCompactPlan(CompactPlan plan, bool dryRun, bool json)
+    {
+        if (json)
+        {
+            WriteJson(new { dryRun, plan });
+            return;
+        }
+
+        WriteSection(dryRun ? "Compact Plan (Dry-Run)" : "Compact Execution Plan");
+        WriteRow("Target VHDX", plan.VhdxPath);
+        WriteRow("Allocation Type", plan.Inspection.DiskInfo.AllocationType.ToString());
+        WriteRow("Current Host Size", ByteSizeParser.FormatBinary(plan.Inspection.DiskInfo.HostFileSizeBytes));
+        WriteRow("ReTrim / Zero-Scan", $"{plan.ReTrimPlanned} / {plan.ZeroScanPlanned}");
+        WriteRow("Requires Elevation", plan.RequiresElevation ? "Yes" : "No");
+        WriteRow("Ready to Proceed", plan.CanProceed ? "Yes" : "No (blocked)");
+
+        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps);
+    }
+
+    public void WriteCompactResult(CompactWorkflowResult result, bool json)
+    {
+        if (json)
+        {
+            WriteJson(result);
+            return;
+        }
+
+        var c = result.CompactResult;
+        WriteSection("Compact Completed");
+        WriteRow("Target VHDX", result.VhdxPath);
+        WriteRow("ReTrim Executed", result.ReTrimExecuted.ToString());
+        WriteRow("Host Size Before", ByteSizeParser.FormatBinary(c.HostFileSizeBeforeBytes));
+        WriteRow("Host Size After", ByteSizeParser.FormatBinary(c.HostFileSizeAfterBytes));
+        WriteRow("Space Reclaimed", ByteSizeParser.FormatBinary(c.ReclaimedBytes));
+        WriteRow("Duration", $"{c.Duration.TotalSeconds:F2}s");
+        WriteNotes(result.Notes);
+    }
+
+    public void WriteShrinkPlan(ShrinkPlan plan, ParsedByteSize parsedSize, bool dryRun, bool json)
+    {
+        if (json)
+        {
+            WriteJson(new { dryRun, requestedSize = parsedSize, plan });
+            return;
+        }
+
+        WriteSection(dryRun ? "Shrink Plan (Dry-Run)" : "Shrink Execution Plan");
+        WriteRow("Target VHDX", plan.VhdxPath);
+        WriteRow("Strategy", $"{plan.SelectedStrategy} (Recommended: {plan.RecommendedStrategy})");
+        WriteRow("Virtual Size", $"{ByteSizeParser.FormatBinary(plan.CurrentVirtualSizeBytes)} -> {parsedSize.FormatSummary()}");
+        WriteRow("Current Host Size", ByteSizeParser.FormatBinary(plan.CurrentHostFileSizeBytes));
+        if (plan.SourceUsedBytes is { } used)
+        {
+            WriteRow("Source Used Space", ByteSizeParser.FormatBinary(used));
+        }
+        if (plan.EstimatedMinimumSafeVirtualSizeBytes is { } minSafe)
+        {
+            WriteRow("Est. Min Safe Size", ByteSizeParser.FormatBinary(minSafe));
+        }
+        WriteRow("Dev Drive / 50 GiB Floor", $"{plan.IsDevDrive} / {(plan.DevDriveFloorApplies ? "Enforced" : "Not enforced")}");
+        WriteRow("Requires Elevation", plan.RequiresElevation ? "Yes (UAC required)" : "No (offline user-mode ReFS in-place)");
+        if (plan.SelectedStrategy == ShrinkStrategy.ReFsInPlace && plan.InPlaceSummary is { } ip)
+        {
+            WriteSection("ReFS 3.14 In-Place Shrink Plan");
+            WriteRow("Containers", $"{ip.OldTotalContainers:N0} -> {ip.TargetTotalContainers:N0}");
+            WriteRow("Containers to Relocate", $"{ip.ContainersToRelocate:N0} ({ByteSizeParser.FormatBinary(ip.AllocatedDataToRelocateBytes)} allocated data / {ByteSizeParser.FormatBinary(ip.ContainerRelocationSpanBytes)} span)");
+            WriteRow("Reclaimable Meta Pools", $"{ip.ReclaimedEmptyContainerAllocBands:N0} ContainerAlloc + {ip.ReclaimedEmptySmallAllocBands:N0} SmallAlloc ({ByteSizeParser.FormatBinary(ip.ReclaimedMetadataPoolBytes)})");
+            WriteRow("High-Region VHDX Blocks", $"{ByteSizeParser.FormatBinary(ip.HighRegionVhdxHostBytes)} (Est. host reclaim ~{ByteSizeParser.FormatBinary(ip.EstimatedHostBytesReclaimed)})");
+            WriteRow("Undo Journal Space", $"~{ByteSizeParser.FormatBinary(ip.EstimatedUndoJournalBytes)} in '{plan.StagingDirectory}'");
+            WriteRow("Checkpoints Relocated", $"CHKP#0={ip.Checkpoint0Relocated}, CHKP#1={ip.Checkpoint1Relocated}");
+        }
+        else
+        {
+            WriteRow("Backup Retention", plan.KeepBackup ? $"Retain in '{plan.BackupDirectory}'" : "Delete after post-swap validation");
+        }
+
+        if (plan.HostStorageCheck is { } hs)
+        {
+            var needLabel = plan.SelectedStrategy == ShrinkStrategy.ReFsInPlace ? "Need Undo Journal ~" : "Need ~";
+            WriteRow("Staging Directory", $"{hs.StagingDirectory} ({(hs.IsCrossVolumeStaging ? "Cross-volume" : "Same-volume")})");
+            WriteRow("Host Free (Target/Stage)", $"{ByteSizeParser.FormatBinary(hs.TargetDriveFreeBytes)} / {ByteSizeParser.FormatBinary(hs.StagingDriveFreeBytes)} ({needLabel}{ByteSizeParser.FormatBinary(hs.EstimatedRequiredStagingBytes)})");
+        }
+        WriteRow("Ready to Proceed", plan.CanProceed ? "Yes" : "No (blocked)");
+
+        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps);
+    }
+
+    public void WriteShrinkResult(ShrinkWorkflowResult result, bool json)
+    {
+        if (json)
+        {
+            WriteJson(result);
+            return;
+        }
+
+        WriteSection("Shrink Completed");
+        WriteRow("Target VHDX", result.VhdxPath);
+        WriteRow("Strategy Executed", result.ExecutedStrategy.ToString());
+        WriteRow("Virtual Size", $"{ByteSizeParser.FormatBinary(result.VirtualSizeBeforeBytes)} -> {ByteSizeParser.FormatBinary(result.VirtualSizeAfterBytes)}");
+        WriteRow("Host File Size", $"{ByteSizeParser.FormatBinary(result.HostFileSizeBeforeBytes)} -> {ByteSizeParser.FormatBinary(result.HostFileSizeAfterBytes)}");
+        if (result.InPlaceResult is { } ipRes)
+        {
+            WriteRow("Containers", $"{ipRes.OldTotalContainers:N0} -> {ipRes.NewTotalContainers:N0} (Relocated: {ipRes.ContainersRelocated:N0}, {ByteSizeParser.FormatBinary(ipRes.DataBytesRelocated)})");
+            WriteRow("Reclaimed Meta Pools", $"{ipRes.ReclaimedEmptyContainerAllocBands:N0} ContainerAlloc + {ipRes.ReclaimedEmptySmallAllocBands:N0} SmallAlloc ({ByteSizeParser.FormatBinary(ipRes.ReclaimedMetadataPoolBytes)})");
+            WriteRow("Post-Shrink Checksums", $"{ipRes.PostShrinkChecksumsVerified:N0} verified, {ipRes.PostShrinkChecksumsFailed} failed (MountVerified={ipRes.MountVerificationPassed})");
+        }
+        else
+        {
+            WriteRow("Backup Retained", result.BackupVhdxPath ?? "(none / deleted)");
+        }
+        WriteRow("Total Duration", $"{result.TotalDuration.TotalSeconds:F2}s");
+
+        if (result.MigrationReport is { } mr)
+        {
+            WriteRow("Migration Summary", $"{mr.UniqueFilesCopied} unique files, {mr.HardLinksCreated} hardlinks, {mr.ReparsePointsCopied} reparse points, {mr.AlternateDataStreamsCopied} ADS, {mr.SparseFilesPreserved} sparse");
+        }
+        if (result.VerificationReport is { } vr)
+        {
+            WriteRow("Verification", $"Passed={vr.Passed} (Files={vr.DestinationFiles}, HardLinkGroups={vr.HardLinkGroupsVerified}, Reparse={vr.ReparsePointsVerified}, Hashed={vr.FilesHashed})");
+        }
+
+        WriteNotes(result.Notes);
+    }
+
+    public void WriteRecoveryScan(RecoveryScanResult scan, bool json)
+    {
+        if (json)
+        {
+            WriteJson(scan);
+            return;
+        }
+
+        var undoList = scan.UndoJournalsOrEmpty;
+        WriteSection("Recovery Scan");
+        WriteRow("Scanned Path", scan.ScannedPath);
+        WriteRow("Pending Swap Journals", scan.Journals.Count.ToString());
+        WriteRow("In-Place Undo Journals", undoList.Count.ToString());
+        WriteRow("Orphan Staging VHDXs", scan.OrphanStagingFiles.Count.ToString());
+        WriteRow("Retained Backup VHDXs", scan.BackupFiles.Count.ToString());
+
+        if (scan.Journals.Count > 0)
+        {
+            _stdout.WriteLine("\nSwap Journals (.shrink-journal.json):");
+            foreach (var j in scan.Journals)
+            {
+                _stdout.WriteLine($"  - [{j.Journal.State}] {j.JournalPath}");
+                _stdout.WriteLine($"      Original({(j.OriginalExists ? "exists" : "missing")}): {j.Journal.OriginalPath}");
+                _stdout.WriteLine($"      Backup  ({(j.BackupExists ? "exists" : "missing")}): {j.Journal.BackupPath}");
+                _stdout.WriteLine($"      Advice  : {j.RecommendedAction}");
+            }
+        }
+
+        if (undoList.Count > 0)
+        {
+            _stdout.WriteLine("\nIn-Place Undo Journals (.shrink-undo):");
+            foreach (var u in undoList)
+            {
+                var status = u.NeedsRollback ? "NEEDS_ROLLBACK" : (u.IsHeaderValid ? "CLEANABLE" : "CORRUPTED");
+                _stdout.WriteLine($"  - [{status}] {u.JournalPath} ({ByteSizeParser.FormatBinary(u.JournalSizeBytes)}, {u.ValidEntryCount} frame(s))");
+                _stdout.WriteLine($"      Target({(u.TargetExists ? (u.TargetIsAttached ? "attached" : "detached") : "missing")}): {u.TargetVhdxPath ?? "(unknown)"} (OrigLen={ByteSizeParser.FormatBinary(u.OriginalFileLengthBytes)})");
+                _stdout.WriteLine($"      Advice: {u.RecommendedAction}");
+            }
+        }
+
+        if (scan.OrphanStagingFiles.Count > 0)
+        {
+            _stdout.WriteLine("\nOrphan Staging VHDXs:");
+            foreach (var s in scan.OrphanStagingFiles)
+            {
+                var status = s.ReferencedByActiveJournal ? "PROTECTED (active journal)" : (s.IsAttached ? "attached" : "detached");
+                _stdout.WriteLine($"  - {s.Path} ({ByteSizeParser.FormatBinary(s.SizeBytes)}, {status})");
+            }
+        }
+
+        if (scan.BackupFiles.Count > 0)
+        {
+            _stdout.WriteLine("\nRetained Backup VHDXs (never auto-deleted):");
+            foreach (var b in scan.BackupFiles)
+            {
+                _stdout.WriteLine($"  - {b.Path} ({ByteSizeParser.FormatBinary(b.SizeBytes)})");
+            }
+        }
+    }
+
+    public void WriteRecoveryAction(RecoveryActionResult action, RecoveryScanResult scan, bool json)
+    {
+        if (json)
+        {
+            WriteJson(new { scan, action });
+            return;
+        }
+
+        var rolledUndo = action.RolledBackUndoJournals ?? Array.Empty<string>();
+        var cleanedUndo = action.CleanedUndoJournals ?? Array.Empty<string>();
+
+        WriteSection("Recovery Completed");
+        WriteRow("Swap Journals Rolled Back", action.RolledBackJournals.Count.ToString());
+        WriteRow("Undo Journals Rolled Back", rolledUndo.Count.ToString());
+        WriteRow("Stale Undo Files Deleted", cleanedUndo.Count.ToString());
+        WriteRow("Staging Files Deleted", action.CleanedStagingFiles.Count.ToString());
+        foreach (var j in action.RolledBackJournals)
+        {
+            _stdout.WriteLine($"  [ROLLED BACK]      {j}");
+        }
+        foreach (var u in rolledUndo)
+        {
+            _stdout.WriteLine($"  [UNDO ROLLED BACK] {u}");
+        }
+        foreach (var u in cleanedUndo)
+        {
+            _stdout.WriteLine($"  [UNDO DELETED]     {u}");
+        }
+        foreach (var s in action.CleanedStagingFiles)
+        {
+            _stdout.WriteLine($"  [STAGING DELETED]  {s}");
+        }
+        WriteNotes(action.Notes);
+    }
+
+    public IProgress<MigrationProgress>? CreateMigrationProgressReporter(bool json)
+    {
+        if (json)
+        {
+            return null;
+        }
+
+        return new Progress<MigrationProgress>(p =>
+        {
+            const int barWidth = 24;
+            var filled = (int)Math.Round(p.PercentComplete / 100.0 * barWidth);
+            filled = Math.Clamp(filled, 0, barWidth);
+            var bar = new string('#', filled) + new string('-', barWidth - filled);
+
+            var isInPlacePhase = p.Phase is MigrationPhase.PreCheck
+                or MigrationPhase.CreatingUndoJournal
+                or MigrationPhase.RelocatingContainers
+                or MigrationPhase.RebuildingMetadata
+                or MigrationPhase.ShrinkingGptAndVhdx
+                or MigrationPhase.VerifyingMount;
+
+            var line = isInPlacePhase
+                ? $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Containers {p.FilesProcessed}/{p.TotalFiles} | {p.CurrentRelativePath}"
+                : $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Files {p.FilesProcessed}/{p.TotalFiles} | HL {p.HardLinksCreated} | {ByteSizeParser.FormatBinary(p.BytesCopied)}/{ByteSizeParser.FormatBinary(p.TotalBytes)}";
+
+            if (_isInteractiveTerminal)
+            {
+                _stdout.Write($"\r{line,-118}");
+                if (p.Phase == MigrationPhase.Completed)
+                {
+                    _stdout.WriteLine();
+                }
+            }
+            else
+            {
+                _stdout.WriteLine(line);
+            }
+        });
+    }
+
+    private void WritePlanDiagnostics(
+        IReadOnlyList<PlanBlocker> blockers,
+        IReadOnlyList<PlanWarning> warnings,
+        IReadOnlyList<string> steps)
+    {
+        if (blockers.Count > 0)
+        {
+            _stdout.WriteLine("\nBlockers:");
+            foreach (var b in blockers)
+            {
+                _stdout.WriteLine($"  [BLOCKED:{b.Code}] {b.Message}");
+                if (!string.IsNullOrWhiteSpace(b.Remediation))
+                {
+                    _stdout.WriteLine($"    -> Action: {b.Remediation}");
+                }
+            }
+        }
+
+        if (warnings.Count > 0)
+        {
+            _stdout.WriteLine("\nWarnings:");
+            foreach (var w in warnings)
+            {
+                _stdout.WriteLine($"  [WARN:{w.Code}] {w.Message}");
+            }
+        }
+
+        if (steps.Count > 0)
+        {
+            _stdout.WriteLine("\nPlanned Steps:");
+            for (var i = 0; i < steps.Count; i++)
+            {
+                _stdout.WriteLine($"  {i + 1}. {steps[i]}");
+            }
+        }
+    }
+
+    private void WriteSection(string title)
+    {
+        _stdout.WriteLine($"=== {title} ===");
+    }
+
+    private void WriteRow(string label, string value)
+    {
+        _stdout.WriteLine($"{label,-24}: {value}");
+    }
+
+    private void WriteNotes(IReadOnlyList<string> notes)
+    {
+        if (notes.Count == 0) return;
+        _stdout.WriteLine("\nNotes:");
+        foreach (var note in notes)
+        {
+            _stdout.WriteLine($"  - {note}");
+        }
+    }
+}
