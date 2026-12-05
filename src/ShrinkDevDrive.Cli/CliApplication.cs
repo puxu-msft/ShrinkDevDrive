@@ -1,5 +1,6 @@
 using System.CommandLine;
 using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
@@ -282,11 +283,18 @@ public sealed class CliApplication
 
     private Command BuildShrinkCommand(Option<bool> jsonOption)
     {
-        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
-        var sizeOpt = new Option<string>("--size", "-s")
+        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file (or .shrink-resume.json checkpoint when --resume is set)." };
+        var sizeOpt = new Option<string?>("--size", "-s")
         {
-            Description = "Target virtual size (e.g. 50G, 50GiB, 50GB, 512M, 1.5T, 107374182400). K/M/G/T & *iB are binary (1024); KB/MB/GB/TB are decimal (1000).",
-            Required = true
+            Description = "Target virtual size (e.g. 50G, 50GiB, 50GB, 512M, 1.5T, 107374182400). Required unless --resume is specified. K/M/G/T & *iB are binary (1024); KB/MB/GB/TB are decimal (1000)."
+        };
+        var resumeOpt = new Option<bool>("--resume")
+        {
+            Description = "Resume an interrupted or paused offline ReFS 3.14 in-place shrink from its .shrink-resume.json checkpoint (runs without UAC when detached and no remount restoration is required)."
+        };
+        var pauseOnCancelOpt = new Option<bool>("--pause-on-cancel")
+        {
+            Description = "On Ctrl+C / cancellation during Stage 1A or Stage 2, flush and preserve the .shrink-resume.json checkpoint at the current container/batch boundary instead of rolling back."
         };
         var strategyOpt = new Option<string>("--strategy")
         {
@@ -303,7 +311,7 @@ public sealed class CliApplication
         };
         var stagingDirOpt = new Option<string?>("--staging-dir")
         {
-            Description = "Optional directory for staging VHDX (RebuildAndMigrate) or temporary .shrink-undo journal (ReFsInPlace)."
+            Description = "Optional directory for staging VHDX (RebuildAndMigrate) or temporary .shrink-undo/.shrink-resume.json files (ReFsInPlace)."
         };
         var downgradeDevDriveOpt = new Option<bool>("--downgrade-devdrive")
         {
@@ -337,6 +345,8 @@ public sealed class CliApplication
         var cmd = new Command("shrink", "Shrink a VHDX virtual disk (in-place ReFS 3.14 / NTFS shrink by default, or high-fidelity rebuild+migrate fallback).");
         cmd.Add(vhdxArg);
         cmd.Add(sizeOpt);
+        cmd.Add(resumeOpt);
+        cmd.Add(pauseOnCancelOpt);
         cmd.Add(strategyOpt);
         cmd.Add(noReclaimPoolsOpt);
         cmd.Add(noReclaimLowBlocksOpt);
@@ -348,11 +358,20 @@ public sealed class CliApplication
         cmd.Add(noRestoreMountsOpt);
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
+        cmd.Validators.Add(result =>
+        {
+            if (!result.GetValue(resumeOpt) && string.IsNullOrWhiteSpace(result.GetValue(sizeOpt)))
+            {
+                result.AddError("Option '--size' is required unless '--resume' is specified.");
+            }
+        });
 
         cmd.SetAction((parseResult, ct) =>
         {
             var vhdxPath = parseResult.GetValue(vhdxArg)!;
-            var rawSize = parseResult.GetValue(sizeOpt)!;
+            var rawSize = parseResult.GetValue(sizeOpt);
+            var resume = parseResult.GetValue(resumeOpt);
+            var pauseOnCancel = parseResult.GetValue(pauseOnCancelOpt);
             var strategyText = parseResult.GetValue(strategyOpt) ?? "auto";
             var reclaimPools = !parseResult.GetValue(noReclaimPoolsOpt);
             var reclaimLowBlocks = !parseResult.GetValue(noReclaimLowBlocksOpt);
@@ -368,6 +387,63 @@ public sealed class CliApplication
 
             return ExecuteGuarded(json, () =>
             {
+                if (resume)
+                {
+                    var cpPath = ShrinkResumeCheckpoint.TryFindForVhdx(vhdxPath, stagingDir);
+                    if (cpPath is null)
+                    {
+                        _formatter.WriteError(
+                            ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                            "CHECKPOINT_NOT_FOUND",
+                            $"No resumable checkpoint (.shrink-resume.json) found for '{vhdxPath}'.",
+                            json);
+                        return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                    }
+
+                    var scan = _recoveryService.Scan(cpPath, recursive: false);
+                    var discovered = scan.ResumeCheckpointsOrEmpty.FirstOrDefault();
+                    if (dryRun)
+                    {
+                        _formatter.WriteRecoveryScan(scan, json);
+                        return discovered is { CanResume: true }
+                            ? ExitCodes.Success
+                            : ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                    }
+
+                    if (!yes)
+                    {
+                        if (!json)
+                        {
+                            _formatter.WriteRecoveryScan(scan, json: false);
+                        }
+                        var phaseLabel = discovered?.Phase.ToString() ?? "Unknown";
+                        if (!_confirmPrompt($"Resume in-place ReFS shrink from checkpoint '{cpPath}' ({phaseLabel})? [y/N]: "))
+                        {
+                            _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Operation cancelled by user (pass --yes for non-interactive execution).", json);
+                            return ExitCodes.CancelledByUser;
+                        }
+                    }
+
+                    _hardenElevatedPrivileges();
+                    var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
+                    var resumeResult = _orchestrator.ResumeShrink(
+                        new ResumeWorkflowOptions(
+                            CheckpointOrVhdxPath: cpPath,
+                            RestoreDriveLetter: restoreMounts,
+                            StagingDirectory: stagingDir,
+                            PreserveCheckpointOnCancel: pauseOnCancel),
+                        resumeProgress,
+                        ct);
+                    _formatter.WriteShrinkResult(resumeResult, json);
+                    return ExitCodes.Success;
+                }
+
+                if (string.IsNullOrWhiteSpace(rawSize))
+                {
+                    _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "INVALID_SIZE", "Option '--size' is required unless '--resume' is specified.", json);
+                    return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                }
+
                 if (!ByteSizeParser.TryParse(rawSize, out var parsedSize, out var sizeError) || parsedSize is null)
                 {
                     _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, "INVALID_SIZE", sizeError ?? "Invalid size.", json);
@@ -392,7 +468,8 @@ public sealed class CliApplication
                     AllowOnlineSource: allowOnline,
                     StagingDirectory: stagingDir,
                     ReclaimExcessMetadataPools: reclaimPools,
-                    ReclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks);
+                    ReclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
+                    PreserveCheckpointOnCancel: pauseOnCancel);
 
                 var plan = _orchestrator.PlanShrink(options, ct);
 
@@ -434,20 +511,24 @@ public sealed class CliApplication
 
     private Command BuildRecoverCommand(Option<bool> jsonOption)
     {
-        var pathArg = new Argument<string>("path") { Description = "Path to a VHDX file, .shrink-journal.json file, or directory to scan." };
+        var pathArg = new Argument<string>("path") { Description = "Path to a VHDX file, .shrink-resume.json, .shrink-undo, .shrink-journal.json, or directory to scan." };
         var recursiveOpt = new Option<bool>("--recursive", "-r") { Description = "Scan subdirectories recursively." };
-        var listOpt = new Option<bool>("--list") { Description = "List pending journals, orphan staging VHDXs, and backups (read-only)." };
+        var listOpt = new Option<bool>("--list") { Description = "List pending checkpoints, undo journals, swap journals, orphan staging VHDXs, and backups (read-only)." };
+        var resumeOpt = new Option<bool>("--resume") { Description = "Resume discovered resumable .shrink-resume.json checkpoint(s) seamlessly." };
+        var noRestoreMountsOpt = new Option<bool>("--no-restore-mounts") { Description = "When used with --resume, finish offline without restoring original drive letters/mount points." };
         var applyOpt = new Option<bool>("--apply") { Description = "Apply full safe recovery (equivalent to --rollback --cleanup-staging)." };
-        var rollbackOpt = new Option<bool>("--rollback") { Description = "Roll back incomplete swap journals and restore original backups." };
-        var cleanupStagingOpt = new Option<bool>("--cleanup-staging") { Description = "Detach (if needed) and delete orphan .shrink-staging-*.vhdx files." };
-        var deleteJournalOpt = new Option<bool>("--delete-journal") { Description = "Remove journal file after successful rollback." };
+        var rollbackOpt = new Option<bool>("--rollback") { Description = "Abandon resume checkpoint(s) and roll back incomplete swap/undo journals to restore original VHDX byte-for-byte." };
+        var cleanupStagingOpt = new Option<bool>("--cleanup-staging") { Description = "Detach (if needed) and delete orphan .shrink-staging-*.vhdx files and stale non-actionable journals/checkpoints." };
+        var deleteJournalOpt = new Option<bool>("--delete-journal") { Description = "Remove swap journal file after successful rollback." };
         var dryRunOpt = new Option<bool>("--dry-run") { Description = "Preview recovery actions without modifying files." };
         var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
 
-        var cmd = new Command("recover", "Scan, roll back incomplete swap journals, and clean up orphan staging VHDX files.");
+        var cmd = new Command("recover", "Scan, resume paused in-place shrinks, roll back incomplete swap/undo journals, and clean up orphan staging VHDX files.");
         cmd.Add(pathArg);
         cmd.Add(recursiveOpt);
         cmd.Add(listOpt);
+        cmd.Add(resumeOpt);
+        cmd.Add(noRestoreMountsOpt);
         cmd.Add(applyOpt);
         cmd.Add(rollbackOpt);
         cmd.Add(cleanupStagingOpt);
@@ -455,11 +536,13 @@ public sealed class CliApplication
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
 
-        cmd.SetAction((parseResult, _) =>
+        cmd.SetAction((parseResult, ct) =>
         {
             var path = parseResult.GetValue(pathArg)!;
             var recursive = parseResult.GetValue(recursiveOpt);
             var listOnly = parseResult.GetValue(listOpt);
+            var doResume = parseResult.GetValue(resumeOpt);
+            var restoreMounts = !parseResult.GetValue(noRestoreMountsOpt);
             var applyAll = parseResult.GetValue(applyOpt);
             var doRollback = applyAll || parseResult.GetValue(rollbackOpt);
             var doCleanup = applyAll || parseResult.GetValue(cleanupStagingOpt);
@@ -472,10 +555,86 @@ public sealed class CliApplication
             {
                 var scan = _recoveryService.Scan(path, recursive);
 
+                if (doResume && (doRollback || doCleanup))
+                {
+                    _formatter.WriteError(
+                        ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                        "CONFLICTING_OPTIONS",
+                        "Cannot combine '--resume' with '--rollback', '--cleanup-staging', or '--apply'. Choose either resume or rollback/cleanup.",
+                        json);
+                    return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                }
+
                 // Default to listing when no mutating action flag is passed (or when --list / --dry-run is passed).
-                if (listOnly || dryRun || (!doRollback && !doCleanup))
+                if (listOnly || dryRun || (!doResume && !doRollback && !doCleanup))
                 {
                     _formatter.WriteRecoveryScan(scan, json);
+                    return ExitCodes.Success;
+                }
+
+                if (doResume)
+                {
+                    var allCheckpoints = scan.ResumeCheckpointsOrEmpty;
+                    if (allCheckpoints.Count == 0)
+                    {
+                        _formatter.WriteError(
+                            ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                            "CHECKPOINT_NOT_FOUND",
+                            $"No .shrink-resume.json checkpoint found under '{path}'.",
+                            json);
+                        return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                    }
+
+                    var resumable = allCheckpoints.Where(c => c.CanResume).ToList();
+                    if (resumable.Count == 0)
+                    {
+                        var firstDiag = allCheckpoints[0];
+                        var code = !firstDiag.FingerprintMatches
+                            ? ResumeFingerprintMismatchException.DefaultErrorCode
+                            : firstDiag.Phase == ShrinkResumePhase.Stage1CommittingMetadata
+                                ? ResumeRequiresRollbackException.DefaultErrorCode
+                                : "CHECKPOINT_NOT_RESUMABLE";
+                        _formatter.WriteError(
+                            ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                            code,
+                            $"{firstDiag.DiagnosticMessage} {firstDiag.RecommendedAction}",
+                            json);
+                        return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                    }
+
+                    if (resumable.Count > 1)
+                    {
+                        _formatter.WriteError(
+                            ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                            "MULTIPLE_CHECKPOINTS",
+                            $"Found {resumable.Count} resumable checkpoints under '{path}'. Specify a single .vhdx or .shrink-resume.json path.",
+                            json);
+                        return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                    }
+
+                    var targetCp = resumable[0];
+                    if (!yes)
+                    {
+                        if (!json)
+                        {
+                            _formatter.WriteRecoveryScan(scan, json: false);
+                        }
+                        if (!_confirmPrompt($"Resume '{targetCp.VhdxPath}' from checkpoint ({targetCp.Phase}, {targetCp.CompletedSteps}/{targetCp.TotalSteps})? [y/N]: "))
+                        {
+                            _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Resume cancelled by user (pass --yes for non-interactive execution).", json);
+                            return ExitCodes.CancelledByUser;
+                        }
+                    }
+
+                    _hardenElevatedPrivileges();
+                    var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
+                    var result = _orchestrator.ResumeShrink(
+                        new ResumeWorkflowOptions(
+                            CheckpointOrVhdxPath: targetCp.CheckpointPath,
+                            RestoreDriveLetter: restoreMounts),
+                        resumeProgress,
+                        ct);
+                    _formatter.WriteShrinkResult(result, json);
                     return ExitCodes.Success;
                 }
 
@@ -485,9 +644,16 @@ public sealed class CliApplication
                 var undoJournalsToRollback = doRollback
                     ? scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback).ToList()
                     : new List<DiscoveredUndoJournal>();
+                var protectedUndoPaths = scan.ResumeCheckpointsOrEmpty
+                    .Where(cp => !doRollback && (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                    .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var staleUndoToClean = doCleanup
-                    ? scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback).ToList()
+                    ? scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath))).ToList()
                     : new List<DiscoveredUndoJournal>();
+                var staleCheckpointsToClean = doCleanup
+                    ? scan.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback).ToList()
+                    : new List<DiscoveredResumeCheckpoint>();
                 var initialStagingToClean = doCleanup
                     ? scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || doRollback).ToList()
                     : new List<OrphanStagingFile>();
@@ -495,10 +661,11 @@ public sealed class CliApplication
                 if (journalsToRollback.Count == 0
                     && undoJournalsToRollback.Count == 0
                     && staleUndoToClean.Count == 0
+                    && staleCheckpointsToClean.Count == 0
                     && initialStagingToClean.Count == 0)
                 {
                     _formatter.WriteRecoveryAction(
-                        new RecoveryActionResult(Array.Empty<string>(), Array.Empty<string>(), ["Nothing to roll back or clean up."], Array.Empty<string>(), Array.Empty<string>()),
+                        new RecoveryActionResult(Array.Empty<string>(), Array.Empty<string>(), ["Nothing to roll back or clean up."], Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>()),
                         scan,
                         json);
                     return ExitCodes.Success;
@@ -513,7 +680,7 @@ public sealed class CliApplication
                     var stagingPromptHint = doCleanup
                         ? $"{initialStagingToClean.Count} existing (plus any restored during rollback)"
                         : "0";
-                    if (!_confirmPrompt($"Proceed with rolling back {journalsToRollback.Count} swap journal(s), {undoJournalsToRollback.Count} undo journal(s), and deleting {stagingPromptHint} orphan staging file(s) + {staleUndoToClean.Count} stale undo file(s)? [y/N]: "))
+                    if (!_confirmPrompt($"Proceed with rolling back {journalsToRollback.Count} swap journal(s), {undoJournalsToRollback.Count} undo journal(s), and deleting {stagingPromptHint} orphan staging file(s) + {staleUndoToClean.Count} stale undo file(s) + {staleCheckpointsToClean.Count} stale checkpoint(s)? [y/N]: "))
                     {
                         _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Recovery cancelled by user (pass --yes for non-interactive execution).", json);
                         return ExitCodes.CancelledByUser;
@@ -524,6 +691,7 @@ public sealed class CliApplication
                 var rolledBack = new List<string>();
                 var rolledBackUndo = new List<string>();
                 var cleanedUndo = new List<string>();
+                var cleanedCheckpoints = new List<string>();
                 var notes = new List<string>();
 
                 foreach (var j in journalsToRollback)
@@ -549,6 +717,11 @@ public sealed class CliApplication
                         .SelectMany(j => new[] { Path.GetFullPath(j.Journal.NewPath), Path.GetFullPath(j.Journal.BackupPath) })
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+                    var refreshedProtectedUndo = refreshed.ResumeCheckpointsOrEmpty
+                        .Where(cp => (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                        .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
                     var cleanupTargets = refreshed.OrphanStagingFiles
                         .Where(s => !protectedPaths.Contains(Path.GetFullPath(s.Path)))
                         .Select(s => s.Path)
@@ -563,15 +736,29 @@ public sealed class CliApplication
 
                     foreach (var staleUndo in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback))
                     {
+                        if (refreshedProtectedUndo.Contains(Path.GetFullPath(staleUndo.JournalPath)))
+                        {
+                            notes.Add($"Preserved undo journal '{staleUndo.JournalPath}' referenced by an active resume checkpoint.");
+                            continue;
+                        }
                         if (_recoveryService.CleanupUndoJournal(staleUndo.JournalPath))
                         {
                             cleanedUndo.Add(staleUndo.JournalPath);
                             notes.Add($"Deleted stale undo journal '{staleUndo.JournalPath}'.");
                         }
                     }
+
+                    foreach (var staleCp in refreshed.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback))
+                    {
+                        if (_recoveryService.CleanupResumeCheckpoint(staleCp.CheckpointPath))
+                        {
+                            cleanedCheckpoints.Add(staleCp.CheckpointPath);
+                            notes.Add($"Deleted stale resume checkpoint '{staleCp.CheckpointPath}'.");
+                        }
+                    }
                 }
 
-                _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo), scan, json);
+                _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo, cleanedCheckpoints), scan, json);
                 return ExitCodes.Success;
             });
         });
@@ -584,6 +771,21 @@ public sealed class CliApplication
         try
         {
             return Task.FromResult(body());
+        }
+        catch (ShrinkPausedException ex)
+        {
+            _formatter.WritePaused(ex, json);
+            return Task.FromResult(ExitCodes.PausedWithCheckpoint);
+        }
+        catch (ResumeFingerprintMismatchException ex)
+        {
+            _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, ex.ErrorCode, ex.Message, json);
+            return Task.FromResult(ExitCodes.InvalidArgumentsOrPrecheckBlocked);
+        }
+        catch (ResumeRequiresRollbackException ex)
+        {
+            _formatter.WriteError(ExitCodes.InvalidArgumentsOrPrecheckBlocked, ex.ErrorCode, ex.Message, json);
+            return Task.FromResult(ExitCodes.InvalidArgumentsOrPrecheckBlocked);
         }
         catch (ElevationRequiredException ex)
         {

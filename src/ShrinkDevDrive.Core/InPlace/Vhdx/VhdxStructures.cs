@@ -109,3 +109,23 @@ public sealed record VhdxHostCompactionPlan(
     ulong ProjectedHostFileSizeBytes,
     IReadOnlyList<VhdxHostBlockMove> Moves,
     ulong TotalBytesToMove);
+
+public sealed record VhdxHostCompactionBatchCommitted(
+    int BatchNumber,
+    int BatchBlocksMoved,
+    ulong CumulativeBlocksMoved,
+    ulong TotalBlocksToMove,
+    ulong CumulativeBytesMoved,
+    VhdxHeaderInfo ActiveHeader,
+    ulong HostFileSizeBytes);
+
+public sealed record VhdxHostCompactionResult(
+    ulong TotalBlocksMovedThisRun,
+    ulong TotalBytesMovedThisRun,
+    ulong CumulativeBlocksMoved,
+    ulong TotalPlannedBlocks,
+    int BatchesCommitted,
+    ulong HostFileSizeBeforeBytes,
+    ulong HostFileSizeAfterBytes,
+    bool TruncatedHostTail,
+    bool PausedOrCancelled);

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.Gpt;
@@ -641,6 +642,412 @@ public sealed class InPlaceParserUnitTests
         }
         // Projected end MUST NEVER truncate below the mid-file BAT end (217 MiB)!
         Assert.Equal(217 * miB, plan.ProjectedHostFileSizeBytes);
+    }
+
+    [Fact]
+    public void UndoJournal_OpenForAppend_TruncatesPartialAndCorruptTail_AndRollsBackByteIdenticalToOrigin()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-UndoAppend-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var targetFile = Path.Combine(tempDir, "disk.vhdx");
+            var journalFile = targetFile + UndoJournal.DefaultFileExtension;
+
+            var original = new byte[512 * 1024];
+            new Random(20261206).NextBytes(original);
+            var originalSha = SHA256.HashData(original);
+            File.WriteAllBytes(targetFile, original);
+
+            long checkpointValidLen;
+            // Session 1: write two pre-image frames + mutate target + extend target length
+            using (var j1 = UndoJournal.Create(journalFile, (ulong)original.Length, targetVhdxPath: targetFile))
+            {
+                using var fs = new FileStream(targetFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                var pre0 = new byte[8192];
+                fs.Seek(4096, SeekOrigin.Begin);
+                fs.ReadExactly(pre0);
+                j1.RecordPreImage(4096, pre0);
+
+                var pre1 = new byte[16384];
+                fs.Seek(128 * 1024, SeekOrigin.Begin);
+                fs.ReadExactly(pre1);
+                j1.RecordPreImage(128 * 1024, pre1);
+                j1.Flush();
+                checkpointValidLen = j1.CurrentValidLengthBytes;
+
+                // Apply session 1 mutations
+                var mut1 = new byte[8192];
+                Array.Fill(mut1, (byte)0xA1);
+                fs.Seek(4096, SeekOrigin.Begin);
+                fs.Write(mut1);
+
+                var mut2 = new byte[16384];
+                Array.Fill(mut2, (byte)0xB2);
+                fs.Seek(128 * 1024, SeekOrigin.Begin);
+                fs.Write(mut2);
+
+                // Simulate dynamic VHDX host growth during session 1
+                fs.SetLength(original.Length + 65536);
+                fs.Flush(true);
+            }
+
+            // Simulate power-loss half-written trailing frame (valid 16-byte header claiming 4096 bytes, only 100 bytes present)
+            using (var corruptTail = new FileStream(journalFile, FileMode.Append, FileAccess.Write, FileShare.None))
+            {
+                var partialPrefix = new byte[16];
+                BinaryPrimitives.WriteUInt64LittleEndian(partialPrefix.AsSpan(0, 8), 200 * 1024);
+                BinaryPrimitives.WriteUInt32LittleEndian(partialPrefix.AsSpan(8, 4), 4096u);
+                BinaryPrimitives.WriteUInt32LittleEndian(partialPrefix.AsSpan(12, 4), 0x12345678u);
+                corruptTail.Write(partialPrefix);
+                corruptTail.Write(new byte[100]);
+                corruptTail.Flush(true);
+            }
+
+            // Session 2: OpenForAppend validates header & prefix frames, truncates incomplete tail, and appends frame #3
+            using (var j2 = UndoJournal.OpenForAppend(journalFile, targetFile, expectedValidLength: checkpointValidLen))
+            {
+                Assert.True(j2.TruncatedIncompleteTailOnOpen);
+                Assert.Equal(2, j2.EntryCount);
+                Assert.Equal(checkpointValidLen, j2.CurrentValidLengthBytes);
+                Assert.Equal((ulong)original.Length, j2.OriginalFileLength);
+
+                using var fs = new FileStream(targetFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                // Re-mutate overlapping region + new region (testing strict reverse replay!)
+                var pre2 = new byte[8192];
+                fs.Seek(4096, SeekOrigin.Begin);
+                fs.ReadExactly(pre2);
+                j2.RecordPreImage(4096, pre2);
+
+                var pre3 = new byte[32768];
+                fs.Seek(300 * 1024, SeekOrigin.Begin);
+                fs.ReadExactly(pre3);
+                j2.RecordPreImage(300 * 1024, pre3);
+                j2.Flush();
+
+                var mut3 = new byte[8192];
+                Array.Fill(mut3, (byte)0xC3);
+                fs.Seek(4096, SeekOrigin.Begin);
+                fs.Write(mut3);
+
+                var mut4 = new byte[32768];
+                Array.Fill(mut4, (byte)0xD4);
+                fs.Seek(300 * 1024, SeekOrigin.Begin);
+                fs.Write(mut4);
+                fs.Flush(true);
+            }
+
+            // Simulate a second power-loss corrupt-CRC trailing frame past valid frames
+            var validAfterSession2 = new FileInfo(journalFile).Length;
+            using (var corruptTail2 = new FileStream(journalFile, FileMode.Append, FileAccess.Write, FileShare.None))
+            {
+                var badFrame = new byte[16 + 64];
+                BinaryPrimitives.WriteUInt64LittleEndian(badFrame.AsSpan(0, 8), 64 * 1024);
+                BinaryPrimitives.WriteUInt32LittleEndian(badFrame.AsSpan(8, 4), 64u);
+                BinaryPrimitives.WriteUInt32LittleEndian(badFrame.AsSpan(12, 4), 0xDEADBEEFu); // invalid CRC
+                corruptTail2.Write(badFrame);
+                corruptTail2.Flush(true);
+            }
+
+            // OpenForAppend again safely truncates bad trailing CRC frame past validAfterSession2
+            using (var j3 = UndoJournal.OpenForAppend(journalFile, targetFile, expectedValidLength: validAfterSession2))
+            {
+                Assert.True(j3.TruncatedIncompleteTailOnOpen);
+                Assert.Equal(4, j3.EntryCount);
+                Assert.Equal(validAfterSession2, j3.CurrentValidLengthBytes);
+            }
+
+            // Verify corruption BEFORE expectedValidLength is strictly rejected!
+            var corruptedCopy = Path.Combine(tempDir, "corrupted.shrink-undo");
+            File.Copy(journalFile, corruptedCopy);
+            using (var fsBad = new FileStream(corruptedCopy, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                fsBad.Seek(checkpointValidLen - 10, SeekOrigin.Begin);
+                var b = (byte)fsBad.ReadByte();
+                fsBad.Seek(-1, SeekOrigin.Current);
+                fsBad.WriteByte((byte)(b ^ 0xFF));
+            }
+            Assert.Throws<InvalidDataException>(() => UndoJournal.OpenForAppend(corruptedCopy, targetFile, expectedValidLength: checkpointValidLen));
+
+            // Full rollback across multi-session appended journal restores byte-identical original file + length!
+            var replayed = UndoJournal.Rollback(journalFile, targetFile);
+            Assert.Equal(4, replayed);
+            var restored = File.ReadAllBytes(targetFile);
+            Assert.Equal(original.Length, restored.Length);
+            Assert.Equal(originalSha, SHA256.HashData(restored));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    [Fact]
+    public void ShrinkResumeCheckpoint_AtomicPersistence_RejectsAnyHeaderFingerprintMutation_AndBlocksStage1BResume()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-CpTest-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var vhdxPath = Path.Combine(tempDir, "fp-test.vhdx");
+            var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+            var undoPath = vhdxPath + UndoJournal.DefaultFileExtension;
+
+            new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 256UL * 1024 * 1024, Dynamic: true));
+            long undoValidLen;
+            using (var j = UndoJournal.Create(undoPath, (ulong)new FileInfo(vhdxPath).Length, targetVhdxPath: vhdxPath))
+            {
+                j.Flush();
+                undoValidLen = j.CurrentValidLengthBytes;
+            }
+
+            ShrinkResumeCheckpoint saved;
+            using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+            {
+                saved = new ShrinkResumeCheckpoint(
+                    Version: ShrinkResumeCheckpoint.CurrentVersion,
+                    VhdxPath: vhdxPath,
+                    TargetVirtualDiskSizeBytes: 128UL * 1024 * 1024,
+                    ReclaimExcessMetadataPools: true,
+                    ReclaimFreeLowRegionVhdxBlocks: true,
+                    CompactHostVhdxFile: true,
+                    UndoJournalPath: undoPath,
+                    UndoJournalValidLengthBytes: undoValidLen,
+                    Phase: ShrinkResumePhase.Stage1RelocatingContainers,
+                    ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
+                    ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                    ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                    ExpectedHostFileLength: ro.HostFileSizeBytes,
+                    RelocationPlan: [new ReFsContainerRelocationPlan(0x10, 0x4000, 10, 2, 16384)],
+                    CompletedContainerCount: 1,
+                    Stage2TotalBlocksToMove: 0,
+                    Stage2CompletedBlocksMoved: 0,
+                    WasAlreadyAttached: true,
+                    OriginalMountPaths: [@"E:\"],
+                    WasAutoAttach: true,
+                    WasTrustedDevDrive: true,
+                    OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                    OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                    CreatedUtc: DateTimeOffset.UtcNow,
+                    UpdatedUtc: DateTimeOffset.UtcNow);
+
+                ShrinkResumeCheckpoint.SaveAtomic(cpPath, saved);
+                Assert.True(File.Exists(cpPath));
+                Assert.False(File.Exists(cpPath + ".tmp"));
+
+                var loaded = ShrinkResumeCheckpoint.Load(cpPath);
+                Assert.Equal(saved.ExpectedSequenceNumber, loaded.ExpectedSequenceNumber);
+                Assert.Equal(saved.ExpectedFileWriteGuid, loaded.ExpectedFileWriteGuid);
+                Assert.Equal(saved.ExpectedDataWriteGuid, loaded.ExpectedDataWriteGuid);
+                Assert.Equal(saved.ExpectedHostFileLength, loaded.ExpectedHostFileLength);
+                Assert.True(loaded.IsFingerprintMatch(ro, out _));
+                loaded.ValidateFingerprintOrThrow(cpPath, ro);
+
+                // Any single one of the 4 fingerprint fields differing MUST throw RESUME_FINGERPRINT_MISMATCH
+                var exSeq = Assert.Throws<ResumeFingerprintMismatchException>(() =>
+                    (loaded with { ExpectedSequenceNumber = loaded.ExpectedSequenceNumber + 1 }).ValidateFingerprintOrThrow(cpPath, ro));
+                Assert.Equal(ResumeFingerprintMismatchException.DefaultErrorCode, exSeq.ErrorCode);
+
+                var exFwg = Assert.Throws<ResumeFingerprintMismatchException>(() =>
+                    (loaded with { ExpectedFileWriteGuid = Guid.NewGuid() }).ValidateFingerprintOrThrow(cpPath, ro));
+                Assert.Equal(ResumeFingerprintMismatchException.DefaultErrorCode, exFwg.ErrorCode);
+
+                var exDwg = Assert.Throws<ResumeFingerprintMismatchException>(() =>
+                    (loaded with { ExpectedDataWriteGuid = Guid.NewGuid() }).ValidateFingerprintOrThrow(cpPath, ro));
+                Assert.Equal(ResumeFingerprintMismatchException.DefaultErrorCode, exDwg.ErrorCode);
+
+                var exLen = Assert.Throws<ResumeFingerprintMismatchException>(() =>
+                    (loaded with { ExpectedHostFileLength = loaded.ExpectedHostFileLength + 1024 * 1024 }).ValidateFingerprintOrThrow(cpPath, ro));
+                Assert.Equal(ResumeFingerprintMismatchException.DefaultErrorCode, exLen.ErrorCode);
+            }
+
+            // External modification to VHDX (e.g. Flush bumps SequenceNumber & FileWriteGuid/DataWriteGuid) -> ResumeVhdx MUST reject!
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                rw.Write(0, new byte[4096]);
+                rw.Flush();
+            }
+
+            var shrinker = new ReFsInPlaceShrinker();
+            var fpEx = Assert.Throws<ResumeFingerprintMismatchException>(() =>
+                shrinker.ResumeVhdx(new ReFsInPlaceResumeOptions(cpPath)));
+            Assert.Equal("RESUME_FINGERPRINT_MISMATCH", fpEx.ErrorCode);
+
+            // Stage1CommittingMetadata MUST refuse direct resume and require UndoJournal rollback!
+            var stage1BCp = saved with { Phase = ShrinkResumePhase.Stage1CommittingMetadata };
+            ShrinkResumeCheckpoint.SaveAtomic(cpPath, stage1BCp);
+            var rbEx = Assert.Throws<ResumeRequiresRollbackException>(() =>
+                shrinker.ResumeVhdx(new ReFsInPlaceResumeOptions(cpPath)));
+            Assert.Equal(ResumeRequiresRollbackException.DefaultErrorCode, rbEx.ErrorCode);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    [Fact]
+    public void VhdxRawDisk_Stage2BatchedCompaction_PauseAndResumeWithBatchSize2_MovesRemainingOnlyAndMatchesByteIdentical()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-Stage2Batch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            const ulong miB = 1024UL * 1024UL;
+            const ulong blockSize = 32 * miB;
+            var vhdxPath = Path.Combine(tempDir, "stage2-batched.vhdx");
+            var miniJournalPath = vhdxPath + UndoJournal.CompactUndoExtension;
+            var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+
+            // Create 512 MiB dynamic VHDX (16 x 32 MiB blocks)
+            new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 512 * miB, Dynamic: true));
+
+            // Write 14 blocks so host layout has alternating freeable and retained blocks:
+            // Blocks 0..3 -> free later (unmapped low holes at low host offsets)
+            // Blocks 4..9 -> retained low blocks sitting at higher host offsets (6 blocks to compact into the 4+ holes!)
+            // Blocks 10..13 -> high region blocks >= 320 MiB freed by logical shrink
+            var blockHashes = new Dictionary<int, byte[]>();
+            var rng = new Random(20261207);
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                var buf = new byte[4 * 1024 * 1024];
+                for (var blk = 0; blk < 14; blk++)
+                {
+                    rng.NextBytes(buf);
+                    BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), blk + 1000);
+                    rw.Write((ulong)blk * blockSize, buf);
+                    if (blk is >= 4 and <= 9)
+                    {
+                        blockHashes[blk] = SHA256.HashData(buf);
+                    }
+                }
+                rw.Flush();
+
+                // Logical Stage 1 shrink to 320 MiB (10 blocks: 0..9) + unmap provably-free low blocks 0..3 (4 holes)
+                // Now retained blocks 4..9 sit at higher host offsets while blocks 0..3 left 4 x 32 MiB unreferenced holes!
+                var s1 = rw.CommitLogicalShrinkWithoutCompaction(
+                    newVirtualDiskSizeBytes: 320 * miB,
+                    lowPayloadBlocksToUnmap: [0UL, 1UL, 2UL, 3UL]);
+                Assert.Equal(4UL, s1.FreedHighBatBlocks);
+                Assert.Equal(4UL, s1.UnmappedLowBatBlocks);
+            }
+
+            ulong hostBeforeStage2;
+            ulong totalMovesInitial;
+            using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+            {
+                hostBeforeStage2 = ro.HostFileSizeBytes;
+                totalMovesInitial = (ulong)ro.PlanHostCompaction().Moves.Count;
+                Assert.Equal(4UL, totalMovesInitial); // 4 lowest holes pull down the 4 highest retained blocks
+            }
+
+            // Run 1: batchSizeBlocks = 2, pause immediately after Batch #1 commits (2 blocks moved)
+            using var pauseCts = new CancellationTokenSource();
+            ShrinkResumeCheckpoint? midCheckpoint = null;
+            VhdxHostCompactionResult run1Res;
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                run1Res = rw.CompactHostFileCrashSafe(
+                    miniBatJournalPath: miniJournalPath,
+                    batchSizeBlocks: 2,
+                    onBatchCommitted: batch =>
+                    {
+                        midCheckpoint = new ShrinkResumeCheckpoint(
+                            Version: ShrinkResumeCheckpoint.CurrentVersion,
+                            VhdxPath: vhdxPath,
+                            TargetVirtualDiskSizeBytes: 320 * miB,
+                            ReclaimExcessMetadataPools: true,
+                            ReclaimFreeLowRegionVhdxBlocks: true,
+                            CompactHostVhdxFile: true,
+                            UndoJournalPath: string.Empty,
+                            UndoJournalValidLengthBytes: 0,
+                            Phase: ShrinkResumePhase.Stage2CompactingHost,
+                            ExpectedSequenceNumber: batch.ActiveHeader.SequenceNumber,
+                            ExpectedFileWriteGuid: batch.ActiveHeader.FileWriteGuid,
+                            ExpectedDataWriteGuid: batch.ActiveHeader.DataWriteGuid,
+                            ExpectedHostFileLength: batch.HostFileSizeBytes,
+                            RelocationPlan: [],
+                            CompletedContainerCount: 0,
+                            Stage2TotalBlocksToMove: batch.TotalBlocksToMove,
+                            Stage2CompletedBlocksMoved: batch.CumulativeBlocksMoved,
+                            WasAlreadyAttached: false,
+                            OriginalMountPaths: [],
+                            WasAutoAttach: false,
+                            WasTrustedDevDrive: false,
+                            OriginalVirtualDiskSizeBytes: 512 * miB,
+                            OriginalHostFileSizeBytes: hostBeforeStage2,
+                            CreatedUtc: DateTimeOffset.UtcNow,
+                            UpdatedUtc: DateTimeOffset.UtcNow);
+                        ShrinkResumeCheckpoint.SaveAtomic(cpPath, midCheckpoint);
+
+                        if (batch.BatchNumber == 1)
+                        {
+                            pauseCts.Cancel();
+                        }
+                    },
+                    pauseToken: pauseCts.Token);
+            }
+
+            Assert.True(run1Res.PausedOrCancelled);
+            Assert.False(run1Res.TruncatedHostTail);
+            Assert.Equal(1, run1Res.BatchesCommitted);
+            Assert.Equal(2UL, run1Res.TotalBlocksMovedThisRun);
+            Assert.False(File.Exists(miniJournalPath));
+            Assert.NotNull(midCheckpoint);
+
+            // Verify interrupted mid-state VHDX is 100% readable with 0-mismatch across ALL blocks AND matches checkpoint fingerprint!
+            using (var roMid = VhdxRawDisk.OpenReadOnly(vhdxPath))
+            {
+                var loadedMidCp = ShrinkResumeCheckpoint.Load(cpPath);
+                Assert.True(loadedMidCp.IsFingerprintMatch(roMid, out _));
+                Assert.Equal(2UL, loadedMidCp.Stage2CompletedBlocksMoved);
+                Assert.Equal(2, roMid.PlanHostCompaction().Moves.Count); // Only 2 remaining blocks!
+
+                var verifyBuf = new byte[4 * 1024 * 1024];
+                foreach (var (blk, expectedHash) in blockHashes)
+                {
+                    roMid.Read((ulong)blk * blockSize, verifyBuf);
+                    Assert.Equal(expectedHash, SHA256.HashData(verifyBuf));
+                }
+            }
+
+            // Run 2 (Resume): moves ONLY the remaining 2 blocks and truncates host tail cleanly!
+            VhdxHostCompactionResult run2Res;
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                var loadedCp = ShrinkResumeCheckpoint.Load(cpPath);
+                loadedCp.ValidateFingerprintOrThrow(cpPath, rw);
+                run2Res = rw.CompactHostFileCrashSafe(
+                    miniBatJournalPath: miniJournalPath,
+                    batchSizeBlocks: 2,
+                    priorCompletedBlocks: loadedCp.Stage2CompletedBlocksMoved,
+                    overallTotalBlocks: loadedCp.Stage2TotalBlocksToMove);
+            }
+
+            Assert.False(run2Res.PausedOrCancelled);
+            Assert.True(run2Res.TruncatedHostTail);
+            Assert.Equal(1, run2Res.BatchesCommitted);
+            Assert.Equal(2UL, run2Res.TotalBlocksMovedThisRun); // Strictly remaining blocks only!
+            Assert.Equal(4UL, run2Res.CumulativeBlocksMoved);
+            Assert.True(run2Res.HostFileSizeAfterBytes < hostBeforeStage2 - 200 * miB,
+                $"Expected host file truncation >= 200 MiB after Stage 2 resume; before={hostBeforeStage2:N0}, after={run2Res.HostFileSizeAfterBytes:N0}.");
+
+            // Final verification: 0 remaining moves and all 6 retained logical blocks byte-for-byte identical!
+            using (var roFinal = VhdxRawDisk.OpenReadOnly(vhdxPath))
+            {
+                Assert.Empty(roFinal.PlanHostCompaction().Moves);
+                var verifyBuf = new byte[4 * 1024 * 1024];
+                foreach (var (blk, expectedHash) in blockHashes)
+                {
+                    roFinal.Read((ulong)blk * blockSize, verifyBuf);
+                    Assert.Equal(expectedHash, SHA256.HashData(verifyBuf));
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+        }
     }
 
     private static void WriteSyntheticGpt(

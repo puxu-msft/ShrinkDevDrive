@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.Utilities;
@@ -345,6 +346,45 @@ public sealed class CliOutputFormatter
         WriteNotes(result.Notes);
     }
 
+    public void WritePaused(ShrinkPausedException ex, bool json)
+    {
+        var cp = ex.Checkpoint;
+        if (json)
+        {
+            WriteJson(new
+            {
+                ok = false,
+                paused = true,
+                exitCode = ExitCodes.PausedWithCheckpoint,
+                errorCode = ShrinkPausedException.DefaultErrorCode,
+                message = ex.Message,
+                checkpointPath = ex.CheckpointPath,
+                vhdxPath = cp.VhdxPath,
+                phase = cp.Phase,
+                completedContainers = cp.CompletedContainerCount,
+                totalContainers = cp.RelocationPlan.Count,
+                stage2CompletedBlocks = cp.Stage2CompletedBlocksMoved,
+                stage2TotalBlocks = cp.Stage2TotalBlocksToMove
+            });
+            return;
+        }
+
+        WriteSection("Shrink Paused (Checkpoint Saved)");
+        WriteRow("Target VHDX", cp.VhdxPath);
+        WriteRow("Checkpoint File", ex.CheckpointPath);
+        WriteRow("Phase", cp.Phase.ToString());
+        if (cp.Phase == ShrinkResumePhase.Stage2CompactingHost)
+        {
+            WriteRow("Stage 2 Progress", $"{cp.Stage2CompletedBlocksMoved:N0}/{cp.Stage2TotalBlocksToMove:N0} host block(s) committed");
+        }
+        else
+        {
+            WriteRow("Stage 1 Progress", $"{cp.CompletedContainerCount:N0}/{cp.RelocationPlan.Count:N0} container(s) relocated");
+        }
+        WriteRow("Resume Command", $"shrinkdevdrive shrink \"{cp.VhdxPath}\" --resume --yes");
+        _stdout.WriteLine($"\n{ex.Message}");
+    }
+
     public void WriteRecoveryScan(RecoveryScanResult scan, bool json)
     {
         if (json)
@@ -354,12 +394,31 @@ public sealed class CliOutputFormatter
         }
 
         var undoList = scan.UndoJournalsOrEmpty;
+        var cpList = scan.ResumeCheckpointsOrEmpty;
         WriteSection("Recovery Scan");
         WriteRow("Scanned Path", scan.ScannedPath);
+        WriteRow("Resume Checkpoints", cpList.Count.ToString());
         WriteRow("Pending Swap Journals", scan.Journals.Count.ToString());
         WriteRow("In-Place Undo Journals", undoList.Count.ToString());
         WriteRow("Orphan Staging VHDXs", scan.OrphanStagingFiles.Count.ToString());
         WriteRow("Retained Backup VHDXs", scan.BackupFiles.Count.ToString());
+
+        if (cpList.Count > 0)
+        {
+            _stdout.WriteLine("\nIn-Place Resume Checkpoints (.shrink-resume.json):");
+            foreach (var cp in cpList)
+            {
+                var status = cp.CanResume ? "RESUMABLE" : (cp.CanRollback ? "ROLLBACK_REQUIRED" : "STALE/BLOCKED");
+                var fp = cp.FingerprintMatches ? "Fingerprint=OK" : "Fingerprint=MISMATCH";
+                var progStr = cp.Phase == ShrinkResumePhase.Stage2CompactingHost
+                    ? $"HostBlocks {cp.Stage2CompletedBlocks:N0}/{cp.Stage2TotalBlocks:N0}"
+                    : $"Containers {cp.CompletedContainers:N0}/{cp.TotalContainers:N0}";
+                _stdout.WriteLine($"  - [{status}] {cp.CheckpointPath} ({cp.Phase}, {progStr}, {fp})");
+                _stdout.WriteLine($"      Target({(cp.TargetExists ? (cp.TargetIsAttached ? "attached" : "detached") : "missing")}): {cp.VhdxPath} -> Target {ByteSizeParser.FormatBinary(cp.TargetVirtualDiskSizeBytes)}");
+                _stdout.WriteLine($"      Status: {cp.DiagnosticMessage}");
+                _stdout.WriteLine($"      Advice: {cp.RecommendedAction}");
+            }
+        }
 
         if (scan.Journals.Count > 0)
         {
@@ -415,11 +474,13 @@ public sealed class CliOutputFormatter
 
         var rolledUndo = action.RolledBackUndoJournals ?? Array.Empty<string>();
         var cleanedUndo = action.CleanedUndoJournals ?? Array.Empty<string>();
+        var cleanedCheckpoints = action.CleanedResumeCheckpoints ?? Array.Empty<string>();
 
         WriteSection("Recovery Completed");
         WriteRow("Swap Journals Rolled Back", action.RolledBackJournals.Count.ToString());
         WriteRow("Undo Journals Rolled Back", rolledUndo.Count.ToString());
         WriteRow("Stale Undo Files Deleted", cleanedUndo.Count.ToString());
+        WriteRow("Stale Checkpoints Deleted", cleanedCheckpoints.Count.ToString());
         WriteRow("Staging Files Deleted", action.CleanedStagingFiles.Count.ToString());
         foreach (var j in action.RolledBackJournals)
         {
@@ -432,6 +493,10 @@ public sealed class CliOutputFormatter
         foreach (var u in cleanedUndo)
         {
             _stdout.WriteLine($"  [UNDO DELETED]     {u}");
+        }
+        foreach (var c in cleanedCheckpoints)
+        {
+            _stdout.WriteLine($"  [CP DELETED]       {c}");
         }
         foreach (var s in action.CleanedStagingFiles)
         {

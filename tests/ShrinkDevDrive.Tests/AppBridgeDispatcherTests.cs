@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using ShrinkDevDrive.App.Bridge;
+using ShrinkDevDrive.Core.InPlace;
+using ShrinkDevDrive.Core.InPlace.ReFs;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.VirtualDisk;
@@ -154,6 +157,84 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.Equal("ORIGINAL-GOOD", File.ReadAllText(orig));
         Assert.False(File.Exists(staging));
         Assert.False(File.Exists(journalPath));
+    }
+
+    [Fact]
+    public async Task AppBridgeDispatcher_ResumeElevationPolicy_And_FingerprintMismatchAndPauseHandling()
+    {
+        // Detached & no mount restoration -> NO elevation (zero UAC!)
+        Assert.False(AppBridgeDispatcher.ShouldElevateResume(targetIsCurrentlyAttached: false, checkpointWasAlreadyAttached: false, restoreDriveLetter: true));
+        Assert.False(AppBridgeDispatcher.ShouldElevateResume(targetIsCurrentlyAttached: false, checkpointWasAlreadyAttached: true, restoreDriveLetter: false));
+        // Originally attached with mount restoration, or currently attached -> requires elevation
+        Assert.True(AppBridgeDispatcher.ShouldElevateResume(targetIsCurrentlyAttached: false, checkpointWasAlreadyAttached: true, restoreDriveLetter: true));
+        Assert.True(AppBridgeDispatcher.ShouldElevateResume(targetIsCurrentlyAttached: true, checkpointWasAlreadyAttached: false, restoreDriveLetter: false));
+
+        var workerExe = Path.Combine(AppContext.BaseDirectory, "shrinkdevdrive.exe");
+        Assert.True(File.Exists(workerExe), $"Expected shrinkdevdrive.exe at '{workerExe}'.");
+
+        var vhdxPath = Path.Combine(_tempDir, "bridge-resume-fp.vhdx");
+        var undoPath = vhdxPath + UndoJournal.DefaultFileExtension;
+        var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 128UL * 1024 * 1024, Dynamic: true));
+        using (var j = UndoJournal.Create(undoPath, (ulong)new FileInfo(vhdxPath).Length, targetVhdxPath: vhdxPath))
+        {
+            j.Flush();
+        }
+
+        // Write checkpoint with intentionally mismatched SequenceNumber so real non-elevated worker rejects with RESUME_FINGERPRINT_MISMATCH
+        using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            ShrinkResumeCheckpoint.SaveAtomic(cpPath, new ShrinkResumeCheckpoint(
+                Version: ShrinkResumeCheckpoint.CurrentVersion,
+                VhdxPath: vhdxPath,
+                TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+                ReclaimExcessMetadataPools: true,
+                ReclaimFreeLowRegionVhdxBlocks: true,
+                CompactHostVhdxFile: true,
+                UndoJournalPath: undoPath,
+                UndoJournalValidLengthBytes: new FileInfo(undoPath).Length,
+                Phase: ShrinkResumePhase.Stage1RelocatingContainers,
+                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber + 777,
+                ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                ExpectedHostFileLength: ro.HostFileSizeBytes,
+                RelocationPlan: [new ReFsContainerRelocationPlan(0x10, 0x4000, 8, 2, 16384)],
+                CompletedContainerCount: 0,
+                Stage2TotalBlocksToMove: 0,
+                Stage2CompletedBlocksMoved: 0,
+                WasAlreadyAttached: false,
+                OriginalMountPaths: [],
+                WasAutoAttach: false,
+                WasTrustedDevDrive: false,
+                OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow));
+        }
+
+        var outbound = new ConcurrentQueue<BridgeOutboundMessage>();
+        using var dispatcher = new AppBridgeDispatcher(
+            postMessageJson: json => outbound.Enqueue(JsonSerializer.Deserialize<BridgeOutboundMessage>(json, IpcFrameCodec.JsonOptions)!),
+            nativeServices: new FakeAppNativeServices(),
+            workerExecutablePath: workerExe,
+            tokenDirectory: Path.Combine(_tempDir, "tokens-resume"));
+
+        // 1. pause action for unknown request returns paused=false cleanly
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-pause", "pause", IpcFrameCodec.SerializePayloadToElement(new BridgePausePayload("nonexistent"))),
+            IpcFrameCodec.JsonOptions));
+        var pauseResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-pause");
+        Assert.True(pauseResp.Ok);
+        Assert.False(pauseResp.Data!.Value.GetProperty("paused").GetBoolean());
+
+        // 2. resume action runs non-elevated worker and surfaces RESUME_FINGERPRINT_MISMATCH
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-resume", "resume", IpcFrameCodec.SerializePayloadToElement(new BridgeResumePayload(cpPath))),
+            IpcFrameCodec.JsonOptions));
+        var resumeResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-resume");
+        Assert.False(resumeResp.Ok);
+        Assert.Equal(ResumeFingerprintMismatchException.DefaultErrorCode, resumeResp.ErrorCode);
     }
 
     private sealed class FakeAppNativeServices : IAppNativeServices

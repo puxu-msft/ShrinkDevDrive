@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
 using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.ReFs;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
@@ -27,6 +28,15 @@ public sealed class AppBridgeDispatcher : IDisposable
         ".shrink-undo"
     };
 
+    private sealed record ActiveOperationTokens(CancellationTokenSource CancelCts, CancellationTokenSource PauseCts) : IDisposable
+    {
+        public void Dispose()
+        {
+            CancelCts.Dispose();
+            PauseCts.Dispose();
+        }
+    }
+
     private readonly Action<string> _postMessageJson;
     private readonly IAppNativeServices _nativeServices;
     private readonly string _workerExecutablePath;
@@ -38,7 +48,7 @@ public sealed class AppBridgeDispatcher : IDisposable
     private readonly WorkerIpcClient _workerClient;
     private readonly Func<PrivilegeActivationResult> _privilegeProvider;
     private readonly string? _tokenDirectory;
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeOperations = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ActiveOperationTokens> _activeOperations = new(StringComparer.Ordinal);
 
     public AppBridgeDispatcher(
         Action<string> postMessageJson,
@@ -98,6 +108,12 @@ public sealed class AppBridgeDispatcher : IDisposable
         return true;
     }
 
+    public static bool ShouldElevateResume(
+        bool targetIsCurrentlyAttached,
+        bool checkpointWasAlreadyAttached,
+        bool restoreDriveLetter) =>
+        targetIsCurrentlyAttached || (checkpointWasAlreadyAttached && restoreDriveLetter);
+
     public static string ValidateRevealPath(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
@@ -136,9 +152,19 @@ public sealed class AppBridgeDispatcher : IDisposable
 
     public bool CancelOperation(string targetRequestId)
     {
-        if (_activeOperations.TryGetValue(targetRequestId, out var cts))
+        if (_activeOperations.TryGetValue(targetRequestId, out var tokens))
         {
-            cts.Cancel();
+            tokens.CancelCts.Cancel();
+            return true;
+        }
+        return false;
+    }
+
+    public bool PauseOperation(string targetRequestId)
+    {
+        if (_activeOperations.TryGetValue(targetRequestId, out var tokens))
+        {
+            tokens.PauseCts.Cancel();
             return true;
         }
         return false;
@@ -148,7 +174,7 @@ public sealed class AppBridgeDispatcher : IDisposable
     {
         foreach (var kv in _activeOperations)
         {
-            try { kv.Value.Cancel(); } catch { /* ignore */ }
+            try { kv.Value.CancelCts.Cancel(); } catch { /* ignore */ }
         }
     }
 
@@ -179,12 +205,41 @@ public sealed class AppBridgeDispatcher : IDisposable
             return;
         }
 
-        using var cts = new CancellationTokenSource();
-        _activeOperations[request.RequestId] = cts;
+        if (request.Action.Equals("pause", StringComparison.OrdinalIgnoreCase))
+        {
+            var pausePayload = IpcFrameCodec.DeserializePayload<BridgePausePayload>(request.Payload);
+            var paused = PauseOperation(pausePayload.TargetRequestId);
+            PostSuccess(request.RequestId, new { targetRequestId = pausePayload.TargetRequestId, paused });
+            return;
+        }
+
+        using var tokens = new ActiveOperationTokens(new CancellationTokenSource(), new CancellationTokenSource());
+        _activeOperations[request.RequestId] = tokens;
 
         try
         {
-            await DispatchActionAsync(request, cts.Token).ConfigureAwait(false);
+            await DispatchActionAsync(request, tokens.CancelCts.Token, tokens.PauseCts.Token).ConfigureAwait(false);
+        }
+        catch (ShrinkPausedException ex)
+        {
+            var summary = new IpcPausedSummary(
+                CheckpointPath: ex.CheckpointPath,
+                VhdxPath: ex.Checkpoint.VhdxPath,
+                Phase: ex.Checkpoint.Phase,
+                CompletedContainers: ex.Checkpoint.CompletedContainerCount,
+                TotalContainers: ex.Checkpoint.RelocationPlan.Count,
+                Stage2CompletedBlocks: ex.Checkpoint.Stage2CompletedBlocksMoved,
+                Stage2TotalBlocks: ex.Checkpoint.Stage2TotalBlocksToMove,
+                Message: ex.Message);
+            PostError(request.RequestId, 6, ex.ErrorCode, ex.Message, data: IpcFrameCodec.SerializePayloadToElement(summary));
+        }
+        catch (ResumeFingerprintMismatchException ex)
+        {
+            PostError(request.RequestId, 2, ex.ErrorCode, ex.Message);
+        }
+        catch (ResumeRequiresRollbackException ex)
+        {
+            PostError(request.RequestId, 2, ex.ErrorCode, ex.Message);
         }
         catch (ElevationRequiredException ex)
         {
@@ -212,7 +267,7 @@ public sealed class AppBridgeDispatcher : IDisposable
         }
     }
 
-    private async Task DispatchActionAsync(BridgeRequest request, CancellationToken ct)
+    private async Task DispatchActionAsync(BridgeRequest request, CancellationToken ct, CancellationToken pauseToken)
     {
         switch (request.Action.Trim().ToLowerInvariant())
         {
@@ -384,14 +439,45 @@ public sealed class AppBridgeDispatcher : IDisposable
                     AllowOnlineSource: p.AllowOnlineSource,
                     StagingDirectory: p.StagingDirectory,
                     ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
-                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
+                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel);
 
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,
                     IpcCommand.Shrink,
                     ipcPayload,
                     elevated: needElevation,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    pauseToken).ConfigureAwait(false);
+
+                ForwardWorkerOutcome(request.RequestId, outcome);
+                return;
+            }
+
+            case "resume":
+            {
+                var p = IpcFrameCodec.DeserializePayload<BridgeResumePayload>(request.Payload);
+                var cpPath = ShrinkResumeCheckpoint.TryFindForVhdx(p.CheckpointOrVhdxPath, p.StagingDirectory)
+                    ?? throw new FileNotFoundException(
+                        $"No resumable checkpoint (.shrink-resume.json) found for '{p.CheckpointOrVhdxPath}'.",
+                        p.CheckpointOrVhdxPath);
+                var cp = ShrinkResumeCheckpoint.Load(cpPath);
+                var isAttached = File.Exists(cp.VhdxPath) && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(cp.VhdxPath));
+                var needElevation = p.UseElevatedWorker || ShouldElevateResume(isAttached, cp.WasAlreadyAttached, p.RestoreDriveLetter);
+
+                var ipcPayload = new IpcResumePayload(
+                    CheckpointOrVhdxPath: cpPath,
+                    RestoreDriveLetter: p.RestoreDriveLetter,
+                    StagingDirectory: p.StagingDirectory,
+                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel);
+
+                var outcome = await ExecuteViaWorkerAsync(
+                    request.RequestId,
+                    IpcCommand.Resume,
+                    ipcPayload,
+                    elevated: needElevation,
+                    ct,
+                    pauseToken).ConfigureAwait(false);
 
                 ForwardWorkerOutcome(request.RequestId, outcome);
                 return;
@@ -481,7 +567,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         IpcCommand command,
         object? payload,
         bool elevated,
-        CancellationToken ct)
+        CancellationToken ct,
+        CancellationToken pauseToken = default)
     {
         var launchOptions = new WorkerLaunchOptions(
             WorkerExecutablePath: _workerExecutablePath,
@@ -494,7 +581,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             launchOptions,
             onProgress: prog => PostMessage(new BridgeOutboundMessage("progress", RequestId: requestId, Progress: prog)),
             onLog: log => PostMessage(new BridgeOutboundMessage("log", RequestId: requestId, Log: log)),
-            cancellationToken: ct);
+            cancellationToken: ct,
+            pauseToken: pauseToken);
     }
 
     private void ForwardWorkerOutcome(string requestId, WorkerExecutionOutcome outcome, Func<JsonElement?, object?>? transformResult = null)
@@ -511,7 +599,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             outcome.ExitCode,
             outcome.ErrorCode ?? "EXECUTION_FAILED",
             outcome.ErrorMessage ?? "Worker operation failed.",
-            outcome.OccupyingProcesses);
+            outcome.OccupyingProcesses,
+            outcome.Result);
     }
 
     private static ParsedByteSize ResolveTargetSize(BridgeShrinkPayload payload)
@@ -594,11 +683,13 @@ public sealed class AppBridgeDispatcher : IDisposable
         int exitCode,
         string errorCode,
         string message,
-        IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null) =>
+        IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null,
+        JsonElement? data = null) =>
         PostMessage(new BridgeOutboundMessage(
             Type: "response",
             RequestId: requestId,
             Ok: false,
+            Data: data,
             ExitCode: exitCode,
             ErrorCode: errorCode,
             ErrorMessage: message,

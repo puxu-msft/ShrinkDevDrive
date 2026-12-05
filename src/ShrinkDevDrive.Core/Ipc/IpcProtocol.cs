@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Core.Workflows;
@@ -18,8 +19,10 @@ public enum IpcCommand
     PlanShrink,
     Compact,
     Shrink,
+    Resume,
     RecoverScan,
     RecoverApply,
+    Pause,
     Cancel
 }
 
@@ -55,7 +58,24 @@ public sealed record IpcShrinkPayload(
     bool AllowOnlineSource = false,
     string? StagingDirectory = null,
     bool ReclaimExcessMetadataPools = true,
-    bool ReclaimFreeLowRegionVhdxBlocks = true);
+    bool ReclaimFreeLowRegionVhdxBlocks = true,
+    bool PreserveCheckpointOnCancel = false);
+
+public sealed record IpcResumePayload(
+    string CheckpointOrVhdxPath,
+    bool RestoreDriveLetter = true,
+    string? StagingDirectory = null,
+    bool PreserveCheckpointOnCancel = false);
+
+public sealed record IpcPausedSummary(
+    string CheckpointPath,
+    string VhdxPath,
+    ShrinkResumePhase Phase,
+    int CompletedContainers,
+    int TotalContainers,
+    ulong Stage2CompletedBlocks,
+    ulong Stage2TotalBlocks,
+    string Message);
 
 public sealed record IpcRecoverScanPayload(
     string Path,

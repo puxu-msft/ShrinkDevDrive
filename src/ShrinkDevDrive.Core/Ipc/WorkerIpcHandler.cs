@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Text.Json;
 using ShrinkDevDrive.Core.Discovery;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.Volume;
@@ -79,8 +80,9 @@ public sealed class WorkerIpcHandler
         }
 
         using var commandCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellation);
+        using var pauseCts = new CancellationTokenSource();
 
-        // 5. Concurrently listen for a cancel frame while executing the command.
+        // 5. Concurrently listen for a pause or cancel frame while executing the command.
         var cancelListener = Task.Run(async () =>
         {
             try
@@ -92,6 +94,11 @@ public sealed class WorkerIpcHandler
                     {
                         commandCts.Cancel();
                         break;
+                    }
+                    if (next.Command == IpcCommand.Pause)
+                    {
+                        pauseCts.Cancel();
+                        continue;
                     }
                     if (next.Command == IpcCommand.Cancel)
                     {
@@ -113,7 +120,8 @@ public sealed class WorkerIpcHandler
                 hardeningReport,
                 pipe,
                 writeLock,
-                commandCts.Token).ConfigureAwait(false);
+                commandCts.Token,
+                pauseCts.Token).ConfigureAwait(false);
 
             await IpcFrameCodec.WriteFrameAsync(
                 pipe,
@@ -127,6 +135,38 @@ public sealed class WorkerIpcHandler
                 CancellationToken.None).ConfigureAwait(false);
 
             return 0;
+        }
+        catch (ShrinkPausedException ex)
+        {
+            var summary = new IpcPausedSummary(
+                CheckpointPath: ex.CheckpointPath,
+                VhdxPath: ex.Checkpoint.VhdxPath,
+                Phase: ex.Checkpoint.Phase,
+                CompletedContainers: ex.Checkpoint.CompletedContainerCount,
+                TotalContainers: ex.Checkpoint.RelocationPlan.Count,
+                Stage2CompletedBlocks: ex.Checkpoint.Stage2CompletedBlocksMoved,
+                Stage2TotalBlocks: ex.Checkpoint.Stage2TotalBlocksToMove,
+                Message: ex.Message);
+            await SendErrorAsync(
+                pipe,
+                writeLock,
+                request.RequestId,
+                6,
+                ShrinkPausedException.DefaultErrorCode,
+                ex.Message,
+                hardeningReport,
+                result: IpcFrameCodec.SerializePayloadToElement(summary)).ConfigureAwait(false);
+            return 6;
+        }
+        catch (ResumeFingerprintMismatchException ex)
+        {
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport).ConfigureAwait(false);
+            return 2;
+        }
+        catch (ResumeRequiresRollbackException ex)
+        {
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport).ConfigureAwait(false);
+            return 2;
         }
         catch (ElevationRequiredException ex)
         {
@@ -165,7 +205,8 @@ public sealed class WorkerIpcHandler
         PrivilegeHardeningReport hardening,
         Stream pipe,
         SemaphoreSlim writeLock,
-        CancellationToken ct)
+        CancellationToken ct,
+        CancellationToken pauseToken)
     {
         switch (request.Command)
         {
@@ -250,42 +291,25 @@ public sealed class WorkerIpcHandler
             case IpcCommand.Shrink:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload);
-                var opts = ToShrinkOptions(p);
-
-                var progress = new InlineSyncProgress<MigrationProgress>(mp =>
-                {
-                    var isInPlacePhase = mp.Phase is MigrationPhase.PreCheck
-                        or MigrationPhase.CreatingUndoJournal
-                        or MigrationPhase.RelocatingContainers
-                        or MigrationPhase.RebuildingMetadata
-                        or MigrationPhase.ShrinkingGptAndVhdx
-                        or MigrationPhase.VerifyingMount
-                        or MigrationPhase.CompactingHostVhdx;
-
-                    var prog = new IpcProgressPayload(
-                        Phase: mp.Phase.ToString(),
-                        PercentComplete: mp.PercentComplete,
-                        FilesProcessed: mp.FilesProcessed,
-                        TotalFiles: mp.TotalFiles,
-                        HardLinksCreated: mp.HardLinksCreated,
-                        ReparsePointsCreated: mp.ReparsePointsCreated,
-                        BytesCopied: mp.BytesCopied,
-                        TotalBytes: mp.TotalBytes,
-                        CurrentPath: isInPlacePhase ? string.Empty : mp.CurrentRelativePath,
-                        Message: isInPlacePhase ? mp.CurrentRelativePath : null);
-
-                    try
-                    {
-                        EmitProgressAsync(pipe, writeLock, request.RequestId, prog, CancellationToken.None)
-                            .GetAwaiter().GetResult();
-                    }
-                    catch
-                    {
-                        // Never abort migration due to transient progress write failure.
-                    }
-                });
+                var opts = ToShrinkOptions(p, pauseToken);
+                var progress = CreateMigrationProgressForwarder(pipe, writeLock, request.RequestId);
 
                 var res = await Task.Run(() => _orchestrator.Shrink(opts, progress, ct), ct).ConfigureAwait(false);
+                return IpcFrameCodec.SerializePayloadToElement(res);
+            }
+
+            case IpcCommand.Resume:
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcResumePayload>(request.Payload);
+                var opts = new ResumeWorkflowOptions(
+                    CheckpointOrVhdxPath: p.CheckpointOrVhdxPath,
+                    RestoreDriveLetter: p.RestoreDriveLetter,
+                    StagingDirectory: p.StagingDirectory,
+                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
+                    PauseToken: pauseToken);
+                var progress = CreateMigrationProgressForwarder(pipe, writeLock, request.RequestId);
+
+                var res = await Task.Run(() => _orchestrator.ResumeShrink(opts, progress, ct), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(res);
             }
 
@@ -305,6 +329,7 @@ public sealed class WorkerIpcHandler
                     var rolled = new List<string>();
                     var rolledUndo = new List<string>();
                     var cleanedUndo = new List<string>();
+                    var cleanedCheckpoints = new List<string>();
                     var notes = new List<string>();
 
                     if (p.Rollback)
@@ -334,6 +359,11 @@ public sealed class WorkerIpcHandler
                             .SelectMany(j => new[] { Path.GetFullPath(j.Journal.NewPath), Path.GetFullPath(j.Journal.BackupPath) })
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+                        var protectedUndoPaths = refreshed.ResumeCheckpointsOrEmpty
+                            .Where(cp => (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                            .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
                         var targets = refreshed.OrphanStagingFiles
                             .Where(s => !protectedPaths.Contains(Path.GetFullPath(s.Path)))
                             .Select(s => s.Path)
@@ -348,15 +378,29 @@ public sealed class WorkerIpcHandler
 
                         foreach (var u in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback))
                         {
+                            if (protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath)))
+                            {
+                                notes.Add($"Preserved undo journal '{u.JournalPath}' referenced by an active resume checkpoint.");
+                                continue;
+                            }
                             if (_recoveryService.CleanupUndoJournal(u.JournalPath))
                             {
                                 cleanedUndo.Add(u.JournalPath);
                                 notes.Add($"Deleted stale undo journal '{u.JournalPath}'.");
                             }
                         }
+
+                        foreach (var cp in refreshed.ResumeCheckpointsOrEmpty.Where(c => !c.CanResume && !c.CanRollback))
+                        {
+                            if (_recoveryService.CleanupResumeCheckpoint(cp.CheckpointPath))
+                            {
+                                cleanedCheckpoints.Add(cp.CheckpointPath);
+                                notes.Add($"Deleted stale resume checkpoint '{cp.CheckpointPath}'.");
+                            }
+                        }
                     }
 
-                    return new RecoveryActionResult(rolled, cleaned, notes, rolledUndo, cleanedUndo);
+                    return new RecoveryActionResult(rolled, cleaned, notes, rolledUndo, cleanedUndo, cleanedCheckpoints);
                 }, ct).ConfigureAwait(false);
 
                 return IpcFrameCodec.SerializePayloadToElement(action);
@@ -367,7 +411,44 @@ public sealed class WorkerIpcHandler
         }
     }
 
-    private static ShrinkWorkflowOptions ToShrinkOptions(IpcShrinkPayload p) => new(
+    private static IProgress<MigrationProgress> CreateMigrationProgressForwarder(
+        Stream pipe,
+        SemaphoreSlim writeLock,
+        string requestId) =>
+        new InlineSyncProgress<MigrationProgress>(mp =>
+        {
+            var isInPlacePhase = mp.Phase is MigrationPhase.PreCheck
+                or MigrationPhase.CreatingUndoJournal
+                or MigrationPhase.RelocatingContainers
+                or MigrationPhase.RebuildingMetadata
+                or MigrationPhase.ShrinkingGptAndVhdx
+                or MigrationPhase.VerifyingMount
+                or MigrationPhase.CompactingHostVhdx;
+
+            var prog = new IpcProgressPayload(
+                Phase: mp.Phase.ToString(),
+                PercentComplete: mp.PercentComplete,
+                FilesProcessed: mp.FilesProcessed,
+                TotalFiles: mp.TotalFiles,
+                HardLinksCreated: mp.HardLinksCreated,
+                ReparsePointsCreated: mp.ReparsePointsCreated,
+                BytesCopied: mp.BytesCopied,
+                TotalBytes: mp.TotalBytes,
+                CurrentPath: isInPlacePhase ? string.Empty : mp.CurrentRelativePath,
+                Message: isInPlacePhase ? mp.CurrentRelativePath : null);
+
+            try
+            {
+                EmitProgressAsync(pipe, writeLock, requestId, prog, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // Never abort migration due to transient progress write failure.
+            }
+        });
+
+    private static ShrinkWorkflowOptions ToShrinkOptions(IpcShrinkPayload p, CancellationToken pauseToken = default) => new(
         VhdxPath: p.VhdxPath,
         TargetVirtualSizeBytes: p.TargetVirtualSizeBytes,
         Strategy: p.Strategy,
@@ -379,7 +460,9 @@ public sealed class WorkerIpcHandler
         AllowOnlineSource: p.AllowOnlineSource,
         StagingDirectory: p.StagingDirectory,
         ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
-        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
+        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+        PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
+        PauseToken: pauseToken);
 
     private static Task EmitProgressAsync(
         Stream pipe,
@@ -417,7 +500,8 @@ public sealed class WorkerIpcHandler
         string errorCode,
         string message,
         PrivilegeHardeningReport hardening,
-        IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null) =>
+        IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null,
+        JsonElement? result = null) =>
         IpcFrameCodec.WriteFrameAsync(
             pipe,
             new IpcEventFrame(
@@ -427,6 +511,7 @@ public sealed class WorkerIpcHandler
                 ErrorCode: errorCode,
                 ErrorMessage: message,
                 OccupyingProcesses: occupyingProcesses,
+                Result: result,
                 PrivilegeHardening: hardening),
             writeLock,
             CancellationToken.None);

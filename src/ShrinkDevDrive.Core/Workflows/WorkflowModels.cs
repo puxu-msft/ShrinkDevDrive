@@ -47,7 +47,21 @@ public sealed record ShrinkWorkflowOptions(
     MigrationOptions? MigrationOptions = null,
     bool ReclaimExcessMetadataPools = true,
     Action<string>? InPlaceFaultInjectionHook = null,
-    bool ReclaimFreeLowRegionVhdxBlocks = true);
+    bool ReclaimFreeLowRegionVhdxBlocks = true,
+    bool PreserveCheckpointOnCancel = false,
+    CancellationToken PauseToken = default,
+    int Stage1CheckpointIntervalContainers = 0,
+    int Stage2CompactionBatchSizeBlocks = 32);
+
+public sealed record ResumeWorkflowOptions(
+    string CheckpointOrVhdxPath,
+    bool RestoreDriveLetter = true,
+    string? StagingDirectory = null,
+    bool PreserveCheckpointOnCancel = false,
+    CancellationToken PauseToken = default,
+    Action<string>? InPlaceFaultInjectionHook = null,
+    int Stage1CheckpointIntervalContainers = 0,
+    int Stage2CompactionBatchSizeBlocks = 32);
 
 public sealed record InPlaceShrinkResultSummary(
     ulong OldTotalContainers,
@@ -66,7 +80,10 @@ public sealed record InPlaceShrinkResultSummary(
     ulong Stage2HostBlocksMoved = 0,
     ulong Stage2HostBytesMoved = 0,
     ulong Stage1UndoJournalPeakBytes = 0,
-    bool Stage2CompactionCancelled = false);
+    bool Stage2CompactionCancelled = false,
+    bool ResumedFromCheckpoint = false,
+    int SkippedAlreadyRelocatedContainers = 0,
+    ulong Stage2ResumedFromCompletedBlocks = 0);
 
 public sealed record ShrinkWorkflowResult(
     string VhdxPath,
@@ -94,6 +111,11 @@ public interface IShrinkOrchestrator
 
     ShrinkWorkflowResult Shrink(
         ShrinkWorkflowOptions options,
+        IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default);
+
+    ShrinkWorkflowResult ResumeShrink(
+        ResumeWorkflowOptions options,
         IProgress<MigrationProgress>? progress = null,
         CancellationToken cancellationToken = default);
 }

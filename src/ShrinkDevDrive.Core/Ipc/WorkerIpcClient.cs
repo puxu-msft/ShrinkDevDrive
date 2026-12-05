@@ -42,7 +42,8 @@ public sealed class WorkerIpcClient
         WorkerLaunchOptions launchOptions,
         Action<IpcProgressPayload>? onProgress = null,
         Action<IpcLogPayload>? onLog = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        CancellationToken pauseToken = default)
     {
         ArgumentNullException.ThrowIfNull(launchOptions);
         ArgumentException.ThrowIfNullOrWhiteSpace(launchOptions.WorkerExecutablePath);
@@ -71,7 +72,8 @@ public sealed class WorkerIpcClient
                 request,
                 onProgress,
                 onLog,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                pauseToken).ConfigureAwait(false);
         }
         finally
         {
@@ -107,7 +109,8 @@ public sealed class WorkerIpcClient
         IpcRequestFrame request,
         Action<IpcProgressPayload>? onProgress = null,
         Action<IpcLogPayload>? onLog = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        CancellationToken pauseToken = default)
     {
         using var writeLock = new SemaphoreSlim(1, 1);
 
@@ -129,7 +132,21 @@ public sealed class WorkerIpcClient
         // 2. Dispatch the single business request.
         await IpcFrameCodec.WriteFrameAsync(serverStream, request, writeLock, cancellationToken).ConfigureAwait(false);
 
-        // 3. Forward caller cancellation as a graceful IPC `cancel` frame so the worker triggers CancellationTokenSource.
+        // 3. Forward caller cancellation / pause as graceful IPC frames.
+        using var pauseReg = pauseToken.Register(() =>
+        {
+            try
+            {
+                var pauseFrame = new IpcRequestFrame(request.RequestId, IpcCommand.Pause);
+                IpcFrameCodec.WriteFrameAsync(serverStream, pauseFrame, writeLock, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // Pipe may already be closing.
+            }
+        });
+
         using var cancelReg = cancellationToken.Register(() =>
         {
             try
@@ -153,11 +170,12 @@ public sealed class WorkerIpcClient
             IpcEventFrame? ev;
             try
             {
-                // Use CancellationToken.None here once cancel frame is sent so we cleanly receive the worker's
-                // terminal `error(CANCELLED)` frame instead of abruptly breaking the pipe.
+                // Once cancel or pause frame is sent, give the worker bounded time to flush checkpoint or roll back cleanly.
                 using var readTimeout = cancellationToken.IsCancellationRequested
-                    ? new CancellationTokenSource(TimeSpan.FromSeconds(10))
-                    : null;
+                    ? new CancellationTokenSource(TimeSpan.FromSeconds(15))
+                    : pauseToken.IsCancellationRequested
+                        ? new CancellationTokenSource(TimeSpan.FromSeconds(60))
+                        : null;
                 ev = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(
                     serverStream,
                     cancellationToken: readTimeout?.Token ?? CancellationToken.None).ConfigureAwait(false);
@@ -230,7 +248,7 @@ public sealed class WorkerIpcClient
                     ExitCode: ev.ExitCode ?? 1,
                     ErrorCode: ev.ErrorCode ?? "EXECUTION_FAILED",
                     ErrorMessage: ev.ErrorMessage ?? "Worker reported failure.",
-                    Result: null,
+                    Result: ev.Result,
                     OccupyingProcesses: ev.OccupyingProcesses,
                     WorkerPrivileges: ev.PrivilegeHardening,
                     ProgressHistory: progressList,

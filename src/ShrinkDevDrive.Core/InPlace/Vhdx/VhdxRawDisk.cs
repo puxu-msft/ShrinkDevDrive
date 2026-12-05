@@ -860,6 +860,273 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         }
     }
 
+    /// <summary>
+    /// Stage 2 crash-safe, resumable batched host file compaction.
+    /// Moves retained high-offset payload blocks into lower unreferenced holes (avoiding all reserved
+    /// [MS-VHDX] system regions including mid-file BATs) in durable atomic batches of up to <paramref name="batchSizeBlocks"/>:
+    ///   1) Copy batch blocks into unreferenced holes;
+    ///   2) Flush(true) new block data to disk;
+    ///   3) Update batch BAT entries + dual Headers under a tiny mini BAT UndoJournal (.shrink-compact-undo) and Flush(true), then delete mini journal;
+    ///   4) Invoke <paramref name="onBatchCommitted"/> so caller atomically persists .shrink-resume.json with the new VHDX header fingerprint;
+    ///   5) Check pause/cancel at batch boundary (already-committed batches stay permanently valid on disk).
+    /// Once zero high-offset moves remain, verifies zero tail references and truncates the host file tail.
+    /// </summary>
+    public VhdxHostCompactionResult CompactHostFileCrashSafe(
+        string miniBatJournalPath,
+        int batchSizeBlocks = 32,
+        ulong priorCompletedBlocks = 0,
+        ulong? overallTotalBlocks = null,
+        Action<ulong, ulong, ulong, ulong>? onBlockMovedProgress = null,
+        Action<VhdxHostCompactionBatchCommitted>? onBatchCommitted = null,
+        Action<string>? faultInjectionHook = null,
+        CancellationToken cancellationToken = default,
+        CancellationToken pauseToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+        ArgumentException.ThrowIfNullOrWhiteSpace(miniBatJournalPath);
+        if (batchSizeBlocks < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batchSizeBlocks), "batchSizeBlocks must be >= 1.");
+        }
+
+        var hostBefore = HostFileSizeBytes;
+        if (LeaveBlocksAllocated)
+        {
+            return new VhdxHostCompactionResult(
+                TotalBlocksMovedThisRun: 0,
+                TotalBytesMovedThisRun: 0,
+                CumulativeBlocksMoved: priorCompletedBlocks,
+                TotalPlannedBlocks: priorCompletedBlocks,
+                BatchesCommitted: 0,
+                HostFileSizeBeforeBytes: hostBefore,
+                HostFileSizeAfterBytes: HostFileSizeBytes,
+                TruncatedHostTail: false,
+                PausedOrCancelled: false);
+        }
+
+        var initialPlan = PlanHostCompaction();
+        var effectiveTotalBlocks = overallTotalBlocks.HasValue
+            ? Math.Max(overallTotalBlocks.Value, priorCompletedBlocks + (ulong)initialPlan.Moves.Count)
+            : priorCompletedBlocks + (ulong)initialPlan.Moves.Count;
+        var totalBytesAll = effectiveTotalBlocks * BlockSizeBytes;
+
+        var copyBuf = new byte[Math.Min(BlockSizeBytes, 16 * 1024 * 1024)];
+        ulong movedThisRun = 0;
+        ulong bytesMovedThisRun = 0;
+        var batchesCommitted = 0;
+
+        for (var batchNum = 1; ; batchNum++)
+        {
+            var plan = batchNum == 1 ? initialPlan : PlanHostCompaction();
+            if (plan.Moves.Count == 0)
+            {
+                break;
+            }
+
+            if (cancellationToken.IsCancellationRequested || pauseToken.IsCancellationRequested)
+            {
+                return new VhdxHostCompactionResult(
+                    TotalBlocksMovedThisRun: movedThisRun,
+                    TotalBytesMovedThisRun: bytesMovedThisRun,
+                    CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                    TotalPlannedBlocks: effectiveTotalBlocks,
+                    BatchesCommitted: batchesCommitted,
+                    HostFileSizeBeforeBytes: hostBefore,
+                    HostFileSizeAfterBytes: HostFileSizeBytes,
+                    TruncatedHostTail: false,
+                    PausedOrCancelled: true);
+            }
+
+            var batchMoves = plan.Moves.Count <= batchSizeBlocks
+                ? plan.Moves
+                : plan.Moves.Take(batchSizeBlocks).ToList();
+
+            // 1. Copy this batch's retained blocks into unreferenced low holes (zero BAT changes yet)
+            for (var i = 0; i < batchMoves.Count; i++)
+            {
+                if (cancellationToken.IsCancellationRequested || pauseToken.IsCancellationRequested)
+                {
+                    return new VhdxHostCompactionResult(
+                        TotalBlocksMovedThisRun: movedThisRun,
+                        TotalBytesMovedThisRun: bytesMovedThisRun,
+                        CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                        TotalPlannedBlocks: effectiveTotalBlocks,
+                        BatchesCommitted: batchesCommitted,
+                        HostFileSizeBeforeBytes: hostBefore,
+                        HostFileSizeAfterBytes: HostFileSizeBytes,
+                        TruncatedHostTail: false,
+                        PausedOrCancelled: true);
+                }
+
+                var move = batchMoves[i];
+                CopyHostBlock(move.SourceHostOffset, move.DestinationHostOffset, copyBuf);
+                faultInjectionHook?.Invoke("Stage2DuringBlockCopy");
+
+                var doneNow = priorCompletedBlocks + movedThisRun + (ulong)(i + 1);
+                onBlockMovedProgress?.Invoke(doneNow, effectiveTotalBlocks, doneNow * BlockSizeBytes, totalBytesAll);
+            }
+
+            // 2. Durably flush all newly copied block payloads before touching BAT/Headers
+            _stream.Flush(flushToDisk: true);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return new VhdxHostCompactionResult(
+                    TotalBlocksMovedThisRun: movedThisRun,
+                    TotalBytesMovedThisRun: bytesMovedThisRun,
+                    CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                    TotalPlannedBlocks: effectiveTotalBlocks,
+                    BatchesCommitted: batchesCommitted,
+                    HostFileSizeBeforeBytes: hostBefore,
+                    HostFileSizeAfterBytes: HostFileSizeBytes,
+                    TruncatedHostTail: false,
+                    PausedOrCancelled: true);
+            }
+
+            faultInjectionHook?.Invoke("Stage2BeforeBatCommit");
+
+            // 3. Atomically commit this batch's BAT entries + dual Headers under a tiny mini-journal
+            UndoJournal? miniBatJournal = null;
+            var batCommitCompleted = false;
+            try
+            {
+                miniBatJournal = UndoJournal.Create(miniBatJournalPath, HostFileSizeBytes, targetVhdxPath: FilePath);
+                ApplyCompactionBatAndHeaders(
+                    batchMoves,
+                    onBeforeRawFileOverwrite: (off, pre) => miniBatJournal.RecordPreImage(off, pre),
+                    onWalBarrier: () => miniBatJournal.Flush());
+
+                faultInjectionHook?.Invoke("Stage2BeforeMiniJournalCommit");
+
+                miniBatJournal.CommitAndDelete();
+                miniBatJournal = null;
+                batCommitCompleted = true;
+            }
+            catch (SimulatedProcessCrashException)
+            {
+                // Preserve mini-journal on disk to simulate abrupt crash without in-process rollback
+                if (miniBatJournal is not null)
+                {
+                    try { miniBatJournal.Flush(); } catch { /* ignore */ }
+                    miniBatJournal.Dispose();
+                    miniBatJournal = null;
+                }
+                throw;
+            }
+            catch (Exception ex) when (miniBatJournal is not null && !batCommitCompleted)
+            {
+                try { miniBatJournal.Flush(); } catch { /* ignore */ }
+                miniBatJournal.Dispose();
+                miniBatJournal = null;
+
+                var miniReplayed = 0;
+                if (File.Exists(miniBatJournalPath))
+                {
+                    miniReplayed = UndoJournal.RollbackIntoOpenStream(miniBatJournalPath, _stream);
+                    ReloadBatAndHeadersFromStream();
+                    try { File.Delete(miniBatJournalPath); } catch { /* best effort */ }
+                }
+
+                throw new InvalidOperationException(
+                    $"Stage 2 batch {batchNum} BAT commit failed and rolled back {miniReplayed} mini-journal frame(s) to previous consistent VHDX state: {ex.Message}",
+                    ex);
+            }
+            finally
+            {
+                miniBatJournal?.Dispose();
+            }
+
+            // 4. Advance progress & let caller atomically checkpoint latest VHDX header fingerprint
+            movedThisRun += (ulong)batchMoves.Count;
+            bytesMovedThisRun += (ulong)batchMoves.Count * BlockSizeBytes;
+            batchesCommitted++;
+
+            onBatchCommitted?.Invoke(new VhdxHostCompactionBatchCommitted(
+                BatchNumber: batchesCommitted,
+                BatchBlocksMoved: batchMoves.Count,
+                CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                TotalBlocksToMove: effectiveTotalBlocks,
+                CumulativeBytesMoved: (priorCompletedBlocks + movedThisRun) * BlockSizeBytes,
+                ActiveHeader: _activeHeader,
+                HostFileSizeBytes: HostFileSizeBytes));
+
+            faultInjectionHook?.Invoke("Stage2AfterBatchCommitted");
+
+            // 5. Check pause/cancel cleanly at committed batch boundary
+            if (pauseToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                return new VhdxHostCompactionResult(
+                    TotalBlocksMovedThisRun: movedThisRun,
+                    TotalBytesMovedThisRun: bytesMovedThisRun,
+                    CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                    TotalPlannedBlocks: effectiveTotalBlocks,
+                    BatchesCommitted: batchesCommitted,
+                    HostFileSizeBeforeBytes: hostBefore,
+                    HostFileSizeAfterBytes: HostFileSizeBytes,
+                    TruncatedHostTail: false,
+                    PausedOrCancelled: true);
+            }
+        }
+
+        if (pauseToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+        {
+            return new VhdxHostCompactionResult(
+                TotalBlocksMovedThisRun: movedThisRun,
+                TotalBytesMovedThisRun: bytesMovedThisRun,
+                CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+                TotalPlannedBlocks: effectiveTotalBlocks,
+                BatchesCommitted: batchesCommitted,
+                HostFileSizeBeforeBytes: hostBefore,
+                HostFileSizeAfterBytes: HostFileSizeBytes,
+                TruncatedHostTail: false,
+                PausedOrCancelled: true);
+        }
+
+        var finalPlan = PlanHostCompaction();
+        if (finalPlan.Moves.Count != 0)
+        {
+            throw new InvalidOperationException(
+                $"Stage 2 compaction loop terminated with {finalPlan.Moves.Count} unmoved high-offset block(s) remaining.");
+        }
+
+        faultInjectionHook?.Invoke("Stage2BeforeTruncate");
+
+        var truncatedTail = false;
+        if (finalPlan.ProjectedHostFileSizeBytes < HostFileSizeBytes)
+        {
+            TruncateHostFileTail(finalPlan.ProjectedHostFileSizeBytes);
+            truncatedTail = true;
+        }
+
+        return new VhdxHostCompactionResult(
+            TotalBlocksMovedThisRun: movedThisRun,
+            TotalBytesMovedThisRun: bytesMovedThisRun,
+            CumulativeBlocksMoved: priorCompletedBlocks + movedThisRun,
+            TotalPlannedBlocks: effectiveTotalBlocks,
+            BatchesCommitted: batchesCommitted,
+            HostFileSizeBeforeBytes: hostBefore,
+            HostFileSizeAfterBytes: HostFileSizeBytes,
+            TruncatedHostTail: truncatedTail,
+            PausedOrCancelled: false);
+    }
+
+    private void ReloadBatAndHeadersFromStream()
+    {
+        _header1 = ParseHeader(1, Header1Offset);
+        _header2 = ParseHeader(2, Header2Offset);
+        _activeHeader = SelectActiveHeader(_header1, _header2);
+
+        var batBytes = new byte[_batRegionLength];
+        ReadExactFile(_batRegionOffset, batBytes);
+        var batCount = batBytes.Length / 8;
+        for (var i = 0; i < batCount; i++)
+        {
+            _bat[i] = BinaryPrimitives.ReadUInt64LittleEndian(batBytes.AsSpan(i * 8, 8));
+        }
+        _batDirty = false;
+    }
+
     public VhdxTruncateResult TruncateVirtualDisk(
         ulong newVirtualDiskSizeBytes,
         bool compactHostFile = true,

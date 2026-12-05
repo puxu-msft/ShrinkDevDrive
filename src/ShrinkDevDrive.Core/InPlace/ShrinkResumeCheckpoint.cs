@@ -1,0 +1,347 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ShrinkDevDrive.Core.InPlace.ReFs;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
+
+namespace ShrinkDevDrive.Core.InPlace;
+
+public enum ShrinkResumePhase
+{
+    Stage1RelocatingContainers,
+    Stage1CommittingMetadata,
+    Stage2CompactingHost
+}
+
+public sealed record ShrinkResumeMountMetadata(
+    bool WasAlreadyAttached = false,
+    IReadOnlyList<string>? OriginalMountPaths = null,
+    bool WasAutoAttach = false,
+    bool WasTrustedDevDrive = false,
+    bool IsDevDrive = false,
+    bool RestoreDriveLetter = true)
+{
+    public IReadOnlyList<string> OriginalMountPathsOrEmpty => OriginalMountPaths ?? Array.Empty<string>();
+}
+
+/// <summary>
+/// Thrown when resuming from a .shrink-resume.json checkpoint whose recorded VHDX header fingerprint
+/// (SequenceNumber, FileWriteGuid, DataWriteGuid, HostFileLength) does not match the on-disk VHDX,
+/// preventing dirty/corrupt resumes after an external mount or write.
+/// </summary>
+public sealed class ResumeFingerprintMismatchException : InvalidOperationException
+{
+    public const string DefaultErrorCode = "RESUME_FINGERPRINT_MISMATCH";
+
+    public string ErrorCode => DefaultErrorCode;
+    public string CheckpointPath { get; }
+    public string VhdxPath { get; }
+
+    public ResumeFingerprintMismatchException(string checkpointPath, string vhdxPath, string message)
+        : base(message)
+    {
+        CheckpointPath = checkpointPath;
+        VhdxPath = vhdxPath;
+    }
+}
+
+/// <summary>
+/// Thrown when a checkpoint was interrupted during an atomic non-resumable window
+/// (specifically Stage 1B metadata commit) and must be rolled back via its Undo Journal instead of resumed.
+/// </summary>
+public sealed class ResumeRequiresRollbackException : InvalidOperationException
+{
+    public const string DefaultErrorCode = "RESUME_REQUIRES_ROLLBACK";
+
+    public string ErrorCode => DefaultErrorCode;
+    public string CheckpointPath { get; }
+    public string? UndoJournalPath { get; }
+
+    public ResumeRequiresRollbackException(string checkpointPath, string? undoJournalPath, string message)
+        : base(message)
+    {
+        CheckpointPath = checkpointPath;
+        UndoJournalPath = undoJournalPath;
+    }
+}
+
+/// <summary>
+/// Thrown when an in-place ReFS shrink is gracefully paused (via PauseToken or PreserveCheckpointOnCancel),
+/// leaving a verified, flushed .shrink-resume.json checkpoint on disk ready for seamless resume.
+/// </summary>
+public sealed class ShrinkPausedException : OperationCanceledException
+{
+    public const string DefaultErrorCode = "PAUSED";
+
+    public string ErrorCode => DefaultErrorCode;
+    public string CheckpointPath { get; }
+    public ShrinkResumeCheckpoint Checkpoint { get; }
+
+    public ShrinkPausedException(string checkpointPath, ShrinkResumeCheckpoint checkpoint, string message, CancellationToken token = default)
+        : base(message, token)
+    {
+        CheckpointPath = checkpointPath;
+        Checkpoint = checkpoint;
+    }
+}
+
+/// <summary>
+/// Dedicated test/fault-injection exception that simulates an abrupt process crash (SIGKILL / power loss)
+/// without running the in-process automatic rollback handler, preserving on-disk checkpoint and undo journal files.
+/// </summary>
+public sealed class SimulatedProcessCrashException : Exception
+{
+    public SimulatedProcessCrashException(string message) : base(message) { }
+}
+
+/// <summary>
+/// Crash-safe, atomically persisted checkpoint for resumable Stage 1 + Stage 2 offline ReFS 3.14 in-place shrink.
+/// Persisted as &lt;vhdx&gt;.shrink-resume.json (or inside StagingDirectory) via .tmp + Flush(true) + File.Move(overwrite: true).
+/// </summary>
+public sealed record ShrinkResumeCheckpoint(
+    int Version,
+    string VhdxPath,
+    ulong TargetVirtualDiskSizeBytes,
+    bool ReclaimExcessMetadataPools,
+    bool ReclaimFreeLowRegionVhdxBlocks,
+    bool CompactHostVhdxFile,
+    string UndoJournalPath,
+    long UndoJournalValidLengthBytes,
+    ShrinkResumePhase Phase,
+    ulong ExpectedSequenceNumber,
+    Guid ExpectedFileWriteGuid,
+    Guid ExpectedDataWriteGuid,
+    ulong ExpectedHostFileLength,
+    IReadOnlyList<ReFsContainerRelocationPlan> RelocationPlan,
+    int CompletedContainerCount,
+    ulong Stage2TotalBlocksToMove,
+    ulong Stage2CompletedBlocksMoved,
+    bool WasAlreadyAttached,
+    IReadOnlyList<string> OriginalMountPaths,
+    bool WasAutoAttach,
+    bool WasTrustedDevDrive,
+    ulong OriginalVirtualDiskSizeBytes,
+    ulong OriginalHostFileSizeBytes,
+    DateTimeOffset CreatedUtc,
+    DateTimeOffset UpdatedUtc,
+    bool IsDevDrive = false,
+    bool RestoreDriveLetter = true,
+    ulong OldTotalContainers = 0,
+    ulong NewTotalContainers = 0,
+    ulong DataBytesRelocated = 0,
+    int ReclaimedEmptyContainerAllocBands = 0,
+    int ReclaimedEmptySmallAllocBands = 0,
+    ulong ReclaimedMetadataPoolBytes = 0,
+    ulong UnmappedLowRegionVhdxBlocks = 0,
+    ulong LowRegionHostBytesReclaimed = 0,
+    ulong Stage1UndoJournalPeakBytes = 0,
+    int PostShrinkChecksumsVerified = 0,
+    bool MountVerificationPassed = false)
+{
+    public const int CurrentVersion = 1;
+    public const string DefaultFileExtension = ".shrink-resume.json";
+
+    public static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
+
+    public static string GetDefaultPath(string vhdxPath, string? stagingDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
+        var fullVhdx = Path.GetFullPath(vhdxPath);
+        var targetDir = Path.GetDirectoryName(fullVhdx)!;
+
+        if (!string.IsNullOrWhiteSpace(stagingDirectory))
+        {
+            var fullStaging = Path.GetFullPath(stagingDirectory);
+            if (!string.Equals(
+                fullStaging.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.Combine(fullStaging, Path.GetFileName(fullVhdx) + DefaultFileExtension);
+            }
+        }
+
+        return fullVhdx + DefaultFileExtension;
+    }
+
+    public static string? TryFindForVhdx(string vhdxOrCheckpointPath, string? stagingDirectory = null)
+    {
+        if (string.IsNullOrWhiteSpace(vhdxOrCheckpointPath))
+        {
+            return null;
+        }
+
+        var full = Path.GetFullPath(vhdxOrCheckpointPath);
+        if (full.EndsWith(DefaultFileExtension, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
+        {
+            return full;
+        }
+
+        if (!string.IsNullOrWhiteSpace(stagingDirectory))
+        {
+            var staged = GetDefaultPath(full, stagingDirectory);
+            if (File.Exists(staged))
+            {
+                return staged;
+            }
+        }
+
+        var adjacent = full + DefaultFileExtension;
+        return File.Exists(adjacent) ? adjacent : null;
+    }
+
+    public static void SaveAtomic(string checkpointPath, ShrinkResumeCheckpoint checkpoint)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+
+        var fullPath = Path.GetFullPath(checkpointPath);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var tmpPath = fullPath + ".tmp";
+        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(checkpoint, JsonOptions);
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+        {
+            fs.Write(jsonBytes);
+            fs.Flush(flushToDisk: true);
+        }
+
+        File.Move(tmpPath, fullPath, overwrite: true);
+    }
+
+    public static ShrinkResumeCheckpoint Load(string checkpointPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
+        var fullPath = Path.GetFullPath(checkpointPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"Resume checkpoint not found: '{fullPath}'.", fullPath);
+        }
+
+        var json = File.ReadAllText(fullPath);
+        var checkpoint = JsonSerializer.Deserialize<ShrinkResumeCheckpoint>(json, JsonOptions)
+            ?? throw new InvalidDataException($"Could not deserialize resume checkpoint '{fullPath}'.");
+
+        if (checkpoint.Version != CurrentVersion)
+        {
+            throw new InvalidDataException($"Unsupported resume checkpoint version {checkpoint.Version} in '{fullPath}' (expected {CurrentVersion}).");
+        }
+        if (string.IsNullOrWhiteSpace(checkpoint.VhdxPath))
+        {
+            throw new InvalidDataException($"Resume checkpoint '{fullPath}' is missing VhdxPath.");
+        }
+
+        return checkpoint;
+    }
+
+    public static bool TryLoad(string checkpointPath, out ShrinkResumeCheckpoint? checkpoint, out string? error)
+    {
+        try
+        {
+            checkpoint = Load(checkpointPath);
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            checkpoint = null;
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public bool IsFingerprintMatch(VhdxRawDisk vhdx, out string? mismatchDetails)
+    {
+        ArgumentNullException.ThrowIfNull(vhdx);
+        var diffs = new List<string>();
+        var h = vhdx.ActiveHeader;
+
+        if (h.SequenceNumber != ExpectedSequenceNumber)
+        {
+            diffs.Add($"SequenceNumber expected {ExpectedSequenceNumber} but found {h.SequenceNumber}");
+        }
+        if (h.FileWriteGuid != ExpectedFileWriteGuid)
+        {
+            diffs.Add($"FileWriteGuid expected {ExpectedFileWriteGuid} but found {h.FileWriteGuid}");
+        }
+        if (h.DataWriteGuid != ExpectedDataWriteGuid)
+        {
+            diffs.Add($"DataWriteGuid expected {ExpectedDataWriteGuid} but found {h.DataWriteGuid}");
+        }
+        if (vhdx.HostFileSizeBytes != ExpectedHostFileLength)
+        {
+            diffs.Add($"HostFileLength expected {ExpectedHostFileLength:N0} B but found {vhdx.HostFileSizeBytes:N0} B");
+        }
+
+        if (diffs.Count == 0)
+        {
+            mismatchDetails = null;
+            return true;
+        }
+
+        mismatchDetails = string.Join("; ", diffs);
+        return false;
+    }
+
+    public void ValidateFingerprintOrThrow(string checkpointPath, VhdxRawDisk vhdx)
+    {
+        if (!IsFingerprintMatch(vhdx, out var details))
+        {
+            var hint = Phase == ShrinkResumePhase.Stage2CompactingHost
+                ? "The VHDX was externally mounted or modified after Stage 2 paused; inspect the disk manually and clean up the stale checkpoint if healthy."
+                : "The VHDX was externally mounted or modified since the checkpoint was saved; resuming is blocked to prevent corruption. Roll back via the Undo Journal or inspect manually.";
+
+            throw new ResumeFingerprintMismatchException(
+                checkpointPath,
+                VhdxPath,
+                $"[{ResumeFingerprintMismatchException.DefaultErrorCode}] VHDX header fingerprint mismatch for '{VhdxPath}': {details}. {hint}");
+        }
+    }
+
+    public ShrinkResumeCheckpoint WithUpdatedVhdxFingerprint(VhdxRawDisk vhdx, DateTimeOffset? utcNow = null)
+    {
+        var h = vhdx.ActiveHeader;
+        return this with
+        {
+            ExpectedSequenceNumber = h.SequenceNumber,
+            ExpectedFileWriteGuid = h.FileWriteGuid,
+            ExpectedDataWriteGuid = h.DataWriteGuid,
+            ExpectedHostFileLength = vhdx.HostFileSizeBytes,
+            UpdatedUtc = utcNow ?? DateTimeOffset.UtcNow
+        };
+    }
+
+    public static void TryDelete(string? checkpointPath)
+    {
+        if (string.IsNullOrWhiteSpace(checkpointPath))
+        {
+            return;
+        }
+        try
+        {
+            var full = Path.GetFullPath(checkpointPath);
+            if (File.Exists(full))
+            {
+                File.Delete(full);
+            }
+            var tmp = full + ".tmp";
+            if (File.Exists(tmp))
+            {
+                File.Delete(tmp);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup
+        }
+    }
+}

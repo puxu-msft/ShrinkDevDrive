@@ -10,8 +10,10 @@ import {
   HardDrive,
   Info,
   Loader2,
+  Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -22,11 +24,16 @@ import type {
   BridgeError,
   CompactPlan,
   CompactWorkflowResult,
+  DiscoveredResumeCheckpoint,
   InspectEnvelope,
   LogEventPayload,
   OccupyingProcessInfo,
+  PausedSummaryPayload,
   PlanShrinkEnvelope,
   ProgressEventPayload,
+  RecoveryActionResult,
+  RecoveryScanResult,
+  ShrinkResumePhase,
   ShrinkWorkflowResult,
 } from '../bridge/types';
 import { bytesToGiB, clampPercent, DEV_DRIVE_MIN_BYTES, formatBytes, GIB, parseSizeInput } from '../utils/format';
@@ -54,6 +61,19 @@ const IN_PLACE_PHASE_LABELS: Record<string, string> = {
 
 function isInPlaceProgressPhase(phase?: string): boolean {
   return Boolean(phase && phase in IN_PLACE_PHASE_LABELS && phase !== 'Completed');
+}
+
+function formatResumePhase(phase: ShrinkResumePhase): string {
+  switch (phase) {
+    case 'stage1RelocatingContainers':
+      return '阶段 1A：高区容器搬迁';
+    case 'stage1CommittingMetadata':
+      return '阶段 1B：元数据提交窗口（不可直接续跑，需回滚）';
+    case 'stage2CompactingHost':
+      return '阶段 2：宿主机分批紧致';
+    default:
+      return phase;
+  }
 }
 
 function formatStrategyLabel(strategy: string): string {
@@ -102,7 +122,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   // Confirmation & Live Execution
   const [confirmExecute, setConfirmExecute] = useState(false);
   const [running, setRunning] = useState(false);
+  const [runningOperationKind, setRunningOperationKind] = useState<'shrink' | 'resume' | 'compact' | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const activeRequestIdRef = useRef<string | null>(null);
   const [liveProgress, setLiveProgress] = useState<ProgressEventPayload | null>(null);
   const [liveLogs, setLiveLogs] = useState<LogEventPayload[]>([]);
@@ -112,8 +134,29 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     code: string;
     occupyingProcesses?: OccupyingProcessInfo[];
   } | null>(null);
+  const [pausedSummary, setPausedSummary] = useState<PausedSummaryPayload | null>(null);
+  const [pendingCheckpoint, setPendingCheckpoint] = useState<DiscoveredResumeCheckpoint | null>(null);
+  const [rollingBackCheckpoint, setRollingBackCheckpoint] = useState(false);
+  const [rollbackBannerNotice, setRollbackBannerNotice] = useState<string | null>(null);
   const [shrinkResult, setShrinkResult] = useState<ShrinkWorkflowResult | null>(null);
   const [compactResult, setCompactResult] = useState<CompactWorkflowResult | null>(null);
+
+  const checkPendingCheckpoint = async () => {
+    try {
+      const scan = await bridge.invoke<RecoveryScanResult>('recoverScan', {
+        path: vhdxPath,
+        recursive: false,
+      });
+      const list = scan?.resumeCheckpoints;
+      if (Array.isArray(list) && list.length > 0) {
+        setPendingCheckpoint(list[0]);
+      } else {
+        setPendingCheckpoint(null);
+      }
+    } catch {
+      setPendingCheckpoint(null);
+    }
+  };
 
   const runInspect = async (attachReadOnly: boolean) => {
     setInspectLoading(true);
@@ -139,6 +182,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       } else {
         setTargetSizeText('50GiB');
       }
+      await checkPendingCheckpoint();
     } catch (err) {
       setInspectError((err as Error).message);
     } finally {
@@ -150,6 +194,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setShrinkResult(null);
     setCompactResult(null);
     setExecError(null);
+    setPausedSummary(null);
+    setRollbackBannerNotice(null);
     setLiveProgress(null);
     setLiveLogs([]);
     void runInspect(false);
@@ -230,9 +276,13 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     const reqId = `shrink-${Date.now()}`;
     activeRequestIdRef.current = reqId;
     setRunning(true);
+    setRunningOperationKind('shrink');
     setCancelling(false);
+    setPausing(false);
     setConfirmExecute(false);
     setExecError(null);
+    setPausedSummary(null);
+    setRollbackBannerNotice(null);
     setShrinkResult(null);
     setLiveProgress(null);
     setLiveLogs([]);
@@ -263,15 +313,131 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       await runInspect(false);
     } catch (err) {
       const be = err as BridgeError;
-      setExecError({
-        message: be.message,
-        code: be.errorCode ?? 'EXECUTION_FAILED',
-        occupyingProcesses: be.occupyingProcesses,
-      });
+      if (be.errorCode === 'PAUSED') {
+        const data = (be.data as PausedSummaryPayload | undefined) ?? {
+          checkpointPath: `${vhdxPath}.shrink-resume.json`,
+          vhdxPath,
+          phase: 'stage1RelocatingContainers',
+          completedContainers: liveProgress?.filesProcessed ?? 0,
+          totalContainers: liveProgress?.totalFiles ?? 0,
+          stage2CompletedBlocks: 0,
+          stage2TotalBlocks: 0,
+          message: be.message,
+        };
+        setPausedSummary(data);
+        await checkPendingCheckpoint();
+      } else {
+        setExecError({
+          message: be.message,
+          code: be.errorCode ?? 'EXECUTION_FAILED',
+          occupyingProcesses: be.occupyingProcesses,
+        });
+      }
     } finally {
       activeRequestIdRef.current = null;
       setRunning(false);
+      setRunningOperationKind(null);
       setCancelling(false);
+      setPausing(false);
+    }
+  };
+
+  const handleResumePendingCheckpoint = async (checkpointPathOverride?: string) => {
+    const targetCheckpoint = checkpointPathOverride ?? pendingCheckpoint?.checkpointPath ?? pausedSummary?.checkpointPath;
+    if (!targetCheckpoint || running) return;
+
+    const reqId = `resume-${Date.now()}`;
+    activeRequestIdRef.current = reqId;
+    setRunning(true);
+    setRunningOperationKind('resume');
+    setCancelling(false);
+    setPausing(false);
+    setExecError(null);
+    setPausedSummary(null);
+    setRollbackBannerNotice(null);
+    setShrinkResult(null);
+    setLiveProgress(null);
+    setLiveLogs([]);
+
+    try {
+      const res = await bridge.invoke<ShrinkWorkflowResult>(
+        'resume',
+        {
+          checkpointOrVhdxPath: targetCheckpoint,
+          restoreDriveLetter: restoreMounts,
+          stagingDirectory: stagingDir.trim() || null,
+        },
+        {
+          requestId: reqId,
+          onProgress: (p) => setLiveProgress(p),
+          onLog: (l) => setLiveLogs((prev) => [...prev, l]),
+        },
+      );
+      setShrinkResult(res);
+      setPendingCheckpoint(null);
+      await runInspect(false);
+    } catch (err) {
+      const be = err as BridgeError;
+      if (be.errorCode === 'PAUSED') {
+        const data = (be.data as PausedSummaryPayload | undefined) ?? {
+          checkpointPath: targetCheckpoint,
+          vhdxPath,
+          phase: 'stage1RelocatingContainers',
+          completedContainers: liveProgress?.filesProcessed ?? 0,
+          totalContainers: liveProgress?.totalFiles ?? 0,
+          stage2CompletedBlocks: 0,
+          stage2TotalBlocks: 0,
+          message: be.message,
+        };
+        setPausedSummary(data);
+        await checkPendingCheckpoint();
+      } else {
+        setExecError({
+          message: be.message,
+          code: be.errorCode ?? 'RESUME_FAILED',
+          occupyingProcesses: be.occupyingProcesses,
+        });
+        await checkPendingCheckpoint();
+      }
+    } finally {
+      activeRequestIdRef.current = null;
+      setRunning(false);
+      setRunningOperationKind(null);
+      setCancelling(false);
+      setPausing(false);
+    }
+  };
+
+  const handleRollbackPendingCheckpoint = async () => {
+    if (!pendingCheckpoint?.undoJournalPath || running || rollingBackCheckpoint) return;
+    setRollingBackCheckpoint(true);
+    setExecError(null);
+    setPausedSummary(null);
+    try {
+      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
+        path: pendingCheckpoint.undoJournalPath,
+        recursive: false,
+        rollback: true,
+        cleanupStaging: false,
+        deleteJournal: true,
+      });
+      const count = res.rolledBackUndoJournals?.length ?? 0;
+      setRollbackBannerNotice(
+        count > 0
+          ? `已放弃断点并原子回滚原盘（已重放 ${count} 份撤销日志并清理断点文件）。`
+          : '回滚操作已执行。',
+      );
+      setPendingCheckpoint(null);
+      await runInspect(false);
+    } catch (err) {
+      const be = err as BridgeError;
+      setExecError({
+        message: be.message,
+        code: be.errorCode ?? 'ROLLBACK_FAILED',
+        occupyingProcesses: be.occupyingProcesses,
+      });
+    } finally {
+      setRollingBackCheckpoint(false);
     }
   };
 
@@ -279,9 +445,12 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     const reqId = `compact-${Date.now()}`;
     activeRequestIdRef.current = reqId;
     setRunning(true);
+    setRunningOperationKind('compact');
     setCancelling(false);
+    setPausing(false);
     setConfirmExecute(false);
     setExecError(null);
+    setPausedSummary(null);
     setCompactResult(null);
     setLiveProgress(null);
     setLiveLogs([]);
@@ -312,7 +481,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     } finally {
       activeRequestIdRef.current = null;
       setRunning(false);
+      setRunningOperationKind(null);
       setCancelling(false);
+      setPausing(false);
     }
   };
 
@@ -324,6 +495,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       await bridge.cancel(reqId);
     } catch {
       // Pipe closing during cancel is expected.
+    }
+  };
+
+  const handlePauseRunning = async () => {
+    const reqId = activeRequestIdRef.current;
+    if (!reqId || pausing || cancelling) return;
+    setPausing(true);
+    try {
+      await bridge.pause(reqId);
+    } catch {
+      setPausing(false);
     }
   };
 
@@ -489,6 +671,102 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               <span>挂载点: {primaryVolume.mountPaths.join(', ')}</span>
             )}
           </div>
+        </div>
+      )}
+
+      {/* RESUMABLE CHECKPOINT BANNER (when .shrink-resume.json exists for this VHDX) */}
+      {pendingCheckpoint && (
+        <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-4 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-sm text-sky-800 dark:text-sky-200">
+                检测到未完成的原地缩容断点
+              </span>
+              <span className="rounded px-1.5 py-0.5 text-[11px] font-medium bg-sky-500/20 text-sky-800 dark:text-sky-200">
+                {formatResumePhase(pendingCheckpoint.phase)}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                  pendingCheckpoint.fingerprintMatches
+                    ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-red-500/20 text-red-700 dark:text-red-300'
+                }`}
+              >
+                {pendingCheckpoint.fingerprintMatches ? (
+                  <ShieldCheck className="h-3 w-3" />
+                ) : (
+                  <AlertTriangle className="h-3 w-3" />
+                )}
+                {pendingCheckpoint.fingerprintMatches ? 'VHDX 指纹一致' : 'VHDX 指纹不匹配'}
+              </span>
+            </div>
+            <span className="font-mono-data text-[11px] text-[var(--text-secondary)]">
+              目标容量：{formatBytes(pendingCheckpoint.targetVirtualDiskSizeBytes)}
+            </span>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between font-mono-data text-[11px]">
+              <span>
+                {pendingCheckpoint.phase === 'stage2CompactingHost'
+                  ? `已完成宿主机块：${pendingCheckpoint.stage2CompletedBlocks}/${pendingCheckpoint.stage2TotalBlocks}`
+                  : `已完成高区容器：${pendingCheckpoint.completedContainers}/${pendingCheckpoint.totalContainers}`}
+              </span>
+              <span>
+                {pendingCheckpoint.totalSteps > 0
+                  ? `${clampPercent((pendingCheckpoint.completedSteps / pendingCheckpoint.totalSteps) * 100).toFixed(1)}%`
+                  : '0.0%'}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-neutral-700">
+              <div
+                className="h-full bg-[var(--accent)] transition-all"
+                style={{
+                  width: `${
+                    pendingCheckpoint.totalSteps > 0
+                      ? clampPercent((pendingCheckpoint.completedSteps / pendingCheckpoint.totalSteps) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="text-[var(--text-secondary)]">{pendingCheckpoint.diagnosticMessage}</div>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              disabled={!pendingCheckpoint.canResume || running || rollingBackCheckpoint}
+              onClick={() => handleResumePendingCheckpoint()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40 cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5" />
+              断点续跑 (Resume)
+            </button>
+
+            {pendingCheckpoint.canRollback && pendingCheckpoint.undoJournalPath && (
+              <button
+                type="button"
+                disabled={running || rollingBackCheckpoint}
+                onClick={handleRollbackPendingCheckpoint}
+                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
+              >
+                {rollingBackCheckpoint ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                放弃并回滚原盘 (Rollback)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {rollbackBannerNotice && (
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{rollbackBannerNotice}</span>
         </div>
       )}
 
@@ -1156,6 +1434,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
             <div className="flex items-center gap-2 font-semibold text-sm">
               {running ? (
                 <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+              ) : pausedSummary ? (
+                <Pause className="h-4 w-4 text-amber-500" />
               ) : execError ? (
                 <XCircle className="h-4 w-4 text-red-500" />
               ) : (
@@ -1163,25 +1443,47 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               )}
               <span>
                 {running
-                  ? cancelling
-                    ? '正在发送取消信号并执行安全回滚...'
-                    : `正在执行：${(liveProgress?.phase && IN_PLACE_PHASE_LABELS[liveProgress.phase]) ?? liveProgress?.phase ?? '准备 Worker'}`
-                  : execError
-                    ? '执行中断 / 失败'
-                    : '执行已完成'}
+                  ? pausing
+                    ? '正在当前容器/批次边界刷盘保存断点...'
+                    : cancelling
+                      ? '正在发送取消信号并执行安全回滚...'
+                      : `正在执行：${(liveProgress?.phase && IN_PLACE_PHASE_LABELS[liveProgress.phase]) ?? liveProgress?.phase ?? '准备 Worker'}`
+                  : pausedSummary
+                    ? '已保存断点并安全暂停'
+                    : execError
+                      ? '执行中断 / 失败'
+                      : '执行已完成'}
               </span>
             </div>
 
             {running && (
-              <button
-                type="button"
-                onClick={handleCancelRunning}
-                disabled={cancelling}
-                className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-              >
-                <XCircle className="h-3.5 w-3.5" />
-                {cancelling ? '正在取消...' : '取消任务'}
-              </button>
+              <div className="flex items-center gap-2">
+                {(runningOperationKind === 'resume' ||
+                  (runningOperationKind === 'shrink' &&
+                    (liveProgress?.phase === 'RelocatingContainers' ||
+                      liveProgress?.phase === 'CompactingHostVhdx' ||
+                      (!liveProgress && (shrinkPlanEnv?.plan.selectedStrategy === 'reFsInPlace' || strategy === 'reFsInPlace'))))) && (
+                  <button
+                    type="button"
+                    onClick={handlePauseRunning}
+                    disabled={pausing || cancelling}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    {pausing ? '正在保存断点...' : '保存断点并暂停'}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleCancelRunning}
+                  disabled={cancelling}
+                  className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  {cancelling ? '正在取消...' : '取消任务'}
+                </button>
+              </div>
             )}
           </div>
 
@@ -1243,6 +1545,33 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* GRACEFUL PAUSE SUMMARY */}
+      {pausedSummary && !running && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-xs space-y-2.5">
+          <div className="flex items-center gap-2 font-semibold text-sm text-amber-800 dark:text-amber-200">
+            <Pause className="h-4 w-4" />
+            原地缩容已暂停，断点已持久化落盘
+          </div>
+          <div className="font-mono-data text-[11px] text-[var(--text-secondary)] break-all">
+            断点文件：{pausedSummary.checkpointPath} · 阶段：{formatResumePhase(pausedSummary.phase)} ·{' '}
+            {pausedSummary.phase === 'stage2CompactingHost'
+              ? `已完成宿主机块 ${pausedSummary.stage2CompletedBlocks}/${pausedSummary.stage2TotalBlocks}`
+              : `已完成容器 ${pausedSummary.completedContainers}/${pausedSummary.totalContainers}`}
+          </div>
+          <div>{pausedSummary.message}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleResumePendingCheckpoint(pausedSummary.checkpointPath)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5" />
+              立即断点续跑 (Resume)
+            </button>
+          </div>
         </div>
       )}
 

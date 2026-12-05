@@ -23,6 +23,7 @@ public sealed record UndoJournalHeaderInfo(
 public sealed class UndoJournal : IDisposable
 {
     public const string DefaultFileExtension = ".shrink-undo";
+    public const string CompactUndoExtension = ".shrink-compact-undo";
 
     private static ReadOnlySpan<byte> MagicV1 => "SDDUNDO1"u8;
     private static ReadOnlySpan<byte> MagicV2 => "SDDUNDO2"u8;
@@ -40,19 +41,25 @@ public sealed class UndoJournal : IDisposable
     public DateTimeOffset CreatedUtc { get; }
     public int EntryCount { get; private set; }
     public ulong CurrentJournalSizeBytes => _disposed ? 0UL : (ulong)_stream.Length;
+    public long CurrentValidLengthBytes => _disposed ? 0L : _stream.Position;
+    public bool TruncatedIncompleteTailOnOpen { get; }
 
     private UndoJournal(
         string journalPath,
         FileStream stream,
         ulong originalFileLength,
         string? targetVhdxPath,
-        DateTimeOffset createdUtc)
+        DateTimeOffset createdUtc,
+        int existingEntryCount = 0,
+        bool truncatedIncompleteTailOnOpen = false)
     {
         _journalPath = journalPath;
         _stream = stream;
         OriginalFileLength = originalFileLength;
         TargetVhdxPath = targetVhdxPath;
         CreatedUtc = createdUtc;
+        EntryCount = existingEntryCount;
+        TruncatedIncompleteTailOnOpen = truncatedIncompleteTailOnOpen;
     }
 
     public static UndoJournal Create(
@@ -93,6 +100,129 @@ public sealed class UndoJournal : IDisposable
             stream.Write(header);
             stream.Flush(flushToDisk: true);
             return new UndoJournal(fullPath, stream, originalTargetFileLength, normalizedTarget, createdUtc);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Opens an existing Undo Journal (.shrink-undo) for resumable append across checkpointed Stage 1 sessions.
+    /// Validates the header CRC, target VHDX path, and every complete frame CRC-32C; if a crash/power-loss
+    /// left an incomplete or corrupted trailing partial frame at EOF, truncates safely to the exact end of the
+    /// last valid complete frame and seeks to EOF for appending new pre-images.
+    /// </summary>
+    public static UndoJournal OpenForAppend(
+        string journalPath,
+        string expectedTargetVhdxPath,
+        long? expectedValidLength = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedTargetVhdxPath);
+
+        var fullPath = Path.GetFullPath(journalPath);
+        var normalizedExpectedTarget = Path.GetFullPath(expectedTargetVhdxPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"Undo journal not found for resume: '{fullPath}'.", fullPath);
+        }
+
+        var stream = new FileStream(fullPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.SequentialScan);
+        try
+        {
+            var (origLen, targetPath, createdUtc, headerValid) = ReadHeader(stream);
+            if (!headerValid)
+            {
+                throw new InvalidDataException($"Invalid or corrupted Undo Journal header in '{fullPath}'.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(targetPath))
+            {
+                var normalizedRecorded = Path.GetFullPath(targetPath);
+                if (!string.Equals(normalizedRecorded, normalizedExpectedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"Undo journal '{fullPath}' targets '{normalizedRecorded}', which does not match expected VHDX '{normalizedExpectedTarget}'.");
+                }
+            }
+
+            var lastValidEndPos = stream.Position;
+            var validEntries = 0;
+            var hadIncompleteTail = false;
+
+            Span<byte> prefix = stackalloc byte[16];
+            var buf = new byte[1024 * 1024];
+
+            while (stream.Position < stream.Length)
+            {
+                if (stream.Length - stream.Position < 16)
+                {
+                    hadIncompleteTail = true;
+                    break;
+                }
+
+                ReadExact(stream, prefix);
+                var length = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(8, 4));
+                var storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(12, 4));
+                if ((ulong)(stream.Length - stream.Position) < length)
+                {
+                    hadIncompleteTail = true;
+                    break;
+                }
+
+                var crc = 0xFFFF_FFFFu;
+                crc = VhdxChecksums.UpdateCrc32C(crc, prefix.Slice(0, 12));
+                var remaining = (long)length;
+                while (remaining > 0)
+                {
+                    var chunk = (int)Math.Min(buf.Length, remaining);
+                    ReadExact(stream, buf.AsSpan(0, chunk));
+                    crc = VhdxChecksums.UpdateCrc32C(crc, buf.AsSpan(0, chunk));
+                    remaining -= chunk;
+                }
+                crc = ~crc;
+                if (crc != storedCrc)
+                {
+                    // If corruption occurred BEFORE the checkpoint-confirmed valid length, refuse to silently truncate!
+                    if (expectedValidLength.HasValue && lastValidEndPos < expectedValidLength.Value)
+                    {
+                        throw new InvalidDataException(
+                            $"Undo journal '{fullPath}' failed CRC-32C verification at frame {validEntries} (offset {lastValidEndPos:N0}) before checkpoint valid length {expectedValidLength.Value:N0}.");
+                    }
+
+                    // Otherwise treat as a crashed/torn trailing frame past the last checkpoint barrier and truncate safely.
+                    hadIncompleteTail = true;
+                    break;
+                }
+
+                validEntries++;
+                lastValidEndPos = stream.Position;
+            }
+
+            if (expectedValidLength.HasValue && lastValidEndPos < expectedValidLength.Value)
+            {
+                throw new InvalidDataException(
+                    $"Undo journal '{fullPath}' valid length ({lastValidEndPos:N0} B) is shorter than checkpoint-recorded length ({expectedValidLength.Value:N0} B).");
+            }
+
+            if (lastValidEndPos < stream.Length)
+            {
+                stream.SetLength(lastValidEndPos);
+                stream.Flush(flushToDisk: true);
+                hadIncompleteTail = true;
+            }
+
+            stream.Seek(lastValidEndPos, SeekOrigin.Begin);
+            return new UndoJournal(
+                fullPath,
+                stream,
+                origLen,
+                targetPath ?? normalizedExpectedTarget,
+                createdUtc,
+                existingEntryCount: validEntries,
+                truncatedIncompleteTailOnOpen: hadIncompleteTail);
         }
         catch
         {
@@ -281,27 +411,104 @@ public sealed class UndoJournal : IDisposable
         using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read, JournalBufferSizeBytes, FileOptions.RandomAccess))
         using (var tfs = new FileStream(resolvedTarget, FileMode.Open, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.RandomAccess))
         {
-            var copyBuf = new byte[RollbackCopyBufferSizeBytes];
-            for (var i = entryOffsetsInJournal.Count - 1; i >= 0; i--)
-            {
-                var (dataPos, targetOff, length) = entryOffsetsInJournal[i];
-                jfs.Seek(dataPos, SeekOrigin.Begin);
-                tfs.Seek((long)targetOff, SeekOrigin.Begin);
-                var remaining = length;
-                while (remaining > 0)
-                {
-                    var chunk = Math.Min(copyBuf.Length, remaining);
-                    ReadExact(jfs, copyBuf.AsSpan(0, chunk));
-                    tfs.Write(copyBuf, 0, chunk);
-                    remaining -= chunk;
-                }
-            }
-
-            tfs.SetLength((long)originalLength);
-            tfs.Flush(flushToDisk: true);
+            ReplayEntriesToStream(jfs, tfs, entryOffsetsInJournal, originalLength);
         }
 
         return entryOffsetsInJournal.Count;
+    }
+
+    /// <summary>
+    /// Replays a closed Undo Journal directly into an already-open writable target stream (e.g., Stage 2
+    /// mini BAT protection journal rollback while VhdxRawDisk holds an exclusive FileShare.None stream).
+    /// </summary>
+    internal static int RollbackIntoOpenStream(string journalPath, FileStream targetStream)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
+        ArgumentNullException.ThrowIfNull(targetStream);
+        var fullJournalPath = Path.GetFullPath(journalPath);
+
+        var entryOffsetsInJournal = new List<(long DataFilePosition, ulong TargetOffset, int Length)>();
+        ulong originalLength;
+
+        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read, JournalBufferSizeBytes, FileOptions.SequentialScan))
+        {
+            var (origLen, _, _, headerValid) = ReadHeader(jfs);
+            if (!headerValid)
+            {
+                throw new InvalidDataException($"Invalid or corrupted Undo Journal header in '{fullJournalPath}'.");
+            }
+            originalLength = origLen;
+
+            Span<byte> prefix = stackalloc byte[16];
+            var crcBuf = new byte[1024 * 1024];
+            while (jfs.Position < jfs.Length)
+            {
+                if (jfs.Length - jfs.Position < 16)
+                {
+                    break;
+                }
+                ReadExact(jfs, prefix);
+                var targetOff = BinaryPrimitives.ReadUInt64LittleEndian(prefix.Slice(0, 8));
+                var length = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(8, 4));
+                var storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(12, 4));
+                if ((ulong)(jfs.Length - jfs.Position) < length)
+                {
+                    break;
+                }
+
+                var dataPos = jfs.Position;
+                var crc = 0xFFFF_FFFFu;
+                crc = VhdxChecksums.UpdateCrc32C(crc, prefix.Slice(0, 12));
+                var remaining = (long)length;
+                while (remaining > 0)
+                {
+                    var chunk = (int)Math.Min(crcBuf.Length, remaining);
+                    ReadExact(jfs, crcBuf.AsSpan(0, chunk));
+                    crc = VhdxChecksums.UpdateCrc32C(crc, crcBuf.AsSpan(0, chunk));
+                    remaining -= chunk;
+                }
+                crc = ~crc;
+                if (crc != storedCrc)
+                {
+                    throw new InvalidDataException($"Corrupted Undo Journal entry CRC at frame {entryOffsetsInJournal.Count}.");
+                }
+
+                entryOffsetsInJournal.Add((dataPos, targetOff, (int)length));
+            }
+        }
+
+        using (var jfs = new FileStream(fullJournalPath, FileMode.Open, FileAccess.Read, FileShare.Read, JournalBufferSizeBytes, FileOptions.RandomAccess))
+        {
+            ReplayEntriesToStream(jfs, targetStream, entryOffsetsInJournal, originalLength);
+        }
+
+        return entryOffsetsInJournal.Count;
+    }
+
+    private static void ReplayEntriesToStream(
+        FileStream jfs,
+        FileStream tfs,
+        List<(long DataFilePosition, ulong TargetOffset, int Length)> entryOffsetsInJournal,
+        ulong originalLength)
+    {
+        var copyBuf = new byte[RollbackCopyBufferSizeBytes];
+        for (var i = entryOffsetsInJournal.Count - 1; i >= 0; i--)
+        {
+            var (dataPos, targetOff, length) = entryOffsetsInJournal[i];
+            jfs.Seek(dataPos, SeekOrigin.Begin);
+            tfs.Seek((long)targetOff, SeekOrigin.Begin);
+            var remaining = length;
+            while (remaining > 0)
+            {
+                var chunk = Math.Min(copyBuf.Length, remaining);
+                ReadExact(jfs, copyBuf.AsSpan(0, chunk));
+                tfs.Write(copyBuf, 0, chunk);
+                remaining -= chunk;
+            }
+        }
+
+        tfs.SetLength((long)originalLength);
+        tfs.Flush(flushToDisk: true);
     }
 
     public void CommitAndDelete()
@@ -387,6 +594,10 @@ public sealed class UndoJournal : IDisposable
         if (journalPath.EndsWith(DefaultFileExtension, StringComparison.OrdinalIgnoreCase))
         {
             return journalPath[..^DefaultFileExtension.Length];
+        }
+        if (journalPath.EndsWith(CompactUndoExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            return journalPath[..^CompactUndoExtension.Length];
         }
         return null;
     }

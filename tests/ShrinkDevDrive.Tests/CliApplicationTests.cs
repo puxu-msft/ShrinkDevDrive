@@ -1,5 +1,8 @@
 using System.Text.Json;
 using ShrinkDevDrive.Cli;
+using ShrinkDevDrive.Core.InPlace;
+using ShrinkDevDrive.Core.InPlace.ReFs;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.VirtualDisk;
@@ -192,8 +195,107 @@ public sealed class CliApplicationTests : IDisposable
         Assert.False(File.Exists(journalPath));
     }
 
-    private sealed class StubCliOrchestrator(string? blockerCode = null) : IShrinkOrchestrator
+    [Fact]
+    public async Task Cli_ShrinkResume_RecoverResume_AndPauseOnCancel_WorkEndToEndWithJson()
     {
+        var vhdxPath = Path.Combine(_tempDir, "resumable.vhdx");
+        var undoPath = vhdxPath + UndoJournal.DefaultFileExtension;
+        var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 128UL * 1024 * 1024, Dynamic: true));
+        var origBytes = File.ReadAllBytes(vhdxPath);
+        long validLen;
+        using (var j = UndoJournal.Create(undoPath, (ulong)origBytes.Length, targetVhdxPath: vhdxPath))
+        {
+            j.RecordPreImage(0, origBytes.AsSpan(0, 4096));
+            j.Flush();
+            validLen = j.CurrentValidLengthBytes;
+        }
+
+        using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            ShrinkResumeCheckpoint.SaveAtomic(cpPath, new ShrinkResumeCheckpoint(
+                Version: ShrinkResumeCheckpoint.CurrentVersion,
+                VhdxPath: vhdxPath,
+                TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+                ReclaimExcessMetadataPools: true,
+                ReclaimFreeLowRegionVhdxBlocks: true,
+                CompactHostVhdxFile: true,
+                UndoJournalPath: undoPath,
+                UndoJournalValidLengthBytes: validLen,
+                Phase: ShrinkResumePhase.Stage1RelocatingContainers,
+                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
+                ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                ExpectedHostFileLength: ro.HostFileSizeBytes,
+                RelocationPlan: [new ReFsContainerRelocationPlan(0x10, 0x4000, 8, 2, 16384)],
+                CompletedContainerCount: 1,
+                Stage2TotalBlocksToMove: 0,
+                Stage2CompletedBlocksMoved: 0,
+                WasAlreadyAttached: false,
+                OriginalMountPaths: [],
+                WasAutoAttach: false,
+                WasTrustedDevDrive: false,
+                OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow));
+        }
+
+        var stub = new StubCliOrchestrator();
+
+        // 1. shrink without --size and without --resume -> INVALID_SIZE (2)
+        var noSizeOut = new StringWriter();
+        var appNoSize = new CliApplication(orchestrator: stub, stdout: noSizeOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.InvalidArgumentsOrPrecheckBlocked, await appNoSize.InvokeAsync(["shrink", vhdxPath, "--json"]));
+
+        // 2. shrink <vhdx> --resume --yes --json -> succeeds without --size and calls ResumeShrink
+        var shrinkResumeOut = new StringWriter();
+        var appResume = new CliApplication(orchestrator: stub, stdout: shrinkResumeOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var shrinkResumeCode = await appResume.InvokeAsync(["shrink", vhdxPath, "--resume", "--yes", "--json"]);
+        Assert.Equal(ExitCodes.Success, shrinkResumeCode);
+        using (var doc = JsonDocument.Parse(shrinkResumeOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("inPlaceResult").GetProperty("resumedFromCheckpoint").GetBoolean());
+            Assert.Equal(2, doc.RootElement.GetProperty("inPlaceResult").GetProperty("skippedAlreadyRelocatedContainers").GetInt32());
+        }
+
+        // 3. recover <dir> --list --json displays discovered resumeCheckpoints
+        var recListOut = new StringWriter();
+        var appRecList = new CliApplication(orchestrator: stub, stdout: recListOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appRecList.InvokeAsync(["recover", _tempDir, "--list", "--json"]));
+        using (var doc = JsonDocument.Parse(recListOut.ToString()))
+        {
+            Assert.Equal(1, doc.RootElement.GetProperty("resumeCheckpoints").GetArrayLength());
+            Assert.True(doc.RootElement.GetProperty("resumeCheckpoints")[0].GetProperty("canResume").GetBoolean());
+        }
+
+        // 4. recover <dir> --resume --yes --json invokes ResumeShrink
+        var recResumeOut = new StringWriter();
+        var appRecResume = new CliApplication(orchestrator: stub, stdout: recResumeOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appRecResume.InvokeAsync(["recover", _tempDir, "--resume", "--yes", "--json"]));
+        using (var doc = JsonDocument.Parse(recResumeOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("inPlaceResult").GetProperty("resumedFromCheckpoint").GetBoolean());
+        }
+
+        // 5. shrink --pause-on-cancel forwards PreserveCheckpointOnCancel=true and formats ShrinkPausedException as ExitCode 6
+        var pauseStub = new StubCliOrchestrator(throwPausedOnShrink: true);
+        var pauseOut = new StringWriter();
+        var appPause = new CliApplication(orchestrator: pauseStub, stdout: pauseOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var pauseCode = await appPause.InvokeAsync(["shrink", vhdxPath, "--size", "64MiB", "--pause-on-cancel", "--yes", "--json"]);
+        Assert.Equal(ExitCodes.PausedWithCheckpoint, pauseCode);
+        Assert.True(pauseStub.LastShrinkOptions?.PreserveCheckpointOnCancel);
+        using (var doc = JsonDocument.Parse(pauseOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("paused").GetBoolean());
+            Assert.Equal("PAUSED", doc.RootElement.GetProperty("errorCode").GetString());
+        }
+    }
+
+    private sealed class StubCliOrchestrator(string? blockerCode = null, bool throwPausedOnShrink = false) : IShrinkOrchestrator
+    {
+        public ShrinkWorkflowOptions? LastShrinkOptions { get; private set; }
         public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false) =>
             new(
                 new VirtualDiskInfo(vhdxPath, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic,
@@ -235,7 +337,38 @@ public sealed class CliApplicationTests : IDisposable
                 Array.Empty<PlanWarning>(),
                 ["Rebuild step"]);
 
-        public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default)
+        {
+            LastShrinkOptions = options;
+            if (throwPausedOnShrink)
+            {
+                var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(options.VhdxPath);
+                var cp = new ShrinkResumeCheckpoint(
+                    ShrinkResumeCheckpoint.CurrentVersion, options.VhdxPath, options.TargetVirtualSizeBytes,
+                    true, true, true, options.VhdxPath + UndoJournal.DefaultFileExtension, 128,
+                    ShrinkResumePhase.Stage1RelocatingContainers, 1, Guid.Empty, Guid.Empty, 1024,
+                    [new ReFsContainerRelocationPlan(0x10, 0x4000, 8, 2, 16384)], 1, 0, 0,
+                    false, [], false, false, 128UL * 1024 * 1024, 1024, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+                throw new ShrinkPausedException(cpPath, cp, "Paused at container 1/1 in stub.");
+            }
             throw new NotImplementedException();
+        }
+
+        public ShrinkWorkflowResult ResumeShrink(ResumeWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
+            new(
+                VhdxPath: options.CheckpointOrVhdxPath,
+                ExecutedStrategy: ShrinkStrategy.ReFsInPlace,
+                VirtualSizeBeforeBytes: 4UL * 1024 * 1024 * 1024,
+                VirtualSizeAfterBytes: 2UL * 1024 * 1024 * 1024,
+                HostFileSizeBeforeBytes: 2UL * 1024 * 1024 * 1024,
+                HostFileSizeAfterBytes: 1UL * 1024 * 1024 * 1024,
+                BackupVhdxPath: null,
+                MigrationReport: null,
+                VerificationReport: null,
+                TotalDuration: TimeSpan.FromSeconds(1),
+                Notes: ["Resumed in stub"],
+                InPlaceResult: new InPlaceShrinkResultSummary(
+                    63, 31, 4, 256UL * 1024 * 1024, 0, 0, 0, 50, 0, true, false,
+                    ResumedFromCheckpoint: true, SkippedAlreadyRelocatedContainers: 2));
     }
 }

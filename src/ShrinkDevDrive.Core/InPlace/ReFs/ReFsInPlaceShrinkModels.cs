@@ -56,7 +56,26 @@ public sealed record ReFsInPlaceShrinkOptions(
     IProgress<ReFsInPlaceShrinkProgress>? Progress = null,
     CancellationToken CancellationToken = default,
     bool ReclaimFreeLowRegionVhdxBlocks = true,
-    Action<string>? PreStage2Detach = null);
+    Action<string>? PreStage2Detach = null,
+    string? CheckpointPath = null,
+    bool PreserveCheckpointOnCancel = false,
+    CancellationToken PauseToken = default,
+    int Stage1CheckpointIntervalContainers = 0,
+    int Stage2CompactionBatchSizeBlocks = 32,
+    ShrinkResumeMountMetadata? MountMetadata = null);
+
+public sealed record ReFsInPlaceResumeOptions(
+    string CheckpointPath,
+    Action<string>? FaultInjectionHook = null,
+    Action<string>? PostShrinkMountValidator = null,
+    Action<string>? PreRollbackCleanup = null,
+    Action<string>? PreStage2Detach = null,
+    IProgress<ReFsInPlaceShrinkProgress>? Progress = null,
+    CancellationToken CancellationToken = default,
+    CancellationToken PauseToken = default,
+    bool PreserveCheckpointOnCancel = false,
+    int Stage1CheckpointIntervalContainers = 0,
+    int Stage2CompactionBatchSizeBlocks = 32);
 
 public sealed record ReFsContainerRelocationPlan(
     ulong ContainerId,
@@ -120,4 +139,7 @@ public sealed record ReFsInPlaceShrinkResult(
     ulong Stage2HostBlocksMoved = 0,
     ulong Stage2HostBytesMoved = 0,
     ulong Stage1UndoJournalPeakBytes = 0,
-    bool Stage2CompactionCancelled = false);
+    bool Stage2CompactionCancelled = false,
+    bool ResumedFromCheckpoint = false,
+    int SkippedAlreadyRelocatedContainers = 0,
+    ulong Stage2ResumedFromCompletedBlocks = 0);

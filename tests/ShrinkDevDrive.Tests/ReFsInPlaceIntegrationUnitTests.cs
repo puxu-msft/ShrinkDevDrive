@@ -5,6 +5,7 @@ using ShrinkDevDrive.App.Bridge;
 using ShrinkDevDrive.Cli;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.ReFs;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.VirtualDisk;
@@ -226,6 +227,101 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
         Assert.True(recorded[^1].ReclaimFreeLowRegionVhdxBlocks);
     }
 
+    [Fact]
+    public void RecoveryService_ScansResumeCheckpoints_ValidatesFingerprints_AndProtectsUndoJournalsOnCleanup()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "cp-scan.vhdx");
+        var undoPath = vhdxPath + UndoJournal.DefaultFileExtension;
+        var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 128UL * 1024 * 1024, Dynamic: true));
+        var origBytes = File.ReadAllBytes(vhdxPath);
+        long undoValidLen;
+        using (var j = UndoJournal.Create(undoPath, (ulong)origBytes.Length, targetVhdxPath: vhdxPath))
+        {
+            j.RecordPreImage(0, origBytes.AsSpan(0, 4096));
+            j.Flush();
+            undoValidLen = j.CurrentValidLengthBytes;
+        }
+
+        ShrinkResumeCheckpoint baseCp;
+        using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            baseCp = new ShrinkResumeCheckpoint(
+                Version: ShrinkResumeCheckpoint.CurrentVersion,
+                VhdxPath: vhdxPath,
+                TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+                ReclaimExcessMetadataPools: true,
+                ReclaimFreeLowRegionVhdxBlocks: true,
+                CompactHostVhdxFile: true,
+                UndoJournalPath: undoPath,
+                UndoJournalValidLengthBytes: undoValidLen,
+                Phase: ShrinkResumePhase.Stage1RelocatingContainers,
+                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
+                ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                ExpectedHostFileLength: ro.HostFileSizeBytes,
+                RelocationPlan:
+                [
+                    new ReFsContainerRelocationPlan(0x10, 0x4000, 8, 2, 16384),
+                    new ReFsContainerRelocationPlan(0x11, 0x4000, 9, 3, 16384)
+                ],
+                CompletedContainerCount: 1,
+                Stage2TotalBlocksToMove: 0,
+                Stage2CompletedBlocksMoved: 0,
+                WasAlreadyAttached: false,
+                OriginalMountPaths: [],
+                WasAutoAttach: false,
+                WasTrustedDevDrive: false,
+                OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow);
+        }
+
+        ShrinkResumeCheckpoint.SaveAtomic(cpPath, baseCp);
+
+        var svc = new RecoveryService(new StubVhdxService(128UL * 1024 * 1024, attached: false));
+
+        // 1. Valid Stage 1A checkpoint: CanResume=true, CanRollback=true, FingerprintMatches=true
+        var scan1 = svc.Scan(_tempDir);
+        var cp1 = Assert.Single(scan1.ResumeCheckpointsOrEmpty);
+        Assert.Equal(ShrinkResumePhase.Stage1RelocatingContainers, cp1.Phase);
+        Assert.Equal(1, cp1.CompletedSteps);
+        Assert.Equal(2, cp1.TotalSteps);
+        Assert.True(cp1.FingerprintMatches);
+        Assert.True(cp1.UndoJournalIntact);
+        Assert.True(cp1.CanResume);
+        Assert.True(cp1.CanRollback);
+
+        // 2. Stage 1B committing metadata: CanResume=false, CanRollback=true
+        ShrinkResumeCheckpoint.SaveAtomic(cpPath, baseCp with { Phase = ShrinkResumePhase.Stage1CommittingMetadata, CompletedContainerCount = 2 });
+        var scan1B = svc.Scan(vhdxPath);
+        var cp1B = Assert.Single(scan1B.ResumeCheckpointsOrEmpty);
+        Assert.False(cp1B.CanResume);
+        Assert.True(cp1B.CanRollback);
+
+        // 3. Fingerprint mismatch: CanResume=false, CanRollback=true
+        ShrinkResumeCheckpoint.SaveAtomic(cpPath, baseCp with { ExpectedSequenceNumber = baseCp.ExpectedSequenceNumber + 99 });
+        var scanBadFp = svc.Scan(cpPath);
+        var cpBadFp = Assert.Single(scanBadFp.ResumeCheckpointsOrEmpty);
+        Assert.False(cpBadFp.FingerprintMatches);
+        Assert.False(cpBadFp.CanResume);
+        Assert.True(cpBadFp.CanRollback);
+
+        // 4. CleanupResumeCheckpoint deletes ONLY .shrink-resume.json and NEVER deletes the pending .shrink-undo!
+        Assert.True(svc.CleanupResumeCheckpoint(cpPath));
+        Assert.False(File.Exists(cpPath));
+        Assert.True(File.Exists(undoPath));
+
+        // 5. Re-create checkpoint and RollbackUndoJournal -> restores VHDX and cleans BOTH .shrink-undo and associated .shrink-resume.json!
+        ShrinkResumeCheckpoint.SaveAtomic(cpPath, baseCp);
+        var replayed = svc.RollbackUndoJournal(undoPath, deleteJournalAfterRollback: true);
+        Assert.Equal(1, replayed);
+        Assert.False(File.Exists(undoPath));
+        Assert.False(File.Exists(cpPath));
+    }
+
     private sealed class StubVhdxService(ulong virtualSize, bool attached) : IVirtualDiskService
     {
         public VirtualDiskInfo GetInfo(string vhdxPath) => new(
@@ -288,6 +384,8 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
                 null, [], [], [], []);
         }
         public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public ShrinkWorkflowResult ResumeShrink(ResumeWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class DummyNativeServices : IAppNativeServices

@@ -9,7 +9,8 @@ Windows 原生仅支持对 VHDX 与 ReFS / Dev Drive 执行 Extend，不提供�
     - `Vhdx/`：`[MS-VHDX]` 原生解析器、严格只读打开、BAT 映射、支持中置扩容 BAT 区域障碍保护的两阶段逻辑缩容与崩溃安全宿主机块紧缩（`VhdxRawDisk`、`VhdxChecksums`）
     - `Gpt/`：UEFI GPT & Protective MBR 原地解析与缩容编辑器（`GptDiskParser`、`GptDiskEditor`，精确重算 IEEE CRC-32）
     - `ReFs/`：ReFS 3.14 全链路校验和（VBR u16 / Castagnoli CRC-32C / Rocksoft CRC-64-NVME / SHA-256）、只读解析与 Merkle 校验器（`ReFsVolumeReader`）、MSB+ 多层 B+ 树构建器（`ReFsBPlusTreeBuilder`）与两阶段离线原地缩容引擎（`ReFsInPlaceShrinker`，阶段 1 负责高区容器紧凑重定位、双 Container Table 更新、Allocator 裁剪、空元数据池回收、几何证明的低区空闲 Band BAT 去分配与挂载验收；阶段 2 负责无死尾日志负担的崩溃安全宿主机块紧致与尾部截断）
-    - `UndoJournal.cs`：大缓冲顺序写 + 显式 WAL 刷盘屏障 + 帧级 CRC-32C 的 `.shrink-undo` 原子撤销日志，在阶段 1 异常、取消或挂载验收失败时逆序逐字节无损还原原 `.vhdx`
+    - `UndoJournal.cs`：大缓冲顺序写 + 显式 WAL 刷盘屏障 + 帧级 CRC-32C 的 `.shrink-undo` 原子撤销日志，支持跨断点安全续写（`OpenForAppend` 含末尾残帧截断修复），在阶段 1 异常、取消或挂载验收失败时逆序逐字节无损还原原 `.vhdx`
+    - `ShrinkResumeCheckpoint.cs`：支持 Stage 1A + Stage 2 全链路离线断点续跑的原子检查点（`.shrink-resume.json`，写 `.tmp` + `Flush(true)` + `File.Move`），内含 VHDX 头部 4 字段防脏续跑指纹（`SequenceNumber`、`FileWriteGuid`、`DataWriteGuid`、`HostFileLength`）与原始挂载恢复元数据
   - `Native/`：`virtdisk.dll`、`kernel32.dll`、`advapi32.dll`、`rstrtmgr.dll` 原生 P/Invoke、特权激活与主动削权（`HardenProcessPrivileges` 基于 `SE_PRIVILEGE_REMOVED` 仅保留最小白名单）
   - `Discovery/`：非提权即可运行的 `VhdxDiscoveryService`（聚合 `AutoAttachVirtualDisks`、CIM `MSFT_Disk` 虚拟盘、`FindFirstVolumeW` 卷与 Dev Drive 探测）
   - `Ipc/`：无本地 TCP 端口的短生命周期 Named Pipe IPC（随机管道名 + 严格 `PipeSecurity` ACL + 一次性自毁令牌文件 + 常量时间鉴权 + NDJSON 帧上限与流式进度/取消）
@@ -42,11 +43,12 @@ shrinkdevdrive inspect <path.vhdx> [--attach-ro] [--json]
 # 3. 原地回收动态 VHDX 宿主机空间（ReTrim + CompactVirtualDisk，无 Hyper-V 依赖）
 shrinkdevdrive compact <path.vhdx> [--no-retrim] [--no-zero-scan] [--dry-run] [--yes|-y] [--json]
 
-# 4. 收缩 VHDX（ReFS 3.14 自动优先走原地缩容 ReFsInPlace，未挂载时可免提权执行；NTFS 自动优先原地缩分区；不支持原地格式自动回退 RebuildAndMigrate）
+# 4. 收缩 VHDX（ReFS 3.14 自动优先走原地缩容 ReFsInPlace，未挂载时可免提权执行；支持 --pause-on-cancel 与 --resume 断点续跑）
 shrinkdevdrive shrink <path.vhdx> --size <target> \
   [--strategy auto|refs-inplace|ntfs-inplace|inplace|rebuild] \
   [--no-reclaim-metadata-pools] \
   [--no-reclaim-low-blocks] \
+  [--pause-on-cancel] \
   [--staging-dir <dir>] \
   [--downgrade-devdrive] \
   [--no-hash-verify] \
@@ -55,8 +57,11 @@ shrinkdevdrive shrink <path.vhdx> --size <target> \
   [--no-restore-mounts] \
   [--dry-run] [--yes|-y] [--json]
 
-# 5. 扫描并恢复残留原地撤销日志 (.shrink-undo)、重建事务日志 (.shrink-journal.json) 与孤儿暂存文件 (.shrink-staging-*.vhdx)
-shrinkdevdrive recover <path-or-dir> [--recursive|-r] [--list] [--apply] [--rollback] [--cleanup-staging] [--delete-journal] [--dry-run] [--yes|-y] [--json]
+# 4b. 从 .shrink-resume.json 断点无缝续跑（未挂载且无需挂载恢复时免 UAC 直接离线续跑）
+shrinkdevdrive shrink <path.vhdx> --resume [--staging-dir <dir>] [--no-restore-mounts] [--pause-on-cancel] [--yes|-y] [--json]
+
+# 5. 扫描并恢复/续跑原地断点 (.shrink-resume.json)、原地撤销日志 (.shrink-undo)、重建事务日志 (.shrink-journal.json) 与孤儿暂存文件 (.shrink-staging-*.vhdx)
+shrinkdevdrive recover <path-or-dir> [--recursive|-r] [--list] [--resume] [--no-restore-mounts] [--apply] [--rollback] [--cleanup-staging] [--delete-journal] [--dry-run] [--yes|-y] [--json]
 ```
 
 ### 容量单位语义
@@ -75,6 +80,7 @@ shrinkdevdrive recover <path-or-dir> [--recursive|-r] [--list] [--apply] [--roll
 | `3` | 需要管理员权限（Attach / 分区 / 格式化 / Resize / ReTrim / Dev Drive Trust） |
 | `4` | 目标卷正被进程占用锁定（含占用进程名与 PID） |
 | `5` | 用户取消（交互确认拒绝或 Ctrl+C） |
+| `6` | 优雅暂停并已保存 `.shrink-resume.json` 断点（可通过 `shrink --resume` 无缝续跑） |
 
 ### 安全机制
 

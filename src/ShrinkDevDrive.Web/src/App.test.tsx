@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { WebView2HostBridge, type HostEvent, type IHostBridge } from './bridge/hostBridge';
+import { createBridgeError, WebView2HostBridge, type HostEvent, type IHostBridge } from './bridge/hostBridge';
 import type {
   EnvInfo,
   InspectEnvelope,
@@ -19,6 +19,7 @@ class MockHostBridge implements IHostBridge {
   public readonly isWebViewHost = true;
   public readonly calls: Array<{ action: string; payload: unknown; callbacks?: InvokeCallbacks }> = [];
   public readonly cancelledIds: string[] = [];
+  public readonly pausedIds: string[] = [];
   private readonly listeners = new Set<(ev: HostEvent) => void>();
   private readonly handlers = new Map<string, (payload: unknown, callbacks?: InvokeCallbacks) => Promise<unknown>>();
 
@@ -44,6 +45,10 @@ class MockHostBridge implements IHostBridge {
 
   public async cancel(targetRequestId: string): Promise<void> {
     this.cancelledIds.push(targetRequestId);
+  }
+
+  public async pause(targetRequestId: string): Promise<void> {
+    this.pausedIds.push(targetRequestId);
   }
 
   public onHostEvent(listener: (event: HostEvent) => void): () => void {
@@ -717,5 +722,315 @@ describe('ShrinkDevDrive Web UI', () => {
     await user.click(screen.getByRole('button', { name: /执行恢复与清理/ }));
     await user.click(screen.getByRole('button', { name: /确认执行/ }));
     expect(await screen.findByText(/已回滚原地撤销日志：/)).toBeInTheDocument();
+  });
+
+  it('displays resumable checkpoint cards with fingerprint badges in RecoveryView and supports Resume and Rollback', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let resumed = false;
+    bridge.on('recoverScan', async (): Promise<RecoveryScanResult> => {
+      if (resumed) {
+        return {
+          scannedPath: 'D:\\Dev',
+          journals: [],
+          undoJournals: [],
+          resumeCheckpoints: [],
+          orphanStagingFiles: [],
+          backupFiles: [],
+        };
+      }
+      return {
+        scannedPath: 'D:\\Dev',
+        journals: [],
+        undoJournals: [],
+        resumeCheckpoints: [
+          {
+            checkpointPath: 'D:\\Dev\\DevDrive.vhdx.shrink-resume.json',
+            vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+            phase: 'stage1RelocatingContainers',
+            targetVirtualDiskSizeBytes: 60 * GIB,
+            originalVirtualDiskSizeBytes: 120 * GIB,
+            originalHostFileSizeBytes: 80 * GIB,
+            completedSteps: 4,
+            totalSteps: 10,
+            completedContainers: 4,
+            totalContainers: 10,
+            stage2CompletedBlocks: 0,
+            stage2TotalBlocks: 0,
+            undoJournalPath: 'D:\\Dev\\DevDrive.vhdx.shrink-undo',
+            targetExists: true,
+            targetIsAttached: false,
+            fingerprintMatches: true,
+            undoJournalIntact: true,
+            canResume: true,
+            canRollback: true,
+            wasAlreadyAttached: false,
+            originalMountPaths: [],
+            createdUtc: '2026-12-06T02:00:00Z',
+            updatedUtc: '2026-12-06T02:05:00Z',
+            diagnosticMessage: 'Stage 1A paused cleanly at 4/10 containers; VHDX header fingerprint verified.',
+            recommendedAction: 'Resume to continue relocating remaining containers seamlessly.',
+          },
+          {
+            checkpointPath: 'D:\\Dev\\Dirty.vhdx.shrink-resume.json',
+            vhdxPath: 'D:\\Dev\\Dirty.vhdx',
+            phase: 'stage1RelocatingContainers',
+            targetVirtualDiskSizeBytes: 40 * GIB,
+            originalVirtualDiskSizeBytes: 80 * GIB,
+            originalHostFileSizeBytes: 50 * GIB,
+            completedSteps: 2,
+            totalSteps: 8,
+            completedContainers: 2,
+            totalContainers: 8,
+            stage2CompletedBlocks: 0,
+            stage2TotalBlocks: 0,
+            undoJournalPath: 'D:\\Dev\\Dirty.vhdx.shrink-undo',
+            targetExists: true,
+            targetIsAttached: false,
+            fingerprintMatches: false,
+            undoJournalIntact: true,
+            canResume: false,
+            canRollback: true,
+            wasAlreadyAttached: false,
+            originalMountPaths: [],
+            createdUtc: '2026-12-06T01:00:00Z',
+            updatedUtc: '2026-12-06T01:02:00Z',
+            diagnosticMessage: 'VHDX header fingerprint mismatch detected; resuming is blocked.',
+            recommendedAction: 'Roll back via .shrink-undo.',
+          },
+        ],
+        orphanStagingFiles: [],
+        backupFiles: [],
+      };
+    });
+
+    bridge.on('resume', async (): Promise<ShrinkWorkflowResult> => {
+      resumed = true;
+      return {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        executedStrategy: 'reFsInPlace',
+        virtualSizeBeforeBytes: 120 * GIB,
+        virtualSizeAfterBytes: 60 * GIB,
+        hostFileSizeBeforeBytes: 80 * GIB,
+        hostFileSizeAfterBytes: 35 * GIB,
+        backupVhdxPath: null,
+        inPlaceResult: {
+          oldTotalContainers: 1900,
+          newTotalContainers: 950,
+          containersRelocated: 10,
+          dataBytesRelocated: 640 * 1024 * 1024,
+          reclaimedEmptyContainerAllocBands: 10,
+          reclaimedEmptySmallAllocBands: 2,
+          reclaimedMetadataPoolBytes: 768 * 1024 * 1024,
+          postShrinkChecksumsVerified: 180,
+          postShrinkChecksumsFailed: 0,
+          mountVerificationPassed: true,
+          rolledBack: false,
+          resumedFromCheckpoint: true,
+          skippedAlreadyRelocatedContainers: 4,
+        },
+        totalDuration: '00:00:08',
+        notes: [],
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('DevWork (DevDrive.vhdx)');
+
+    await user.click(screen.getByRole('button', { name: /崩溃恢复与清理/ }));
+    await user.type(screen.getByLabelText(/恢复扫描路径/), 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+
+    expect(await screen.findByText(/发现的原地缩容断点 \(\.shrink-resume\.json\)/)).toBeInTheDocument();
+    expect(screen.getByText(/VHDX 指纹一致/)).toBeInTheDocument();
+    expect(screen.getByText(/VHDX 指纹不匹配/)).toBeInTheDocument();
+    expect(screen.getByText(/容器搬迁进度：4\/10 个容器/)).toBeInTheDocument();
+
+    const resumeButtons = screen.getAllByRole('button', { name: /断点续跑 \(Resume\)/ });
+    expect(resumeButtons[0]).not.toBeDisabled();
+    expect(resumeButtons[1]).toBeDisabled();
+
+    await user.click(resumeButtons[0]);
+    expect(await screen.findByText(/断点续跑已全部完成并通过校验/)).toBeInTheDocument();
+    expect(screen.getByText(/已跳过已完成容器：4 个/)).toBeInTheDocument();
+  });
+
+  it('supports pausing in-place shrink to save checkpoint and resuming from WorkspaceView banner', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let hasCheckpoint = false;
+    let rejectShrinkWithPause: ((reason: unknown) => void) | null = null;
+
+    bridge.on('recoverScan', async (): Promise<RecoveryScanResult> => ({
+      scannedPath: 'D:\\Dev\\DevDrive.vhdx',
+      journals: [],
+      undoJournals: [],
+      resumeCheckpoints: hasCheckpoint
+        ? [
+            {
+              checkpointPath: 'D:\\Dev\\DevDrive.vhdx.shrink-resume.json',
+              vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+              phase: 'stage1RelocatingContainers',
+              targetVirtualDiskSizeBytes: 60 * GIB,
+              originalVirtualDiskSizeBytes: 120 * GIB,
+              originalHostFileSizeBytes: 60 * GIB,
+              completedSteps: 2,
+              totalSteps: 6,
+              completedContainers: 2,
+              totalContainers: 6,
+              stage2CompletedBlocks: 0,
+              stage2TotalBlocks: 0,
+              undoJournalPath: 'D:\\Dev\\DevDrive.vhdx.shrink-undo',
+              targetExists: true,
+              targetIsAttached: false,
+              fingerprintMatches: true,
+              undoJournalIntact: true,
+              canResume: true,
+              canRollback: true,
+              wasAlreadyAttached: false,
+              originalMountPaths: [],
+              createdUtc: '2026-12-06T02:00:00Z',
+              updatedUtc: '2026-12-06T02:01:00Z',
+              diagnosticMessage: 'Stage 1A paused cleanly at 2/6 containers; VHDX header fingerprint verified.',
+              recommendedAction: 'Resume to continue relocating remaining containers.',
+            },
+          ]
+        : [],
+      orphanStagingFiles: [],
+      backupFiles: [],
+    }));
+
+    bridge.on('planShrink', async (): Promise<PlanShrinkEnvelope> => ({
+      requestedSize: { bytes: 60 * GIB, originalInput: '60GiB', unit: 'GiB', isDecimalUnit: false },
+      plan: {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        inspection: (await bridge.invoke<InspectEnvelope>('inspect')).report,
+        recommendedStrategy: 'reFsInPlace',
+        selectedStrategy: 'reFsInPlace',
+        currentVirtualSizeBytes: 120 * GIB,
+        currentHostFileSizeBytes: 60 * GIB,
+        targetVirtualSizeBytes: 60 * GIB,
+        sourceUsedBytes: 30 * GIB,
+        estimatedMinimumSafeVirtualSizeBytes: 50 * GIB,
+        isDevDrive: true,
+        devDriveFloorApplies: true,
+        requiresElevation: false,
+        keepBackup: false,
+        allowOnlineSource: false,
+        stagingDirectory: 'D:\\Dev',
+        backupDirectory: 'D:\\Dev',
+        hostStorageCheck: null,
+        occupyingProcesses: [],
+        blockers: [],
+        warnings: [],
+        steps: ['Relocate 6 containers', 'Compact host blocks'],
+        inPlaceSummary: {
+          oldTotalContainers: 1900,
+          targetTotalContainers: 950,
+          containersToRelocate: 6,
+          containerRelocationSpanBytes: 384 * 1024 * 1024,
+          allocatedDataToRelocateBytes: 256 * 1024 * 1024,
+          reclaimedEmptyContainerAllocBands: 2,
+          reclaimedEmptySmallAllocBands: 1,
+          reclaimedMetadataPoolBytes: 192 * 1024 * 1024,
+          highRegionVhdxHostBytes: 10 * GIB,
+          estimatedHostBytesReclaimed: 10 * GIB,
+          estimatedUndoJournalBytes: 512 * 1024 * 1024,
+          checkpoint0Relocated: false,
+          checkpoint1Relocated: false,
+          isLiveMountedSampling: false,
+        },
+        canProceed: true,
+      },
+    }));
+
+    bridge.on('shrink', async (_payload, callbacks): Promise<ShrinkWorkflowResult> => {
+      callbacks?.onProgress?.({
+        phase: 'RelocatingContainers',
+        percentComplete: 25,
+        filesProcessed: 2,
+        totalFiles: 6,
+        hardLinksCreated: 0,
+        reparsePointsCreated: 0,
+        bytesCopied: 128 * 1024 * 1024,
+        totalBytes: 384 * 1024 * 1024,
+        currentPath: '',
+        message: 'Stage 1: Relocated container 2/6',
+      });
+      return await new Promise<ShrinkWorkflowResult>((_resolve, reject) => {
+        rejectShrinkWithPause = reject;
+      });
+    });
+
+    bridge.on('resume', async (): Promise<ShrinkWorkflowResult> => {
+      hasCheckpoint = false;
+      return {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        executedStrategy: 'reFsInPlace',
+        virtualSizeBeforeBytes: 120 * GIB,
+        virtualSizeAfterBytes: 60 * GIB,
+        hostFileSizeBeforeBytes: 60 * GIB,
+        hostFileSizeAfterBytes: 32 * GIB,
+        backupVhdxPath: null,
+        inPlaceResult: {
+          oldTotalContainers: 1900,
+          newTotalContainers: 950,
+          containersRelocated: 6,
+          dataBytesRelocated: 384 * 1024 * 1024,
+          reclaimedEmptyContainerAllocBands: 2,
+          reclaimedEmptySmallAllocBands: 1,
+          reclaimedMetadataPoolBytes: 192 * 1024 * 1024,
+          postShrinkChecksumsVerified: 120,
+          postShrinkChecksumsFailed: 0,
+          mountVerificationPassed: true,
+          rolledBack: false,
+          resumedFromCheckpoint: true,
+          skippedAlreadyRelocatedContainers: 2,
+        },
+        totalDuration: '00:00:05',
+        notes: [],
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    await user.click(await screen.findByRole('button', { name: /Dry-Run 预检规划/ }));
+    await user.click(await screen.findByRole('button', { name: /确认并开始收缩/ }));
+    await user.click(await screen.findByRole('button', { name: /立即执行收缩/ }));
+
+    // Pause button appears during Stage 1A container relocation
+    const pauseBtn = await screen.findByRole('button', { name: /保存断点并暂停/ });
+    await user.click(pauseBtn);
+    expect(bridge.pausedIds.length).toBe(1);
+
+    // Worker returns PAUSED with checkpoint summary
+    hasCheckpoint = true;
+    await act(async () => {
+      rejectShrinkWithPause?.(
+        createBridgeError('Paused cleanly at 2/6 containers.', 6, 'PAUSED', undefined, {
+          checkpointPath: 'D:\\Dev\\DevDrive.vhdx.shrink-resume.json',
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          phase: 'stage1RelocatingContainers',
+          completedContainers: 2,
+          totalContainers: 6,
+          stage2CompletedBlocks: 0,
+          stage2TotalBlocks: 0,
+          message: 'Paused cleanly at 2/6 containers.',
+        }),
+      );
+    });
+
+    // Both paused summary and top resume banner appear cleanly
+    expect(await screen.findByText(/原地缩容已暂停，断点已持久化落盘/)).toBeInTheDocument();
+    expect(await screen.findByText(/检测到未完成的原地缩容断点/)).toBeInTheDocument();
+    expect(screen.getByText(/VHDX 指纹一致/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /放弃并回滚原盘 \(Rollback\)/ })).toBeInTheDocument();
+
+    // One-click resume finishes the shrink cleanly
+    await user.click(screen.getByRole('button', { name: /立即断点续跑 \(Resume\)/ }));
+    expect(await screen.findByText(/120 项校验 0 失败/)).toBeInTheDocument();
+    expect(bridge.calls.some((c) => c.action === 'resume')).toBe(true);
   });
 });

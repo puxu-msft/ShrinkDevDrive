@@ -7,15 +7,45 @@ import {
   CheckCircle2,
   ExternalLink,
   ShieldAlert,
+  ShieldCheck,
   Loader2,
+  Play,
 } from 'lucide-react';
 import type { IHostBridge } from '../bridge/hostBridge';
-import type { RecoveryActionResult, RecoveryScanResult } from '../bridge/types';
-import { formatBytes } from '../utils/format';
+import type {
+  BridgeError,
+  DiscoveredResumeCheckpoint,
+  ProgressEventPayload,
+  RecoveryActionResult,
+  RecoveryScanResult,
+  ShrinkResumePhase,
+  ShrinkWorkflowResult,
+} from '../bridge/types';
+import { clampPercent, formatBytes } from '../utils/format';
 
 interface RecoveryViewProps {
   bridge: IHostBridge;
   initialPath?: string;
+}
+
+function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
+  switch (phase) {
+    case 'stage1RelocatingContainers':
+      return '阶段 1A：高区容器搬迁';
+    case 'stage1CommittingMetadata':
+      return '阶段 1B：元数据提交窗口（需回滚）';
+    case 'stage2CompactingHost':
+      return '阶段 2：宿主机分批紧致';
+    default:
+      return phase;
+  }
+}
+
+function computeCheckpointPercent(cp: DiscoveredResumeCheckpoint): number {
+  if (cp.totalSteps <= 0) {
+    return cp.phase === 'stage2CompactingHost' ? 75 : 0;
+  }
+  return clampPercent((cp.completedSteps / cp.totalSteps) * 100);
 }
 
 export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
@@ -23,6 +53,9 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
   const [recursive, setRecursive] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [resumingPath, setResumingPath] = useState<string | null>(null);
+  const [resumeProgress, setResumeProgress] = useState<ProgressEventPayload | null>(null);
+  const [resumeResult, setResumeResult] = useState<ShrinkWorkflowResult | null>(null);
   const [scanResult, setScanResult] = useState<RecoveryScanResult | null>(null);
   const [actionResult, setActionResult] = useState<RecoveryActionResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +82,7 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
     setScanning(true);
     setError(null);
     setActionResult(null);
+    setResumeResult(null);
     setConfirmOpen(false);
     try {
       const res = await bridge.invoke<RecoveryScanResult>('recoverScan', { path: target, recursive });
@@ -58,6 +92,64 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
       setScanResult(null);
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleResumeCheckpoint = async (cp: DiscoveredResumeCheckpoint) => {
+    if (!scanResult || resumingPath || applying) return;
+    setResumingPath(cp.checkpointPath);
+    setResumeProgress(null);
+    setResumeResult(null);
+    setActionResult(null);
+    setError(null);
+    try {
+      const res = await bridge.invoke<ShrinkWorkflowResult>(
+        'resume',
+        {
+          checkpointOrVhdxPath: cp.checkpointPath,
+          restoreDriveLetter: true,
+        },
+        {
+          onProgress: (p) => setResumeProgress(p),
+        },
+      );
+      setResumeResult(res);
+      const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
+        path: scanResult.scannedPath,
+        recursive,
+      });
+      setScanResult(refreshed);
+    } catch (err) {
+      const be = err as BridgeError;
+      setError(`[${be.errorCode ?? 'RESUME_FAILED'}] ${be.message}`);
+    } finally {
+      setResumingPath(null);
+    }
+  };
+
+  const handleRollbackCheckpoint = async (cp: DiscoveredResumeCheckpoint) => {
+    if (!scanResult || !cp.undoJournalPath || resumingPath || applying) return;
+    setApplying(true);
+    setError(null);
+    setResumeResult(null);
+    try {
+      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
+        path: cp.undoJournalPath,
+        recursive: false,
+        rollback: true,
+        cleanupStaging: false,
+        deleteJournal: true,
+      });
+      setActionResult(res);
+      const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
+        path: scanResult.scannedPath,
+        recursive,
+      });
+      setScanResult(refreshed);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -88,20 +180,23 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
     }
   };
 
+  const resumeCheckpoints = scanResult?.resumeCheckpoints ?? [];
+  const resumableCheckpoints = resumeCheckpoints.filter((c) => c.canResume).length;
+  const staleCheckpoints = resumeCheckpoints.filter((c) => !c.canResume && !c.canRollback).length;
   const undoJournals = scanResult?.undoJournals ?? [];
   const pendingSwapRollbacks = scanResult?.journals.filter((j) => j.needsRollback).length ?? 0;
   const pendingUndoRollbacks = undoJournals.filter((u) => u.needsRollback).length;
   const cleanableStaleUndos = undoJournals.filter((u) => !u.needsRollback).length;
   const pendingRollbacks = pendingSwapRollbacks + pendingUndoRollbacks;
-  const cleanableStaging = (scanResult?.orphanStagingFiles.length ?? 0) + cleanableStaleUndos;
+  const cleanableStaging = (scanResult?.orphanStagingFiles.length ?? 0) + cleanableStaleUndos + staleCheckpoints;
   const hasActionable = (doRollback && pendingRollbacks > 0) || (doCleanup && cleanableStaging > 0);
 
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">崩溃恢复与残留清理</h1>
+        <h1 className="text-xl font-semibold tracking-tight">崩溃恢复、断点续跑与残留清理</h1>
         <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-          扫描指定目录或 VHDX 中的原地撤销日志（<code className="font-mono-data">.shrink-undo</code>）、重建事务日志（<code className="font-mono-data">.shrink-journal.json</code>）与孤儿暂存文件（<code className="font-mono-data">.shrink-staging-*.vhdx</code>），一键原子回滚并清理残留（保留备份永不自动删除）。
+          扫描指定目录或 VHDX 中的原地断点检查点（<code className="font-mono-data">.shrink-resume.json</code>）、原地撤销日志（<code className="font-mono-data">.shrink-undo</code>）、重建事务日志（<code className="font-mono-data">.shrink-journal.json</code>）与孤儿暂存文件，支持一键断点续跑或原子回滚（保留备份永不自动删除）。
         </p>
       </div>
 
@@ -147,6 +242,43 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
         </div>
       )}
 
+      {resumeProgress && resumingPath && (
+        <div className="fluent-card p-4 space-y-2 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-sm">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+            <span>正在断点续跑：{resumeProgress.phase}（{resumeProgress.percentComplete.toFixed(1)}%）</span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-neutral-700">
+            <div
+              className="h-full bg-[var(--accent)] transition-all duration-150"
+              style={{ width: `${clampPercent(resumeProgress.percentComplete)}%` }}
+            />
+          </div>
+          {resumeProgress.message && (
+            <div className="font-mono-data text-[11px] text-[var(--text-secondary)] truncate">{resumeProgress.message}</div>
+          )}
+        </div>
+      )}
+
+      {resumeResult && (
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs space-y-1.5">
+          <div className="flex items-center gap-2 font-semibold text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4" />
+            断点续跑已全部完成并通过校验
+          </div>
+          <div className="font-mono-data">
+            虚拟容量：{formatBytes(resumeResult.virtualSizeBeforeBytes)} → {formatBytes(resumeResult.virtualSizeAfterBytes)} · 宿主机体积：
+            {formatBytes(resumeResult.hostFileSizeBeforeBytes)} → {formatBytes(resumeResult.hostFileSizeAfterBytes)}
+          </div>
+          {resumeResult.inPlaceResult && (
+            <div className="text-[var(--text-secondary)]">
+              已跳过已完成容器：{resumeResult.inPlaceResult.skippedAlreadyRelocatedContainers ?? 0} 个 · 校验：
+              {resumeResult.inPlaceResult.postShrinkChecksumsVerified} 项 0 失败
+            </div>
+          )}
+        </div>
+      )}
+
       {actionResult && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs space-y-1.5">
           <div className="flex items-center gap-2 font-semibold text-emerald-700 dark:text-emerald-300">
@@ -156,7 +288,12 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
           <div>
             已回滚重建日志：<strong>{actionResult.rolledBackJournals.length}</strong> 项 · 已回滚原地撤销日志：
             <strong>{actionResult.rolledBackUndoJournals?.length ?? 0}</strong> 项 · 已清理暂存/陈旧日志：
-            <strong>{actionResult.cleanedStagingFiles.length + (actionResult.cleanedUndoJournals?.length ?? 0)}</strong> 项
+            <strong>
+              {actionResult.cleanedStagingFiles.length +
+                (actionResult.cleanedUndoJournals?.length ?? 0) +
+                (actionResult.cleanedResumeCheckpoints?.length ?? 0)}
+            </strong>{' '}
+            项
           </div>
           {actionResult.notes.map((n, i) => (
             <div key={i} className="text-[var(--text-secondary)]">
@@ -168,7 +305,12 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
 
       {scanResult && (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="fluent-card p-3.5">
+              <div className="text-xs text-[var(--text-secondary)]">断点续跑检查点 (.shrink-resume.json)</div>
+              <div className="text-lg font-semibold font-mono-data mt-1">{resumeCheckpoints.length}</div>
+              <div className="text-[11px] text-sky-600 dark:text-sky-400">可续跑：{resumableCheckpoints} 项</div>
+            </div>
             <div className="fluent-card p-3.5">
               <div className="text-xs text-[var(--text-secondary)]">原地撤销日志 (.shrink-undo)</div>
               <div className="text-lg font-semibold font-mono-data mt-1">{undoJournals.length}</div>
@@ -192,6 +334,87 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
               <div className="text-[11px] text-[var(--text-secondary)]">受保护，仅展示永不自动删除</div>
             </div>
           </div>
+
+          {resumeCheckpoints.length > 0 && (
+            <div className="fluent-card p-4 space-y-3">
+              <div className="font-semibold text-sm">发现的原地缩容断点 (.shrink-resume.json)</div>
+              {resumeCheckpoints.map((cp) => {
+                const pct = computeCheckpointPercent(cp);
+                const isBusyThis = resumingPath === cp.checkpointPath;
+                return (
+                  <div key={cp.checkpointPath} className="fluent-subtle p-3.5 space-y-2.5 text-xs border border-[var(--border-subtle)] rounded-lg">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="font-mono-data font-medium break-all">{cp.vhdxPath || cp.checkpointPath}</span>
+                        <span className="rounded px-1.5 py-0.5 text-[11px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                          {formatResumePhaseLabel(cp.phase)}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                            cp.fingerprintMatches
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-red-500/15 text-red-700 dark:text-red-300'
+                          }`}
+                        >
+                          {cp.fingerprintMatches ? <ShieldCheck className="h-3 w-3" /> : <AlertTriangle className="h-3 w-3" />}
+                          {cp.fingerprintMatches ? 'VHDX 指纹一致' : 'VHDX 指纹不匹配'}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => bridge.invoke('revealInExplorer', { path: cp.checkpointPath }).catch(() => {})}
+                        className="inline-flex items-center gap-1 rounded fluent-card px-2 py-0.5 text-[11px] hover:opacity-85 cursor-pointer"
+                      >
+                        <ExternalLink className="h-3 w-3" /> 定位断点
+                      </button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono-data text-[11px] text-[var(--text-secondary)]">
+                        <span>
+                          {cp.phase === 'stage2CompactingHost'
+                            ? `宿主机紧致进度：${cp.stage2CompletedBlocks}/${cp.stage2TotalBlocks} 块 (${pct.toFixed(1)}%)`
+                            : `容器搬迁进度：${cp.completedContainers}/${cp.totalContainers} 个容器 (${pct.toFixed(1)}%)`}
+                        </span>
+                        <span>目标虚拟容量：{formatBytes(cp.targetVirtualDiskSizeBytes)}</span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-neutral-700">
+                        <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+
+                    <div className="text-[var(--text-secondary)]">{cp.diagnosticMessage}</div>
+                    <div className="text-[var(--text-primary)]">建议：{cp.recommendedAction}</div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={!cp.canResume || Boolean(resumingPath) || applying}
+                        onClick={() => handleResumeCheckpoint(cp)}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                      >
+                        {isBusyThis ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                        断点续跑 (Resume)
+                      </button>
+
+                      {cp.canRollback && cp.undoJournalPath && (
+                        <button
+                          type="button"
+                          disabled={Boolean(resumingPath) || applying}
+                          onClick={() => handleRollbackCheckpoint(cp)}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          放弃并回滚原盘 (Rollback)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {undoJournals.length > 0 && (
             <div className="fluent-card p-4 space-y-2.5">

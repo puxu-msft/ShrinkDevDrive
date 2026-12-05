@@ -44,7 +44,7 @@ public sealed class ReFsInPlaceShrinker
         {
             _vhdx = vhdx;
             _journal = journal;
-            _originalHostFileLength = vhdx.HostFileSizeBytes;
+            _originalHostFileLength = journal.OriginalFileLength;
             _preImageBuf = new byte[Math.Min((int)vhdx.BlockSizeBytes, ContainerCopyBufferBytes)];
         }
 
@@ -892,12 +892,12 @@ public sealed class ReFsInPlaceShrinker
     }
 
     /// <summary>
-    /// Executes an offline two-stage in-place ReFS 3.14 + GPT + VHDX shrink on a detached .vhdx file:
-    /// Stage 1 (UndoJournal-protected): container relocation, metadata pool reclamation, 13-tree rebuild,
-    /// GPT shrink, VHDX logical VirtualDiskSize update + high &amp; provably-free low BAT unmap (without
-    /// moving host blocks or truncating host tail), full 13-tree Merkle audit, and optional real refs.sys mount validation.
-    /// Stage 2 (after Stage 1 commits &amp; deletes UndoJournal): zero-dead-tail-backup crash-safe host block
-    /// compaction into unreferenced holes, tiny BAT+Header mini-journal commit, and safe host tail truncation.
+    /// Executes an offline two-stage in-place ReFS 3.14 + GPT + VHDX shrink on a detached .vhdx file
+    /// with full Stage 1A + Stage 2 checkpointed resumability:
+    /// Stage 1 (UndoJournal-protected): periodic/pause-checkpointed container relocation, metadata pool reclamation,
+    /// Stage 1B atomic 13-tree/GPT/VHDX logical shrink commit, full 13-tree Merkle audit, and optional real refs.sys mount validation.
+    /// Stage 2 (after Stage 1 commits &amp; deletes UndoJournal): batched crash-safe host block compaction with
+    /// tiny per-batch BAT+Header mini-journal (.shrink-compact-undo), durable checkpoint updates, and safe host tail truncation.
     /// </summary>
     public ReFsInPlaceShrinkResult ShrinkVhdx(ReFsInPlaceShrinkOptions options)
     {
@@ -908,355 +908,657 @@ public sealed class ReFsInPlaceShrinker
             throw new FileNotFoundException($"VHDX not found: {fullVhdxPath}", fullVhdxPath);
         }
 
-        var ct = options.CancellationToken;
-        var progress = options.Progress;
-        ct.ThrowIfCancellationRequested();
-
         var journalPath = string.IsNullOrWhiteSpace(options.UndoJournalPath)
             ? fullVhdxPath + UndoJournal.DefaultFileExtension
             : Path.GetFullPath(options.UndoJournalPath);
+        var checkpointPath = ResolveCheckpointPath(fullVhdxPath, journalPath, options.CheckpointPath);
 
+        return ExecuteShrinkOrResumeCore(
+            fullVhdxPath: fullVhdxPath,
+            targetVirtualDiskSizeBytes: options.TargetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
+            reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks,
+            compactHostVhdxFile: options.CompactHostVhdxFile,
+            journalPath: journalPath,
+            checkpointPath: checkpointPath,
+            mountMetadata: options.MountMetadata ?? new ShrinkResumeMountMetadata(),
+            resumeCheckpoint: null,
+            faultInjectionHook: options.FaultInjectionHook,
+            postShrinkMountValidator: options.PostShrinkMountValidator,
+            preRollbackCleanup: options.PreRollbackCleanup,
+            preStage2Detach: options.PreStage2Detach,
+            progress: options.Progress,
+            cancellationToken: options.CancellationToken,
+            pauseToken: options.PauseToken,
+            preserveCheckpointOnCancel: options.PreserveCheckpointOnCancel,
+            stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
+            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks);
+    }
+
+    /// <summary>
+    /// Resumes an interrupted or paused offline ReFS 3.14 in-place shrink from a verified .shrink-resume.json checkpoint.
+    /// Strictly validates the VHDX header fingerprint (SequenceNumber, FileWriteGuid, DataWriteGuid, HostFileLength)
+    /// before mutating any byte, refuses half-written Stage 1B metadata commits (requiring UndoJournal rollback),
+    /// seamlessly continues Stage 1A via UndoJournal.OpenForAppend skipping already-relocated containers,
+    /// or resumes Stage 2 batched host compaction from remaining high-offset blocks.
+    /// </summary>
+    public ReFsInPlaceShrinkResult ResumeVhdx(ReFsInPlaceResumeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var fullCheckpointPath = Path.GetFullPath(options.CheckpointPath);
+        var cp = ShrinkResumeCheckpoint.Load(fullCheckpointPath);
+        var fullVhdxPath = Path.GetFullPath(cp.VhdxPath);
+
+        if (!File.Exists(fullVhdxPath))
+        {
+            throw new FileNotFoundException($"Target VHDX referenced by checkpoint not found: '{fullVhdxPath}'.", fullVhdxPath);
+        }
+
+        if (cp.Phase == ShrinkResumePhase.Stage1CommittingMetadata)
+        {
+            throw new ResumeRequiresRollbackException(
+                fullCheckpointPath,
+                cp.UndoJournalPath,
+                $"[{ResumeRequiresRollbackException.DefaultErrorCode}] Checkpoint '{fullCheckpointPath}' was interrupted during the Stage 1B atomic metadata commit window. " +
+                "Direct resume is forbidden to prevent metadata inconsistency; roll back via the Undo Journal (.shrink-undo) to restore the byte-identical original VHDX.");
+        }
+
+        var journalPath = !string.IsNullOrWhiteSpace(cp.UndoJournalPath)
+            ? Path.GetFullPath(cp.UndoJournalPath)
+            : fullVhdxPath + UndoJournal.DefaultFileExtension;
+
+        var mountMetadata = new ShrinkResumeMountMetadata(
+            WasAlreadyAttached: cp.WasAlreadyAttached,
+            OriginalMountPaths: cp.OriginalMountPaths,
+            WasAutoAttach: cp.WasAutoAttach,
+            WasTrustedDevDrive: cp.WasTrustedDevDrive,
+            IsDevDrive: cp.IsDevDrive,
+            RestoreDriveLetter: cp.RestoreDriveLetter);
+
+        return ExecuteShrinkOrResumeCore(
+            fullVhdxPath: fullVhdxPath,
+            targetVirtualDiskSizeBytes: cp.TargetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools: cp.ReclaimExcessMetadataPools,
+            reclaimFreeLowRegionVhdxBlocks: cp.ReclaimFreeLowRegionVhdxBlocks,
+            compactHostVhdxFile: cp.CompactHostVhdxFile,
+            journalPath: journalPath,
+            checkpointPath: fullCheckpointPath,
+            mountMetadata: mountMetadata,
+            resumeCheckpoint: cp,
+            faultInjectionHook: options.FaultInjectionHook,
+            postShrinkMountValidator: options.PostShrinkMountValidator,
+            preRollbackCleanup: options.PreRollbackCleanup,
+            preStage2Detach: options.PreStage2Detach,
+            progress: options.Progress,
+            cancellationToken: options.CancellationToken,
+            pauseToken: options.PauseToken,
+            preserveCheckpointOnCancel: options.PreserveCheckpointOnCancel,
+            stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
+            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks);
+    }
+
+    private ReFsInPlaceShrinkResult ExecuteShrinkOrResumeCore(
+        string fullVhdxPath,
+        ulong targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        bool reclaimFreeLowRegionVhdxBlocks,
+        bool compactHostVhdxFile,
+        string journalPath,
+        string checkpointPath,
+        ShrinkResumeMountMetadata mountMetadata,
+        ShrinkResumeCheckpoint? resumeCheckpoint,
+        Action<string>? faultInjectionHook,
+        Action<string>? postShrinkMountValidator,
+        Action<string>? preRollbackCleanup,
+        Action<string>? preStage2Detach,
+        IProgress<ReFsInPlaceShrinkProgress>? progress,
+        CancellationToken cancellationToken,
+        CancellationToken pauseToken,
+        bool preserveCheckpointOnCancel,
+        int stage1CheckpointIntervalContainers,
+        int stage2CompactionBatchSizeBlocks)
+    {
+        var ct = cancellationToken;
+        if (!preserveCheckpointOnCancel)
+        {
+            ct.ThrowIfCancellationRequested();
+        }
+
+        var isResume = resumeCheckpoint is not null;
         var notes = new List<string>();
-        var originalHostSize = (ulong)new FileInfo(fullVhdxPath).Length;
+        var createdUtc = resumeCheckpoint?.CreatedUtc ?? DateTimeOffset.UtcNow;
+        var originalHostSize = resumeCheckpoint?.OriginalHostFileSizeBytes ?? (ulong)new FileInfo(fullVhdxPath).Length;
         var rollbackEntries = 0;
 
-        progress?.Report(new ReFsInPlaceShrinkProgress(
-            ReFsInPlaceShrinkPhase.PreCheck, 3, 0, 0, 0, 0, "Stage 1: Verifying VHDX, GPT, and ReFS 3.14 baseline checksums..."));
-
+        ShrinkResumeCheckpoint? activeCheckpoint = resumeCheckpoint;
         ReFsInPlaceShrinkResult stage1Result;
-        ulong stage1JournalPeakBytes = 0;
-        ulong unmappedLowBatBlocks = 0;
-        ulong lowRegionHostBytesReclaimed = 0;
+        ulong stage1JournalPeakBytes = resumeCheckpoint?.Stage1UndoJournalPeakBytes ?? 0;
+        ulong unmappedLowBatBlocks = resumeCheckpoint?.UnmappedLowRegionVhdxBlocks ?? 0;
+        ulong lowRegionHostBytesReclaimed = resumeCheckpoint?.LowRegionHostBytesReclaimed ?? 0;
+        var skippedAlreadyRelocatedContainers = 0;
+        ulong stage2PriorCompletedBlocks = 0;
+        ulong? stage2OverallTotalBlocks = null;
 
-        // =========================================================================
-        // STAGE 1: UndoJournal-protected logical shrink + refs.sys mount validation
-        //          (NO host block compaction, NO SetLength tail truncation!)
-        // =========================================================================
-        UndoJournal? journal = null;
-        try
+        if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2CompactingHost })
         {
-            progress?.Report(new ReFsInPlaceShrinkProgress(
-                ReFsInPlaceShrinkPhase.CreatingUndoJournal, 6, 0, 0, 0, 0,
-                $"Stage 1: Creating WAL-protected Undo Journal '{Path.GetFileName(journalPath)}'..."));
-
-            journal = UndoJournal.Create(journalPath, originalHostSize, targetVhdxPath: fullVhdxPath);
-
-            using (var vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
+            // Self-heal any interrupted mini BAT journal (.shrink-compact-undo) BEFORE validating fingerprint!
+            var miniUndoPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
+            if (File.Exists(miniUndoPath))
             {
-                if (vhdx.HasPendingLog)
+                var miniInfo = UndoJournal.Inspect(miniUndoPath);
+                if (miniInfo.IsHeaderValid && miniInfo.ValidEntryCount > 0)
                 {
-                    throw new InvalidOperationException("VHDX has a pending internal log (LogGuid != 0); cleanly detach first.");
+                    var recovered = UndoJournal.Rollback(miniUndoPath, fullVhdxPath);
+                    notes.Add($"Recovered interrupted Stage 2 mini BAT journal '{Path.GetFileName(miniUndoPath)}' ({recovered} frame(s) replayed).");
                 }
-
-                var journaled = new JournaledVhdxDevice(vhdx, journal);
-
-                // 1. Shrink ReFS 3.14 volume metadata + relocate containers + self-audit 0-mismatch + GPT shrink
-                var (innerResult, provablyFreeBands, partOff, bytesPerContainer) = ShrinkReFsAndGptOnDeviceInternal(
-                    journaled,
-                    options.TargetVirtualDiskSizeBytes,
-                    options.ReclaimExcessMetadataPools,
-                    options.FaultInjectionHook,
-                    notes,
-                    progress,
-                    progressScaleMaxForReloc: options.CompactHostVhdxFile ? 52.0 : 70.0,
-                    ct);
-
-                ct.ThrowIfCancellationRequested();
-
-                // 2. Identify provably-free low-region VHDX payload blocks (< newPayloadBlocks) safe to unmap in BAT
-                List<ulong>? lowBlocksToUnmap = null;
-                if (options.ReclaimFreeLowRegionVhdxBlocks && !vhdx.LeaveBlocksAllocated && provablyFreeBands.Count > 0)
-                {
-                    lowBlocksToUnmap = FindUnmappableLowRegionVhdxBlocks(
-                        partOff,
-                        innerResult.NewTotalContainers,
-                        bytesPerContainer,
-                        vhdx.BlockSizeBytes,
-                        options.TargetVirtualDiskSizeBytes,
-                        provablyFreeBands,
-                        blk => vhdx.GetPayloadBlockMapping(blk).State);
-                }
-
-                options.FaultInjectionHook?.Invoke("BeforeVhdxTruncate");
-
-                progress?.Report(new ReFsInPlaceShrinkProgress(
-                    ReFsInPlaceShrinkPhase.ShrinkingGptAndVhdx,
-                    options.CompactHostVhdxFile ? 64 : 85,
-                    innerResult.ContainersRelocated,
-                    innerResult.ContainersRelocated,
-                    innerResult.DataBytesRelocated,
-                    innerResult.DataBytesRelocated,
-                    lowBlocksToUnmap is { Count: > 0 }
-                        ? $"Stage 1: Updating VHDX VirtualDiskSize, clearing high BAT, and unmapping {lowBlocksToUnmap.Count:N0} free low-region VHDX block(s)..."
-                        : "Stage 1: Updating VHDX VirtualDiskSize and clearing high BAT entries (host compaction deferred to Stage 2)..."));
-
-                // 3. Stage 1 VHDX logical shrink ONLY (VirtualDiskSize + high BAT clear + provably-free low BAT unmap)
-                //    NO host block compaction and NO SetLength tail truncation -> UndoJournal stays small (~relocation + metadata)!
-                var logicalRes = vhdx.CommitLogicalShrinkWithoutCompaction(
-                    options.TargetVirtualDiskSizeBytes,
-                    lowBlocksToUnmap,
-                    onBeforeRawFileOverwrite: journaled.RecordRawPreImageIfWithinOriginal,
-                    onWalBarrier: () => journal.Flush());
-
-                unmappedLowBatBlocks = logicalRes.UnmappedLowBatBlocks;
-                lowRegionHostBytesReclaimed = unmappedLowBatBlocks * vhdx.BlockSizeBytes;
-                stage1JournalPeakBytes = journal.CurrentJournalSizeBytes;
-
-                notes.Add(
-                    $"Stage 1 logical VHDX shrink committed: virtual {logicalRes.OldVirtualDiskSizeBytes:N0} -> {logicalRes.NewVirtualDiskSizeBytes:N0}, " +
-                    $"freedHighBat={logicalRes.FreedHighBatBlocks:N0}, unmappedLowBat={logicalRes.UnmappedLowBatBlocks:N0} " +
-                    $"({lowRegionHostBytesReclaimed:N0} B), Stage1UndoJournalPeak={stage1JournalPeakBytes:N0} B.");
-
-                options.FaultInjectionHook?.Invoke("AfterVhdxTruncate");
-
-                stage1Result = innerResult with
-                {
-                    OldHostFileSizeBytes = originalHostSize,
-                    NewHostFileSizeBytes = logicalRes.HostFileSizeBytes,
-                    UnmappedLowRegionVhdxBlocks = unmappedLowBatBlocks,
-                    LowRegionHostBytesReclaimed = lowRegionHostBytesReclaimed,
-                    Stage1UndoJournalPeakBytes = stage1JournalPeakBytes,
-                    Notes = notes
-                };
+                try { File.Delete(miniUndoPath); } catch { /* best effort */ }
             }
 
-            ct.ThrowIfCancellationRequested();
-
-            // 4. Stage 1 full 13-tree reopened read-only Merkle verification (verifies GPT + ReFS AFTER low-region BAT unmap!)
-            using (var verifyVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+            // Strictly validate VHDX fingerprint before resuming Stage 2
+            using (var checkVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
             {
-                var verifyGpt = GptDiskParser.Parse(verifyVhdx);
-                if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
-                {
-                    throw new InvalidDataException("Stage 1 post-shrink GPT verification failed.");
-                }
-                var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
-                var verifyReader = new ReFsVolumeReader(
-                    verifyVhdx,
-                    verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
-                    verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
-                var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true);
-                if (verifySnap.TotalChecksumsFailed != 0)
-                {
-                    throw new InvalidDataException($"Stage 1 post-shrink ReFS verification found {verifySnap.TotalChecksumsFailed} checksum failure(s).");
-                }
-                stage1Result = stage1Result with
-                {
-                    PostShrinkChecksumsVerified = verifySnap.TotalChecksumsVerified,
-                    PostShrinkChecksumsFailed = verifySnap.TotalChecksumsFailed
-                };
+                resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, checkVhdx);
             }
 
-            // 5. Optional Stage 1 real Windows refs.sys mount verification gate BEFORE committing/deleting Stage 1 Undo Journal!
-            var mountVerified = false;
-            if (options.PostShrinkMountValidator is not null)
-            {
-                progress?.Report(new ReFsInPlaceShrinkProgress(
-                    ReFsInPlaceShrinkPhase.VerifyingMount,
-                    options.CompactHostVhdxFile ? 72 : 92,
-                    stage1Result.ContainersRelocated,
-                    stage1Result.ContainersRelocated,
-                    stage1Result.DataBytesRelocated,
-                    stage1Result.DataBytesRelocated,
-                    "Stage 1: Verifying real Windows refs.sys mount before committing Undo Journal..."));
+            stage2PriorCompletedBlocks = resumeCheckpoint.Stage2CompletedBlocksMoved;
+            stage2OverallTotalBlocks = resumeCheckpoint.Stage2TotalBlocksToMove;
+            notes.Add(
+                $"Resuming Stage 2 host compaction from checkpoint '{Path.GetFileName(checkpointPath)}' " +
+                $"({stage2PriorCompletedBlocks:N0}/{stage2OverallTotalBlocks:N0} host block(s) already committed).");
 
-                options.PostShrinkMountValidator(fullVhdxPath);
-                mountVerified = true;
-                notes.Add("Stage 1 refs.sys mount verification gate passed.");
-            }
-
-            stage1Result = stage1Result with { MountVerificationPassed = mountVerified };
-
-            // 6. Commit Stage 1: delete Stage 1 Undo Journal ONLY after full 13-tree Merkle audit & mount verification pass!
-            journal.CommitAndDelete();
-            journal = null;
+            stage1Result = new ReFsInPlaceShrinkResult(
+                Succeeded: true,
+                OldVirtualDiskSizeBytes: resumeCheckpoint.OriginalVirtualDiskSizeBytes,
+                NewVirtualDiskSizeBytes: resumeCheckpoint.TargetVirtualDiskSizeBytes,
+                OldHostFileSizeBytes: originalHostSize,
+                NewHostFileSizeBytes: resumeCheckpoint.ExpectedHostFileLength,
+                OldTotalContainers: resumeCheckpoint.OldTotalContainers,
+                NewTotalContainers: resumeCheckpoint.NewTotalContainers,
+                ContainersRelocated: resumeCheckpoint.CompletedContainerCount,
+                DataBytesRelocated: resumeCheckpoint.DataBytesRelocated,
+                ReclaimedEmptyContainerAllocBands: resumeCheckpoint.ReclaimedEmptyContainerAllocBands,
+                ReclaimedEmptySmallAllocBands: resumeCheckpoint.ReclaimedEmptySmallAllocBands,
+                PostShrinkChecksumsVerified: resumeCheckpoint.PostShrinkChecksumsVerified,
+                PostShrinkChecksumsFailed: 0,
+                RolledBack: false,
+                RollbackEntriesReplayed: 0,
+                Notes: notes,
+                MountVerificationPassed: resumeCheckpoint.MountVerificationPassed,
+                ReclaimedMetadataPoolBytes: resumeCheckpoint.ReclaimedMetadataPoolBytes,
+                UnmappedLowRegionVhdxBlocks: unmappedLowBatBlocks,
+                LowRegionHostBytesReclaimed: lowRegionHostBytesReclaimed,
+                Stage1UndoJournalPeakBytes: stage1JournalPeakBytes,
+                ResumedFromCheckpoint: true,
+                SkippedAlreadyRelocatedContainers: resumeCheckpoint.CompletedContainerCount,
+                Stage2ResumedFromCompletedBlocks: stage2PriorCompletedBlocks);
         }
-        catch (Exception ex)
+        else
         {
-            notes.Add($"Stage 1 shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
-            if (journal is not null)
-            {
-                try { journal.Flush(); } catch { /* ignore */ }
-                journal.Dispose();
-                journal = null;
-            }
+            // =========================================================================
+            // STAGE 1: UndoJournal-protected logical shrink + refs.sys mount validation
+            //          (NO host block compaction, NO SetLength tail truncation!)
+            // =========================================================================
+            progress?.Report(new ReFsInPlaceShrinkProgress(
+                ReFsInPlaceShrinkPhase.PreCheck, 3, 0, 0, 0, 0,
+                isResume
+                    ? "Stage 1 (Resume): Validating VHDX header fingerprint, Undo Journal CRC, and ReFS 3.14 baseline..."
+                    : "Stage 1: Verifying VHDX, GPT, and ReFS 3.14 baseline checksums..."));
 
+            UndoJournal? journal = null;
             try
             {
-                options.PreRollbackCleanup?.Invoke(fullVhdxPath);
-            }
-            catch
-            {
-                // Best effort detach before rollback
-            }
+                if (resumeCheckpoint is not null)
+                {
+                    // Validate fingerprint strictly BEFORE opening journal or mutating anything
+                    using (var roCheck = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+                    {
+                        resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, roCheck);
+                    }
 
-            if (File.Exists(journalPath))
-            {
-                rollbackEntries = UndoJournal.Rollback(journalPath, fullVhdxPath);
-                try { File.Delete(journalPath); } catch { /* best effort */ }
-            }
+                    progress?.Report(new ReFsInPlaceShrinkProgress(
+                        ReFsInPlaceShrinkPhase.CreatingUndoJournal, 6,
+                        resumeCheckpoint.CompletedContainerCount,
+                        resumeCheckpoint.RelocationPlan.Count, 0, 0,
+                        $"Stage 1 (Resume): Verifying and reopening Undo Journal '{Path.GetFileName(journalPath)}' for append..."));
 
-            if (ex is OperationCanceledException oce)
-            {
-                throw new OperationCanceledException(
-                    $"In-place ReFS shrink was cancelled during Stage 1 and automatically rolled back ({rollbackEntries} journal entries replayed).",
-                    oce,
-                    ct);
-            }
+                    journal = UndoJournal.OpenForAppend(
+                        journalPath,
+                        fullVhdxPath,
+                        expectedValidLength: resumeCheckpoint.UndoJournalValidLengthBytes);
 
-            throw new InvalidOperationException(
-                $"In-place ReFS shrink failed during Stage 1 and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
-                ex);
+                    if (journal.TruncatedIncompleteTailOnOpen)
+                    {
+                        notes.Add($"Truncated incomplete trailing frame from Undo Journal '{Path.GetFileName(journalPath)}' at valid length {journal.CurrentValidLengthBytes:N0} B.");
+                    }
+
+                    originalHostSize = journal.OriginalFileLength;
+                    skippedAlreadyRelocatedContainers = resumeCheckpoint.CompletedContainerCount;
+                    notes.Add(
+                        $"Resumed Stage 1 from checkpoint '{Path.GetFileName(checkpointPath)}': " +
+                        $"skipping {skippedAlreadyRelocatedContainers}/{resumeCheckpoint.RelocationPlan.Count} already-relocated container(s), " +
+                        $"appending to Undo Journal ({journal.EntryCount} existing frame(s), {journal.CurrentValidLengthBytes:N0} B).");
+                }
+                else
+                {
+                    progress?.Report(new ReFsInPlaceShrinkProgress(
+                        ReFsInPlaceShrinkPhase.CreatingUndoJournal, 6, 0, 0, 0, 0,
+                        $"Stage 1: Creating WAL-protected Undo Journal '{Path.GetFileName(journalPath)}'..."));
+
+                    journal = UndoJournal.Create(journalPath, originalHostSize, targetVhdxPath: fullVhdxPath);
+                }
+
+                using (var vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
+                {
+                    if (vhdx.HasPendingLog)
+                    {
+                        throw new InvalidOperationException("VHDX has a pending internal log (LogGuid != 0); cleanly detach first.");
+                    }
+
+                    if (resumeCheckpoint is not null)
+                    {
+                        // Double-check fingerprint under exclusive FileShare.None lock to eliminate TOCTOU races
+                        resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, vhdx);
+                    }
+
+                    var journaled = new JournaledVhdxDevice(vhdx, journal);
+                    var stage1Coordinator = new Stage1CheckpointCoordinator(
+                        checkpointPath: checkpointPath,
+                        vhdx: vhdx,
+                        journaled: journaled,
+                        journal: journal,
+                        targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
+                        reclaimExcessMetadataPools: reclaimExcessMetadataPools,
+                        reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
+                        compactHostVhdxFile: compactHostVhdxFile,
+                        mountMetadata: mountMetadata,
+                        originalVirtualDiskSizeBytes: resumeCheckpoint?.OriginalVirtualDiskSizeBytes ?? vhdx.VirtualDiskSizeBytes,
+                        originalHostFileSizeBytes: originalHostSize,
+                        createdUtc: createdUtc,
+                        resumeCheckpoint: resumeCheckpoint,
+                        checkpointIntervalOverride: stage1CheckpointIntervalContainers,
+                        pauseToken: pauseToken,
+                        cancellationToken: ct,
+                        preserveCheckpointOnCancel: preserveCheckpointOnCancel);
+
+                    // 1. Shrink ReFS 3.14 volume metadata + checkpointed container relocation + self-audit 0-mismatch + GPT shrink
+                    var (innerResult, provablyFreeBands, partOff, bytesPerContainer) = ShrinkReFsAndGptOnDeviceInternal(
+                        journaled,
+                        targetVirtualDiskSizeBytes,
+                        reclaimExcessMetadataPools,
+                        faultInjectionHook,
+                        notes,
+                        progress,
+                        progressScaleMaxForReloc: compactHostVhdxFile ? 52.0 : 70.0,
+                        ct,
+                        stage1Coordinator);
+
+                    activeCheckpoint = stage1Coordinator.CurrentCheckpoint;
+
+                    if (!preserveCheckpointOnCancel)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                    }
+
+                    // 2. Identify provably-free low-region VHDX payload blocks (< newPayloadBlocks) safe to unmap in BAT
+                    List<ulong>? lowBlocksToUnmap = null;
+                    if (reclaimFreeLowRegionVhdxBlocks && !vhdx.LeaveBlocksAllocated && provablyFreeBands.Count > 0)
+                    {
+                        lowBlocksToUnmap = FindUnmappableLowRegionVhdxBlocks(
+                            partOff,
+                            innerResult.NewTotalContainers,
+                            bytesPerContainer,
+                            vhdx.BlockSizeBytes,
+                            targetVirtualDiskSizeBytes,
+                            provablyFreeBands,
+                            blk => vhdx.GetPayloadBlockMapping(blk).State);
+                    }
+
+                    faultInjectionHook?.Invoke("BeforeVhdxTruncate");
+
+                    progress?.Report(new ReFsInPlaceShrinkProgress(
+                        ReFsInPlaceShrinkPhase.ShrinkingGptAndVhdx,
+                        compactHostVhdxFile ? 64 : 85,
+                        innerResult.ContainersRelocated,
+                        innerResult.ContainersRelocated,
+                        innerResult.DataBytesRelocated,
+                        innerResult.DataBytesRelocated,
+                        lowBlocksToUnmap is { Count: > 0 }
+                            ? $"Stage 1: Updating VHDX VirtualDiskSize, clearing high BAT, and unmapping {lowBlocksToUnmap.Count:N0} free low-region VHDX block(s)..."
+                            : "Stage 1: Updating VHDX VirtualDiskSize and clearing high BAT entries (host compaction deferred to Stage 2)..."));
+
+                    // 3. Stage 1 VHDX logical shrink ONLY (VirtualDiskSize + high BAT clear + provably-free low BAT unmap)
+                    //    NO host block compaction and NO SetLength tail truncation -> UndoJournal stays small (~relocation + metadata)!
+                    var logicalRes = vhdx.CommitLogicalShrinkWithoutCompaction(
+                        targetVirtualDiskSizeBytes,
+                        lowBlocksToUnmap,
+                        onBeforeRawFileOverwrite: journaled.RecordRawPreImageIfWithinOriginal,
+                        onWalBarrier: () => journal.Flush());
+
+                    unmappedLowBatBlocks = logicalRes.UnmappedLowBatBlocks;
+                    lowRegionHostBytesReclaimed = unmappedLowBatBlocks * vhdx.BlockSizeBytes;
+                    stage1JournalPeakBytes = journal.CurrentJournalSizeBytes;
+
+                    notes.Add(
+                        $"Stage 1 logical VHDX shrink committed: virtual {logicalRes.OldVirtualDiskSizeBytes:N0} -> {logicalRes.NewVirtualDiskSizeBytes:N0}, " +
+                        $"freedHighBat={logicalRes.FreedHighBatBlocks:N0}, unmappedLowBat={logicalRes.UnmappedLowBatBlocks:N0} " +
+                        $"({lowRegionHostBytesReclaimed:N0} B), Stage1UndoJournalPeak={stage1JournalPeakBytes:N0} B.");
+
+                    faultInjectionHook?.Invoke("AfterVhdxTruncate");
+
+                    stage1Result = innerResult with
+                    {
+                        OldHostFileSizeBytes = originalHostSize,
+                        NewHostFileSizeBytes = logicalRes.HostFileSizeBytes,
+                        UnmappedLowRegionVhdxBlocks = unmappedLowBatBlocks,
+                        LowRegionHostBytesReclaimed = lowRegionHostBytesReclaimed,
+                        Stage1UndoJournalPeakBytes = stage1JournalPeakBytes,
+                        ResumedFromCheckpoint = isResume,
+                        SkippedAlreadyRelocatedContainers = skippedAlreadyRelocatedContainers,
+                        Notes = notes
+                    };
+                }
+
+                if (!preserveCheckpointOnCancel)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                // 4. Stage 1 full 13-tree reopened read-only Merkle verification (verifies GPT + ReFS AFTER low-region BAT unmap!)
+                using (var verifyVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+                {
+                    var verifyGpt = GptDiskParser.Parse(verifyVhdx);
+                    if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
+                    {
+                        throw new InvalidDataException("Stage 1 post-shrink GPT verification failed.");
+                    }
+                    var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+                    var verifyReader = new ReFsVolumeReader(
+                        verifyVhdx,
+                        verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
+                        verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
+                    var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true);
+                    if (verifySnap.TotalChecksumsFailed != 0)
+                    {
+                        throw new InvalidDataException($"Stage 1 post-shrink ReFS verification found {verifySnap.TotalChecksumsFailed} checksum failure(s).");
+                    }
+                    stage1Result = stage1Result with
+                    {
+                        PostShrinkChecksumsVerified = verifySnap.TotalChecksumsVerified,
+                        PostShrinkChecksumsFailed = verifySnap.TotalChecksumsFailed
+                    };
+                }
+
+                // 5. Optional Stage 1 real Windows refs.sys mount verification gate BEFORE committing/deleting Stage 1 Undo Journal!
+                var mountVerified = false;
+                if (postShrinkMountValidator is not null)
+                {
+                    progress?.Report(new ReFsInPlaceShrinkProgress(
+                        ReFsInPlaceShrinkPhase.VerifyingMount,
+                        compactHostVhdxFile ? 72 : 92,
+                        stage1Result.ContainersRelocated,
+                        stage1Result.ContainersRelocated,
+                        stage1Result.DataBytesRelocated,
+                        stage1Result.DataBytesRelocated,
+                        "Stage 1: Verifying real Windows refs.sys mount before committing Undo Journal..."));
+
+                    postShrinkMountValidator(fullVhdxPath);
+                    mountVerified = true;
+                    notes.Add("Stage 1 refs.sys mount verification gate passed.");
+                }
+
+                stage1Result = stage1Result with { MountVerificationPassed = mountVerified };
+
+                // 6. Commit Stage 1: delete Stage 1 Undo Journal ONLY after full 13-tree Merkle audit & mount verification pass!
+                journal.CommitAndDelete();
+                journal = null;
+
+                // Ensure VHDX is cleanly detached before capturing Stage 2 checkpoint fingerprint
+                if (compactHostVhdxFile)
+                {
+                    preStage2Detach?.Invoke(fullVhdxPath);
+                    using var roAfterStage1 = VhdxRawDisk.OpenReadOnly(fullVhdxPath);
+                    var compPlanPreview = roAfterStage1.PlanHostCompaction();
+                    stage2OverallTotalBlocks = (ulong)compPlanPreview.Moves.Count;
+
+                    activeCheckpoint = BuildStage2Checkpoint(
+                        existing: activeCheckpoint,
+                        fullVhdxPath: fullVhdxPath,
+                        targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
+                        reclaimExcessMetadataPools: reclaimExcessMetadataPools,
+                        reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
+                        compactHostVhdxFile: compactHostVhdxFile,
+                        mountMetadata: mountMetadata,
+                        createdUtc: createdUtc,
+                        vhdx: roAfterStage1,
+                        stage1Result: stage1Result,
+                        stage2TotalBlocks: stage2OverallTotalBlocks.Value,
+                        stage2CompletedBlocks: 0);
+
+                    ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
+                }
+                else
+                {
+                    ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+                }
+            }
+            catch (ResumeFingerprintMismatchException)
+            {
+                // Fingerprint mismatch occurred before mutating any byte: NEVER auto-rollback or delete checkpoint/undo journal!
+                if (journal is not null)
+                {
+                    journal.Dispose();
+                    journal = null;
+                }
+                throw;
+            }
+            catch (ResumeRequiresRollbackException)
+            {
+                // Stage 1B commit window requires explicit rollback; preserve checkpoint & undo journal as-is!
+                if (journal is not null)
+                {
+                    journal.Dispose();
+                    journal = null;
+                }
+                throw;
+            }
+            catch (ShrinkPausedException)
+            {
+                // Graceful pause: checkpoint & undo journal are ALREADY flushed and consistent on disk — preserve both!
+                if (journal is not null)
+                {
+                    try { journal.Flush(); } catch { /* ignore */ }
+                    journal.Dispose();
+                    journal = null;
+                }
+                throw;
+            }
+            catch (SimulatedProcessCrashException)
+            {
+                // Fault-injection simulation of abrupt process termination: close streams WITHOUT rolling back or deleting checkpoint/journal!
+                if (journal is not null)
+                {
+                    try { journal.Flush(); } catch { /* ignore */ }
+                    journal.Dispose();
+                    journal = null;
+                }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                notes.Add($"Stage 1 shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
+                if (journal is not null)
+                {
+                    try { journal.Flush(); } catch { /* ignore */ }
+                    journal.Dispose();
+                    journal = null;
+                }
+
+                try
+                {
+                    preRollbackCleanup?.Invoke(fullVhdxPath);
+                }
+                catch
+                {
+                    // Best effort detach before rollback
+                }
+
+                if (File.Exists(journalPath))
+                {
+                    rollbackEntries = UndoJournal.Rollback(journalPath, fullVhdxPath);
+                    try { File.Delete(journalPath); } catch { /* best effort */ }
+                }
+
+                ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+
+                if (ex is OperationCanceledException oce)
+                {
+                    throw new OperationCanceledException(
+                        $"In-place ReFS shrink was cancelled during Stage 1 and automatically rolled back ({rollbackEntries} journal entries replayed).",
+                        oce,
+                        ct);
+                }
+
+                throw new InvalidOperationException(
+                    $"In-place ReFS shrink failed during Stage 1 and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
+                    ex);
+            }
         }
 
         // =========================================================================
-        // STAGE 2: Crash-safe host block compaction & tail truncation
-        //          (NO dead-tail UndoJournal backup; safe cancel keeps valid VHDX!)
+        // STAGE 2: Batched crash-safe host block compaction & tail truncation
+        //          (Naturally idempotent resumability; per-batch atomic BAT commit!)
         // =========================================================================
         ulong stage2BlocksMoved = 0;
         ulong stage2BytesMoved = 0;
         var stage2Cancelled = false;
 
-        if (options.CompactHostVhdxFile)
+        if (compactHostVhdxFile)
         {
-            // Ensure VHDX is cleanly dismounted and detached if Stage 1 mount validation briefly attached it
-            options.PreStage2Detach?.Invoke(fullVhdxPath);
+            preStage2Detach?.Invoke(fullVhdxPath);
+
+            var pauseRequestedBeforeStage2 = pauseToken.IsCancellationRequested
+                || (ct.IsCancellationRequested && preserveCheckpointOnCancel);
+
+            if (pauseRequestedBeforeStage2 && activeCheckpoint is not null)
+            {
+                throw new ShrinkPausedException(
+                    checkpointPath,
+                    activeCheckpoint,
+                    $"In-place ReFS shrink paused at Stage 2 entry ({activeCheckpoint.Stage2CompletedBlocksMoved:N0}/{activeCheckpoint.Stage2TotalBlocksToMove:N0} host blocks committed). Checkpoint saved to '{checkpointPath}'.",
+                    pauseToken.IsCancellationRequested ? pauseToken : ct);
+            }
 
             if (ct.IsCancellationRequested)
             {
                 stage2Cancelled = true;
+                ShrinkResumeCheckpoint.TryDelete(checkpointPath);
                 notes.Add("Stage 2 host compaction cancelled before start; Stage 1 shrunk VHDX remains 100% valid.");
             }
             else
             {
-                UndoJournal? miniBatJournal = null;
-                var batCommitCompleted = false;
-                try
+                var miniBatJournalPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
+                var effectiveBatchSize = stage2CompactionBatchSizeBlocks > 0 ? stage2CompactionBatchSizeBlocks : 32;
+                VhdxHostCompactionResult compRes;
+
+                using (var stage2Vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
                 {
-                    using var stage2Vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath);
-                    var compPlan = stage2Vhdx.PlanHostCompaction();
+                    if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2CompactingHost })
+                    {
+                        // Re-verify fingerprint under exclusive FileShare.None lock
+                        resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, stage2Vhdx);
+                    }
+
+                    var initialPlan = stage2Vhdx.PlanHostCompaction();
+                    var totalBlocksPlanned = stage2OverallTotalBlocks.HasValue
+                        ? Math.Max(stage2OverallTotalBlocks.Value, stage2PriorCompletedBlocks + (ulong)initialPlan.Moves.Count)
+                        : stage2PriorCompletedBlocks + (ulong)initialPlan.Moves.Count;
+                    var totalBytesPlanned = totalBlocksPlanned * stage2Vhdx.BlockSizeBytes;
 
                     progress?.Report(new ReFsInPlaceShrinkProgress(
                         ReFsInPlaceShrinkPhase.CompactingHostVhdx,
                         75,
                         stage1Result.ContainersRelocated,
                         stage1Result.ContainersRelocated,
-                        0,
-                        compPlan.TotalBytesToMove,
-                        compPlan.Moves.Count > 0
-                            ? $"Stage 2: Compacting {compPlan.Moves.Count:N0} host block(s) ({compPlan.TotalBytesToMove / OneMiB:N0} MiB) into unreferenced holes..."
+                        stage2PriorCompletedBlocks * stage2Vhdx.BlockSizeBytes,
+                        totalBytesPlanned,
+                        initialPlan.Moves.Count > 0
+                            ? $"Stage 2: Compacting {initialPlan.Moves.Count:N0} remaining host block(s) ({initialPlan.TotalBytesToMove / OneMiB:N0} MiB) in atomic batches of {effectiveBatchSize}..."
                             : "Stage 2: Trimming unreferenced host file tail...",
-                        HostBlocksMoved: 0,
-                        TotalHostBlocksToMove: (ulong)compPlan.Moves.Count));
+                        HostBlocksMoved: stage2PriorCompletedBlocks,
+                        TotalHostBlocksToMove: totalBlocksPlanned));
 
-                    if (!stage2Vhdx.LeaveBlocksAllocated
-                        && (compPlan.Moves.Count > 0 || compPlan.ProjectedHostFileSizeBytes < stage2Vhdx.HostFileSizeBytes))
-                    {
-                        // Phase 2A: Copy retained high host blocks into unreferenced free holes (100% crash-safe without journal)
-                        var (movedBlocks, movedBytes, copyCancelled) = stage2Vhdx.CopyHostBlocksForCompaction(
-                            compPlan.Moves,
-                            onBlockMovedProgress: (doneBlks, totalBlks, doneBytes, totalBytes) =>
-                            {
-                                var pct = totalBlks > 0
-                                    ? 75.0 + 19.0 * ((double)doneBlks / totalBlks)
-                                    : 94.0;
-                                progress?.Report(new ReFsInPlaceShrinkProgress(
-                                    ReFsInPlaceShrinkPhase.CompactingHostVhdx,
-                                    Math.Min(94.0, pct),
-                                    stage1Result.ContainersRelocated,
-                                    stage1Result.ContainersRelocated,
-                                    doneBytes,
-                                    totalBytes,
-                                    $"Stage 2: Compacted host block {doneBlks:N0}/{totalBlks:N0} ({doneBytes / OneMiB:N0}/{totalBytes / OneMiB:N0} MiB)",
-                                    HostBlocksMoved: doneBlks,
-                                    TotalHostBlocksToMove: totalBlks));
-                            },
-                            faultInjectionHook: options.FaultInjectionHook,
-                            cancellationToken: ct);
-
-                        if (copyCancelled)
+                    compRes = stage2Vhdx.CompactHostFileCrashSafe(
+                        miniBatJournalPath: miniBatJournalPath,
+                        batchSizeBlocks: effectiveBatchSize,
+                        priorCompletedBlocks: stage2PriorCompletedBlocks,
+                        overallTotalBlocks: totalBlocksPlanned,
+                        onBlockMovedProgress: (doneBlks, totalBlks, doneBytes, totalBytes) =>
                         {
-                            stage2Cancelled = true;
-                            notes.Add("Stage 2 host compaction cancelled during block copy; on-disk BAT untouched and Stage 1 shrunk VHDX remains 100% valid.");
-                        }
-                        else
+                            var pct = totalBlks > 0
+                                ? 75.0 + 19.0 * ((double)doneBlks / totalBlks)
+                                : 94.0;
+                            progress?.Report(new ReFsInPlaceShrinkProgress(
+                                ReFsInPlaceShrinkPhase.CompactingHostVhdx,
+                                Math.Min(94.0, pct),
+                                stage1Result.ContainersRelocated,
+                                stage1Result.ContainersRelocated,
+                                doneBytes,
+                                totalBytes,
+                                $"Stage 2: Compacted host block {doneBlks:N0}/{totalBlks:N0} ({doneBytes / OneMiB:N0}/{totalBytes / OneMiB:N0} MiB)",
+                                HostBlocksMoved: doneBlks,
+                                TotalHostBlocksToMove: totalBlks));
+                        },
+                        onBatchCommitted: batch =>
                         {
-                            if (compPlan.Moves.Count > 0)
-                            {
-                                // Flush ALL newly copied host blocks to physical disk BEFORE modifying BAT/Headers!
-                                stage2Vhdx.FlushStreamToDisk();
-                            }
+                            activeCheckpoint = BuildStage2Checkpoint(
+                                existing: activeCheckpoint,
+                                fullVhdxPath: fullVhdxPath,
+                                targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
+                                reclaimExcessMetadataPools: reclaimExcessMetadataPools,
+                                reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
+                                compactHostVhdxFile: compactHostVhdxFile,
+                                mountMetadata: mountMetadata,
+                                createdUtc: createdUtc,
+                                vhdx: stage2Vhdx,
+                                stage1Result: stage1Result,
+                                stage2TotalBlocks: batch.TotalBlocksToMove,
+                                stage2CompletedBlocks: batch.CumulativeBlocksMoved);
 
-                            if (ct.IsCancellationRequested)
-                            {
-                                stage2Cancelled = true;
-                                notes.Add("Stage 2 host compaction cancelled before BAT commit; on-disk BAT untouched and Stage 1 shrunk VHDX remains 100% valid.");
-                            }
-                            else
-                            {
-                                options.FaultInjectionHook?.Invoke("Stage2BeforeBatCommit");
-
-                                // Phase 2B: Atomic BAT + dual Header commit protected by tiny BAT-only UndoJournal (~16 MiB max)
-                                if (compPlan.Moves.Count > 0)
-                                {
-                                    miniBatJournal = UndoJournal.Create(journalPath, stage2Vhdx.HostFileSizeBytes, targetVhdxPath: fullVhdxPath);
-                                    stage2Vhdx.ApplyCompactionBatAndHeaders(
-                                        compPlan.Moves,
-                                        onBeforeRawFileOverwrite: (off, pre) => miniBatJournal.RecordPreImage(off, pre),
-                                        onWalBarrier: () => miniBatJournal.Flush());
-
-                                    options.FaultInjectionHook?.Invoke("Stage2BeforeMiniJournalCommit");
-
-                                    // Commit & delete mini BAT journal BEFORE SetLength so a post-truncate crash
-                                    // can NEVER replay an old BAT pointing into truncated tail space!
-                                    miniBatJournal.CommitAndDelete();
-                                    miniBatJournal = null;
-                                    batCommitCompleted = true;
-                                }
-
-                                options.FaultInjectionHook?.Invoke("Stage2BeforeTruncate");
-
-                                // Phase 2C: Truncate host file tail AFTER updated BAT+Headers are durable & mini-journal removed!
-                                var hostBeforeTrunc = stage2Vhdx.HostFileSizeBytes;
-                                if (compPlan.ProjectedHostFileSizeBytes < hostBeforeTrunc)
-                                {
-                                    stage2Vhdx.TruncateHostFileTail(compPlan.ProjectedHostFileSizeBytes);
-                                }
-
-                                stage2BlocksMoved = movedBlocks;
-                                stage2BytesMoved = movedBytes;
-                                notes.Add(
-                                    $"Stage 2 host compaction completed: host {originalHostSize:N0} -> {stage2Vhdx.HostFileSizeBytes:N0} B " +
-                                    $"(movedHostBlocks={stage2BlocksMoved:N0}, movedBytes={stage2BytesMoved:N0} B).");
-                            }
-                        }
-                    }
-                    else
-                    {
-                        notes.Add("Stage 2 host compaction skipped: VHDX host file is already compact.");
-                    }
+                            ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
+                        },
+                        faultInjectionHook: faultInjectionHook,
+                        cancellationToken: ct,
+                        pauseToken: pauseToken);
                 }
-                catch (Exception ex) when (miniBatJournal is not null && !batCommitCompleted)
-                {
-                    // stage2Vhdx is already disposed (FileShare.None released), so Rollback can safely restore old BAT + Headers!
-                    try { miniBatJournal.Flush(); } catch { /* ignore */ }
-                    miniBatJournal.Dispose();
-                    miniBatJournal = null;
 
-                    var miniReplayed = 0;
-                    if (File.Exists(journalPath))
+                stage2BlocksMoved = compRes.TotalBlocksMovedThisRun;
+                stage2BytesMoved = compRes.TotalBytesMovedThisRun;
+
+                if (compRes.PausedOrCancelled)
+                {
+                    var isGracefulPause = pauseToken.IsCancellationRequested
+                        || (ct.IsCancellationRequested && preserveCheckpointOnCancel);
+
+                    if (isGracefulPause && activeCheckpoint is not null)
                     {
-                        miniReplayed = UndoJournal.Rollback(journalPath, fullVhdxPath);
-                        try { File.Delete(journalPath); } catch { /* best effort */ }
+                        throw new ShrinkPausedException(
+                            checkpointPath,
+                            activeCheckpoint,
+                            $"In-place ReFS shrink paused during Stage 2 after committing {compRes.CumulativeBlocksMoved:N0}/{compRes.TotalPlannedBlocks:N0} host block(s). " +
+                            $"VHDX is 100% consistent and resumable via checkpoint '{checkpointPath}'.",
+                            pauseToken.IsCancellationRequested ? pauseToken : ct);
                     }
 
-                    throw new InvalidOperationException(
-                        $"Stage 2 BAT commit failed and rolled back {miniReplayed} mini-journal frame(s) to valid Stage 1 VHDX: {ex.Message}",
-                        ex);
+                    stage2Cancelled = true;
+                    ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+                    notes.Add(
+                        $"Stage 2 host compaction cancelled after {compRes.BatchesCommitted} committed batch(es) ({compRes.CumulativeBlocksMoved:N0}/{compRes.TotalPlannedBlocks:N0} block(s)); VHDX remains 100% valid.");
                 }
-                finally
+                else
                 {
-                    miniBatJournal?.Dispose();
+                    notes.Add(
+                        $"Stage 2 batched host compaction completed in {compRes.BatchesCommitted} batch(es): host {originalHostSize:N0} -> {compRes.HostFileSizeAfterBytes:N0} B " +
+                        $"(movedThisRun={stage2BlocksMoved:N0} block(s) / {stage2BytesMoved:N0} B, cumulative={compRes.CumulativeBlocksMoved:N0} block(s)).");
                 }
             }
 
@@ -1280,6 +1582,12 @@ public sealed class ReFsInPlaceShrinker
                         $"Post-Stage-2 ReFS lightweight verification failed (checksumFailures={verifySnap.TotalChecksumsFailed}, ctMatch={verifySnap.ContainerTablesMatch}).");
                 }
             }
+
+            // Stage 2 finished cleanly -> remove checkpoint file
+            if (!stage2Cancelled)
+            {
+                ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+            }
         }
 
         var finalHostSize = (ulong)new FileInfo(fullVhdxPath).Length;
@@ -1293,6 +1601,9 @@ public sealed class ReFsInPlaceShrinker
             Stage2HostBytesMoved = stage2BytesMoved,
             Stage1UndoJournalPeakBytes = stage1JournalPeakBytes,
             Stage2CompactionCancelled = stage2Cancelled,
+            ResumedFromCheckpoint = isResume,
+            SkippedAlreadyRelocatedContainers = skippedAlreadyRelocatedContainers,
+            Stage2ResumedFromCompletedBlocks = stage2PriorCompletedBlocks,
             Notes = notes
         };
 
@@ -1305,11 +1616,302 @@ public sealed class ReFsInPlaceShrinker
             stage2BytesMoved > 0 ? stage2BytesMoved : finalResult.DataBytesRelocated,
             stage2Cancelled
                 ? "In-place ReFS 3.14 Stage 1 completed (Stage 2 compaction cancelled safely; VHDX is valid)."
-                : "In-place ReFS 3.14 shrink and crash-safe host compaction completed and verified.",
-            HostBlocksMoved: stage2BlocksMoved,
-            TotalHostBlocksToMove: stage2BlocksMoved));
+                : isResume
+                    ? "Resumed in-place ReFS 3.14 shrink and batched host compaction completed and verified."
+                    : "In-place ReFS 3.14 shrink and crash-safe host compaction completed and verified.",
+            HostBlocksMoved: stage2PriorCompletedBlocks + stage2BlocksMoved,
+            TotalHostBlocksToMove: stage2PriorCompletedBlocks + stage2BlocksMoved));
 
         return finalResult;
+    }
+
+    private static string ResolveCheckpointPath(string fullVhdxPath, string fullJournalPath, string? explicitCheckpointPath)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitCheckpointPath))
+        {
+            return Path.GetFullPath(explicitCheckpointPath);
+        }
+
+        var journalDir = Path.GetDirectoryName(fullJournalPath);
+        return ShrinkResumeCheckpoint.GetDefaultPath(fullVhdxPath, journalDir);
+    }
+
+    private static string GetCompactUndoPath(string fullVhdxPath, string fullCheckpointPath)
+    {
+        var cpDir = Path.GetDirectoryName(fullCheckpointPath);
+        if (!string.IsNullOrEmpty(cpDir))
+        {
+            return Path.Combine(cpDir, Path.GetFileName(fullVhdxPath) + UndoJournal.CompactUndoExtension);
+        }
+        return fullVhdxPath + UndoJournal.CompactUndoExtension;
+    }
+
+    private static ShrinkResumeCheckpoint BuildStage2Checkpoint(
+        ShrinkResumeCheckpoint? existing,
+        string fullVhdxPath,
+        ulong targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        bool reclaimFreeLowRegionVhdxBlocks,
+        bool compactHostVhdxFile,
+        ShrinkResumeMountMetadata mountMetadata,
+        DateTimeOffset createdUtc,
+        VhdxRawDisk vhdx,
+        ReFsInPlaceShrinkResult stage1Result,
+        ulong stage2TotalBlocks,
+        ulong stage2CompletedBlocks)
+    {
+        var h = vhdx.ActiveHeader;
+        return new ShrinkResumeCheckpoint(
+            Version: ShrinkResumeCheckpoint.CurrentVersion,
+            VhdxPath: fullVhdxPath,
+            TargetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
+            ReclaimExcessMetadataPools: reclaimExcessMetadataPools,
+            ReclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
+            CompactHostVhdxFile: compactHostVhdxFile,
+            UndoJournalPath: string.Empty,
+            UndoJournalValidLengthBytes: 0,
+            Phase: ShrinkResumePhase.Stage2CompactingHost,
+            ExpectedSequenceNumber: h.SequenceNumber,
+            ExpectedFileWriteGuid: h.FileWriteGuid,
+            ExpectedDataWriteGuid: h.DataWriteGuid,
+            ExpectedHostFileLength: vhdx.HostFileSizeBytes,
+            RelocationPlan: existing?.RelocationPlan ?? Array.Empty<ReFsContainerRelocationPlan>(),
+            CompletedContainerCount: stage1Result.ContainersRelocated,
+            Stage2TotalBlocksToMove: stage2TotalBlocks,
+            Stage2CompletedBlocksMoved: stage2CompletedBlocks,
+            WasAlreadyAttached: mountMetadata.WasAlreadyAttached,
+            OriginalMountPaths: mountMetadata.OriginalMountPathsOrEmpty.ToList(),
+            WasAutoAttach: mountMetadata.WasAutoAttach,
+            WasTrustedDevDrive: mountMetadata.WasTrustedDevDrive,
+            OriginalVirtualDiskSizeBytes: existing?.OriginalVirtualDiskSizeBytes ?? stage1Result.OldVirtualDiskSizeBytes,
+            OriginalHostFileSizeBytes: existing?.OriginalHostFileSizeBytes ?? stage1Result.OldHostFileSizeBytes,
+            CreatedUtc: createdUtc,
+            UpdatedUtc: DateTimeOffset.UtcNow,
+            IsDevDrive: mountMetadata.IsDevDrive,
+            RestoreDriveLetter: mountMetadata.RestoreDriveLetter,
+            OldTotalContainers: stage1Result.OldTotalContainers,
+            NewTotalContainers: stage1Result.NewTotalContainers,
+            DataBytesRelocated: stage1Result.DataBytesRelocated,
+            ReclaimedEmptyContainerAllocBands: stage1Result.ReclaimedEmptyContainerAllocBands,
+            ReclaimedEmptySmallAllocBands: stage1Result.ReclaimedEmptySmallAllocBands,
+            ReclaimedMetadataPoolBytes: stage1Result.ReclaimedMetadataPoolBytes,
+            UnmappedLowRegionVhdxBlocks: stage1Result.UnmappedLowRegionVhdxBlocks,
+            LowRegionHostBytesReclaimed: stage1Result.LowRegionHostBytesReclaimed,
+            Stage1UndoJournalPeakBytes: stage1Result.Stage1UndoJournalPeakBytes,
+            PostShrinkChecksumsVerified: stage1Result.PostShrinkChecksumsVerified,
+            MountVerificationPassed: stage1Result.MountVerificationPassed);
+    }
+
+    private sealed class Stage1CheckpointCoordinator
+    {
+        private readonly string _checkpointPath;
+        private readonly VhdxRawDisk _vhdx;
+        private readonly JournaledVhdxDevice _journaled;
+        private readonly UndoJournal _journal;
+        private readonly ulong _targetVirtualDiskSizeBytes;
+        private readonly bool _reclaimExcessMetadataPools;
+        private readonly bool _reclaimFreeLowRegionVhdxBlocks;
+        private readonly bool _compactHostVhdxFile;
+        private readonly ShrinkResumeMountMetadata _mountMetadata;
+        private readonly ulong _originalVirtualDiskSizeBytes;
+        private readonly ulong _originalHostFileSizeBytes;
+        private readonly DateTimeOffset _createdUtc;
+        private readonly ShrinkResumeCheckpoint? _resumeCheckpoint;
+        private readonly int _checkpointIntervalOverride;
+        private readonly CancellationToken _pauseToken;
+        private readonly CancellationToken _cancellationToken;
+        private readonly bool _preserveCheckpointOnCancel;
+
+        private IReadOnlyList<ReFsContainerRelocationPlan> _relocationPlan = Array.Empty<ReFsContainerRelocationPlan>();
+        private int _checkpointInterval = 1;
+        private int _lastPersistedCompletedContainers = -1;
+
+        public ShrinkResumeCheckpoint? CurrentCheckpoint { get; private set; }
+        public int InitialCompletedContainers => _resumeCheckpoint?.CompletedContainerCount ?? 0;
+        public bool IsPauseRequested =>
+            _pauseToken.IsCancellationRequested || (_cancellationToken.IsCancellationRequested && _preserveCheckpointOnCancel);
+
+        public Stage1CheckpointCoordinator(
+            string checkpointPath,
+            VhdxRawDisk vhdx,
+            JournaledVhdxDevice journaled,
+            UndoJournal journal,
+            ulong targetVirtualDiskSizeBytes,
+            bool reclaimExcessMetadataPools,
+            bool reclaimFreeLowRegionVhdxBlocks,
+            bool compactHostVhdxFile,
+            ShrinkResumeMountMetadata mountMetadata,
+            ulong originalVirtualDiskSizeBytes,
+            ulong originalHostFileSizeBytes,
+            DateTimeOffset createdUtc,
+            ShrinkResumeCheckpoint? resumeCheckpoint,
+            int checkpointIntervalOverride,
+            CancellationToken pauseToken,
+            CancellationToken cancellationToken,
+            bool preserveCheckpointOnCancel)
+        {
+            _checkpointPath = checkpointPath;
+            _vhdx = vhdx;
+            _journaled = journaled;
+            _journal = journal;
+            _targetVirtualDiskSizeBytes = targetVirtualDiskSizeBytes;
+            _reclaimExcessMetadataPools = reclaimExcessMetadataPools;
+            _reclaimFreeLowRegionVhdxBlocks = reclaimFreeLowRegionVhdxBlocks;
+            _compactHostVhdxFile = compactHostVhdxFile;
+            _mountMetadata = mountMetadata;
+            _originalVirtualDiskSizeBytes = originalVirtualDiskSizeBytes;
+            _originalHostFileSizeBytes = originalHostFileSizeBytes;
+            _createdUtc = createdUtc;
+            _resumeCheckpoint = resumeCheckpoint;
+            _checkpointIntervalOverride = checkpointIntervalOverride;
+            _pauseToken = pauseToken;
+            _cancellationToken = cancellationToken;
+            _preserveCheckpointOnCancel = preserveCheckpointOnCancel;
+            CurrentCheckpoint = resumeCheckpoint;
+        }
+
+        public void InitializeOrValidatePlan(IReadOnlyList<ReFsContainerRelocationPlan> computedRelocations)
+        {
+            _relocationPlan = computedRelocations;
+            _checkpointInterval = _checkpointIntervalOverride > 0
+                ? _checkpointIntervalOverride
+                : (computedRelocations.Count < 32 ? 1 : 4);
+
+            if (_resumeCheckpoint is not null)
+            {
+                if (_resumeCheckpoint.CompletedContainerCount < 0
+                    || _resumeCheckpoint.CompletedContainerCount > computedRelocations.Count)
+                {
+                    throw new InvalidDataException(
+                        $"Checkpoint CompletedContainerCount ({_resumeCheckpoint.CompletedContainerCount}) is out of range for computed relocation plan ({computedRelocations.Count}).");
+                }
+
+                if (_resumeCheckpoint.RelocationPlan.Count != computedRelocations.Count)
+                {
+                    throw new InvalidDataException(
+                        $"Checkpoint RelocationPlan length ({_resumeCheckpoint.RelocationPlan.Count}) does not match current VHDX relocation plan ({computedRelocations.Count}).");
+                }
+
+                for (var i = 0; i < computedRelocations.Count; i++)
+                {
+                    if (_resumeCheckpoint.RelocationPlan[i] != computedRelocations[i])
+                    {
+                        throw new InvalidDataException(
+                            $"Checkpoint RelocationPlan entry [{i}] ({_resumeCheckpoint.RelocationPlan[i]}) diverges from computed plan ({computedRelocations[i]}).");
+                    }
+                }
+
+                _lastPersistedCompletedContainers = _resumeCheckpoint.CompletedContainerCount;
+                return;
+            }
+
+            // Persist initial checkpoint (CompletedContainerCount = 0) before relocating container #0
+            _journal.Flush();
+            PersistCheckpoint(ShrinkResumePhase.Stage1RelocatingContainers, completedCount: 0, flushVhdx: false);
+        }
+
+        public void CheckPauseOrCancelBeforeContainer(int completedCount)
+        {
+            if (IsPauseRequested)
+            {
+                PersistCheckpoint(ShrinkResumePhase.Stage1RelocatingContainers, completedCount, flushVhdx: completedCount != _lastPersistedCompletedContainers);
+                ThrowPaused(completedCount);
+            }
+            _cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        public void CheckPauseOrCancelDuringContainer(int completedCount)
+        {
+            if (IsPauseRequested)
+            {
+                // Flush the partially written destination bytes and latest header fingerprint while keeping completedCount unchanged,
+                // so the next resume verifies the fingerprint and cleanly re-copies this container from its untouched source band.
+                PersistCheckpoint(ShrinkResumePhase.Stage1RelocatingContainers, completedCount, flushVhdx: true);
+                ThrowPaused(completedCount);
+            }
+            _cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        public void OnContainerCompleted(int completedCount, Action<string>? faultInjectionHook)
+        {
+            var isBoundary = completedCount % _checkpointInterval == 0 || completedCount == _relocationPlan.Count;
+            var pausing = IsPauseRequested;
+
+            if (isBoundary || pausing)
+            {
+                PersistCheckpoint(ShrinkResumePhase.Stage1RelocatingContainers, completedCount, flushVhdx: true);
+                faultInjectionHook?.Invoke($"AfterContainerCheckpoint:{completedCount}");
+                faultInjectionHook?.Invoke("AfterContainerCheckpoint");
+            }
+
+            if (pausing)
+            {
+                ThrowPaused(completedCount);
+            }
+
+            _cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        public void TransitionToStage1CommittingMetadata(int completedCount, Action<string>? faultInjectionHook)
+        {
+            var needsFlush = completedCount != _lastPersistedCompletedContainers;
+            PersistCheckpoint(ShrinkResumePhase.Stage1CommittingMetadata, completedCount, flushVhdx: needsFlush);
+            faultInjectionHook?.Invoke("EnteredStage1CommittingMetadata");
+        }
+
+        private void PersistCheckpoint(ShrinkResumePhase phase, int completedCount, bool flushVhdx)
+        {
+            _journal.Flush();
+            if (flushVhdx)
+            {
+                _journaled.Flush();
+            }
+
+            var h = _vhdx.ActiveHeader;
+            var cp = new ShrinkResumeCheckpoint(
+                Version: ShrinkResumeCheckpoint.CurrentVersion,
+                VhdxPath: _vhdx.FilePath,
+                TargetVirtualDiskSizeBytes: _targetVirtualDiskSizeBytes,
+                ReclaimExcessMetadataPools: _reclaimExcessMetadataPools,
+                ReclaimFreeLowRegionVhdxBlocks: _reclaimFreeLowRegionVhdxBlocks,
+                CompactHostVhdxFile: _compactHostVhdxFile,
+                UndoJournalPath: _journal.JournalPath,
+                UndoJournalValidLengthBytes: _journal.CurrentValidLengthBytes,
+                Phase: phase,
+                ExpectedSequenceNumber: h.SequenceNumber,
+                ExpectedFileWriteGuid: h.FileWriteGuid,
+                ExpectedDataWriteGuid: h.DataWriteGuid,
+                ExpectedHostFileLength: _vhdx.HostFileSizeBytes,
+                RelocationPlan: _relocationPlan,
+                CompletedContainerCount: completedCount,
+                Stage2TotalBlocksToMove: 0,
+                Stage2CompletedBlocksMoved: 0,
+                WasAlreadyAttached: _mountMetadata.WasAlreadyAttached,
+                OriginalMountPaths: _mountMetadata.OriginalMountPathsOrEmpty.ToList(),
+                WasAutoAttach: _mountMetadata.WasAutoAttach,
+                WasTrustedDevDrive: _mountMetadata.WasTrustedDevDrive,
+                OriginalVirtualDiskSizeBytes: _originalVirtualDiskSizeBytes,
+                OriginalHostFileSizeBytes: _originalHostFileSizeBytes,
+                CreatedUtc: _createdUtc,
+                UpdatedUtc: DateTimeOffset.UtcNow,
+                IsDevDrive: _mountMetadata.IsDevDrive,
+                RestoreDriveLetter: _mountMetadata.RestoreDriveLetter);
+
+            ShrinkResumeCheckpoint.SaveAtomic(_checkpointPath, cp);
+            CurrentCheckpoint = cp;
+            _lastPersistedCompletedContainers = completedCount;
+        }
+
+        private void ThrowPaused(int completedCount)
+        {
+            var cp = CurrentCheckpoint ?? throw new InvalidOperationException("Checkpoint not initialized.");
+            var token = _pauseToken.IsCancellationRequested ? _pauseToken : _cancellationToken;
+            throw new ShrinkPausedException(
+                _checkpointPath,
+                cp,
+                $"In-place ReFS shrink paused during Stage 1 container relocation ({completedCount}/{_relocationPlan.Count} container(s) saved). Resume from checkpoint '{_checkpointPath}'.",
+                token);
+        }
     }
 
     /// <summary>
@@ -1342,10 +1944,14 @@ public sealed class ReFsInPlaceShrinker
         List<string>? externalNotes,
         IProgress<ReFsInPlaceShrinkProgress>? progress,
         double progressScaleMaxForReloc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Stage1CheckpointCoordinator? checkpointCoordinator = null)
     {
         var notes = externalNotes ?? [];
-        cancellationToken.ThrowIfCancellationRequested();
+        if (checkpointCoordinator is null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
 
         var plan = PlanOnDevice(device, targetVirtualDiskSizeBytes, reclaimExcessMetadataPools, allowLiveMountedSampling: false);
         if (!plan.CanProceed)
@@ -1373,6 +1979,8 @@ public sealed class ReFsInPlaceShrinker
             throw new InvalidOperationException(string.Join(" | ", planErrors));
         }
 
+        checkpointCoordinator?.InitializeOrValidatePlan(computed.Relocations);
+
         var ctMapBefore = snap.ContainerTable7.ToDictionary(c => c.ContainerId);
         var volumeSig = BinaryPrimitives.ReadUInt32LittleEndian(snap.PrimarySuperblock.RawBytes.AsSpan(0x0C, 4));
         var newVClock = snap.ActiveCheckpoint.VirtualClock + 2;
@@ -1382,29 +1990,55 @@ public sealed class ReFsInPlaceShrinker
         // ------------------------------------------------------------------
         // STEP 1: Copy physical container payloads for all relocated containers
         //         using 16 MiB sequential buffer + 1 WAL barrier per 64 MiB container
+        //         with periodic checkpointing and seamless resume skip
         // ------------------------------------------------------------------
         var copyBuf = new byte[ContainerCopyBufferBytes]; // 16 MiB sequential copy buffer
-        ulong bytesCopied = 0;
         var totalRelocCount = computed.Relocations.Count;
         var totalExpectedBytes = computed.TotalRelocationDataBytes;
-        var relocatedIdx = 0;
+        var startContainerIndex = checkpointCoordinator?.InitialCompletedContainers ?? 0;
+        var bandBytesConst = cpc * ClusterSize4K;
+
+        ulong bytesCopied = 0;
+        for (var preIdx = 0; preIdx < startContainerIndex && preIdx < totalRelocCount; preIdx++)
+        {
+            if (computed.Relocations[preIdx].AllocatedClusters > 0)
+            {
+                bytesCopied += bandBytesConst;
+            }
+        }
+
+        var relocatedIdx = startContainerIndex;
         var relocStartPct = progressScaleMaxForReloc < 60.0 ? 8.0 : 15.0;
         var relocSpanPct = progressScaleMaxForReloc - relocStartPct;
+        var initialPct = totalExpectedBytes > 0
+            ? relocStartPct + relocSpanPct * ((double)bytesCopied / totalExpectedBytes)
+            : relocStartPct + relocSpanPct * ((double)relocatedIdx / Math.Max(1, totalRelocCount));
 
         progress?.Report(new ReFsInPlaceShrinkProgress(
             ReFsInPlaceShrinkPhase.RelocatingContainers,
-            relocStartPct,
-            0,
+            Math.Min(progressScaleMaxForReloc, initialPct),
+            relocatedIdx,
             totalRelocCount,
-            0,
+            bytesCopied,
             totalExpectedBytes,
             totalRelocCount > 0
-                ? $"Stage 1: Relocating {totalRelocCount} high-band container(s) ({totalExpectedBytes / OneMiB:N0} MiB span)..."
+                ? startContainerIndex > 0
+                    ? $"Stage 1 (Resume): Skipping {startContainerIndex}/{totalRelocCount} already-relocated container(s), resuming remaining {totalRelocCount - startContainerIndex}..."
+                    : $"Stage 1: Relocating {totalRelocCount} high-band container(s) ({totalExpectedBytes / OneMiB:N0} MiB span)..."
                 : "Stage 1: No high-band containers require physical relocation."));
 
-        foreach (var reloc in computed.Relocations)
+        for (var i = startContainerIndex; i < totalRelocCount; i++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (checkpointCoordinator is not null)
+            {
+                checkpointCoordinator.CheckPauseOrCancelBeforeContainer(relocatedIdx);
+            }
+            else
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var reloc = computed.Relocations[i];
             if (reloc.AllocatedClusters > 0)
             {
                 var srcVolOff = reloc.SourceBand * cpc * ClusterSize4K;
@@ -1416,7 +2050,15 @@ public sealed class ReFsInPlaceShrinker
 
                 for (ulong off = 0; off < totalBandBytes; off += (ulong)copyBuf.Length)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    if (checkpointCoordinator is not null)
+                    {
+                        checkpointCoordinator.CheckPauseOrCancelDuringContainer(relocatedIdx);
+                    }
+                    else
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
                     var len = (int)Math.Min((ulong)copyBuf.Length, totalBandBytes - off);
                     var slice = copyBuf.AsSpan(0, len);
                     device.Read(partOff + srcVolOff + off, slice);
@@ -1443,11 +2085,25 @@ public sealed class ReFsInPlaceShrinker
                 bytesCopied,
                 totalExpectedBytes,
                 $"Stage 1: Relocated container 0x{reloc.ContainerId:X} (Band {reloc.SourceBand} -> {reloc.DestinationBand}) [{relocatedIdx}/{totalRelocCount}]"));
+
+            checkpointCoordinator?.OnContainerCompleted(relocatedIdx, faultInjectionHook);
         }
-        notes.Add($"Relocated {computed.Relocations.Count} container(s) ({bytesCopied:N0} bytes copied).");
+
+        notes.Add(startContainerIndex > 0
+            ? $"Relocated remaining {totalRelocCount - startContainerIndex} container(s) (skipped {startContainerIndex} already completed; total {bytesCopied:N0} bytes)."
+            : $"Relocated {computed.Relocations.Count} container(s) ({bytesCopied:N0} bytes copied).");
         faultInjectionHook?.Invoke("AfterContainerRelocation");
 
-        cancellationToken.ThrowIfCancellationRequested();
+        // Enter Stage 1B atomic metadata commit barrier: refuse half-written resume past this point (must rollback via UndoJournal)
+        if (checkpointCoordinator is not null)
+        {
+            checkpointCoordinator.TransitionToStage1CommittingMetadata(relocatedIdx, faultInjectionHook);
+        }
+        else
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
         progress?.Report(new ReFsInPlaceShrinkProgress(
             ReFsInPlaceShrinkPhase.RebuildingMetadata,
             progressScaleMaxForReloc < 60.0 ? 56.0 : 74.0,

@@ -47,7 +47,15 @@ public sealed record BridgeShrinkPayload(
     string? StagingDirectory = null,
     bool UseElevatedWorker = false,
     bool ReclaimExcessMetadataPools = true,
-    bool ReclaimFreeLowRegionVhdxBlocks = true);
+    bool ReclaimFreeLowRegionVhdxBlocks = true,
+    bool PreserveCheckpointOnCancel = false);
+
+public sealed record BridgeResumePayload(
+    string CheckpointOrVhdxPath,
+    bool RestoreDriveLetter = true,
+    string? StagingDirectory = null,
+    bool UseElevatedWorker = false,
+    bool PreserveCheckpointOnCancel = false);
 
 public sealed record BridgeRecoverScanPayload(
     string Path,
@@ -62,6 +70,8 @@ public sealed record BridgeRecoverApplyPayload(
     bool Elevated = false);
 
 public sealed record BridgeCancelPayload(string TargetRequestId);
+
+public sealed record BridgePausePayload(string TargetRequestId);
 
 public sealed record BridgePickPayload(string? InitialDirectory = null);
 

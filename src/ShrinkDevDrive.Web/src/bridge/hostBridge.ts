@@ -15,6 +15,7 @@ export interface IHostBridge {
   readonly isWebViewHost: boolean;
   invoke<TResult>(action: string, payload?: unknown, callbacks?: InvokeCallbacks): Promise<TResult>;
   cancel(targetRequestId: string): Promise<void>;
+  pause(targetRequestId: string): Promise<void>;
   onHostEvent(listener: (event: HostEvent) => void): () => void;
 }
 
@@ -51,11 +52,13 @@ export function createBridgeError(
   exitCode: number,
   errorCode: string,
   occupyingProcesses?: OccupyingProcessInfo[],
+  data?: unknown,
 ): BridgeError {
   const err = new Error(message) as BridgeError;
   err.exitCode = exitCode;
   err.errorCode = errorCode;
   err.occupyingProcesses = occupyingProcesses;
+  err.data = data;
   return err;
 }
 
@@ -130,6 +133,7 @@ export class WebView2HostBridge implements IHostBridge {
             msg.exitCode ?? 1,
             msg.errorCode ?? 'EXECUTION_FAILED',
             msg.occupyingProcesses,
+            msg.data,
           ),
         );
       }
@@ -158,6 +162,10 @@ export class WebView2HostBridge implements IHostBridge {
     await this.invoke('cancel', { targetRequestId });
   }
 
+  public async pause(targetRequestId: string): Promise<void> {
+    await this.invoke('pause', { targetRequestId });
+  }
+
   public onHostEvent(listener: (event: HostEvent) => void): () => void {
     this.hostListeners.add(listener);
     return () => {
@@ -180,6 +188,10 @@ class BrowserStandaloneFallbackBridge implements IHostBridge {
   }
 
   public async cancel(): Promise<void> {
+    return;
+  }
+
+  public async pause(): Promise<void> {
     return;
   }
 

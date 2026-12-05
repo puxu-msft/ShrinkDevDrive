@@ -272,6 +272,9 @@ export interface InPlaceShrinkResultSummary {
   stage2HostBytesMoved?: number;
   stage1UndoJournalPeakBytes?: number;
   stage2CompactionCancelled?: boolean;
+  resumedFromCheckpoint?: boolean;
+  skippedAlreadyRelocatedContainers?: number;
+  stage2ResumedFromCompletedBlocks?: number;
 }
 
 export interface ShrinkWorkflowResult {
@@ -305,6 +308,50 @@ export interface ShrinkWorkflowResult {
   inPlaceResult?: InPlaceShrinkResultSummary | null;
   totalDuration: string;
   notes: string[];
+}
+
+export type ShrinkResumePhase =
+  | 'stage1RelocatingContainers'
+  | 'stage1CommittingMetadata'
+  | 'stage2CompactingHost';
+
+export interface DiscoveredResumeCheckpoint {
+  checkpointPath: string;
+  vhdxPath: string;
+  phase: ShrinkResumePhase;
+  targetVirtualDiskSizeBytes: number;
+  originalVirtualDiskSizeBytes: number;
+  originalHostFileSizeBytes: number;
+  completedSteps: number;
+  totalSteps: number;
+  completedContainers: number;
+  totalContainers: number;
+  stage2CompletedBlocks: number;
+  stage2TotalBlocks: number;
+  undoJournalPath?: string | null;
+  targetExists: boolean;
+  targetIsAttached: boolean;
+  fingerprintMatches: boolean;
+  undoJournalIntact: boolean;
+  canResume: boolean;
+  canRollback: boolean;
+  wasAlreadyAttached: boolean;
+  originalMountPaths: string[];
+  createdUtc: string;
+  updatedUtc: string;
+  diagnosticMessage: string;
+  recommendedAction: string;
+}
+
+export interface PausedSummaryPayload {
+  checkpointPath: string;
+  vhdxPath: string;
+  phase: ShrinkResumePhase;
+  completedContainers: number;
+  totalContainers: number;
+  stage2CompletedBlocks: number;
+  stage2TotalBlocks: number;
+  message: string;
 }
 
 export interface DiscoveredUndoJournal {
@@ -355,6 +402,7 @@ export interface RecoveryScanResult {
   scannedPath: string;
   journals: DiscoveredJournal[];
   undoJournals?: DiscoveredUndoJournal[];
+  resumeCheckpoints?: DiscoveredResumeCheckpoint[];
   orphanStagingFiles: OrphanStagingFile[];
   backupFiles: RetainedBackupFile[];
 }
@@ -363,6 +411,7 @@ export interface RecoveryActionResult {
   rolledBackJournals: string[];
   rolledBackUndoJournals?: string[];
   cleanedUndoJournals?: string[];
+  cleanedResumeCheckpoints?: string[];
   cleanedStagingFiles: string[];
   notes: string[];
 }
@@ -390,6 +439,7 @@ export interface BridgeError extends Error {
   exitCode: number;
   errorCode: string;
   occupyingProcesses?: OccupyingProcessInfo[];
+  data?: unknown;
 }
 
 export interface InvokeCallbacks {
