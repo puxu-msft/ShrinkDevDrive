@@ -299,6 +299,350 @@ public sealed class InPlaceParserUnitTests
         Assert.Equal(301UL, readCids[^1]);
     }
 
+    [Fact]
+    public void LowRegionBatUnmap_GeometryBoundaryProof_NeverTouchesActiveNeighborsMbrGptBand0OrTail()
+    {
+        const ulong miB = 1024UL * 1024UL;
+        const ulong partOff = 16 * miB;
+        const ulong bandBytes = 64 * miB;
+        const uint blockSize = (uint)(32 * miB);
+        const ulong targetVirtualSize = 2UL * 1024 * miB; // 2 GiB -> 64 payload blocks
+        const ulong targetContainers = 31; // Bands 0..30 => [16 MiB .. 2000 MiB)
+
+        // All 64 low payload blocks start FullyPresent
+        static VhdxBatPayloadState AllPresent(ulong _) => VhdxBatPayloadState.FullyPresent;
+
+        // Case 1: Single isolated free Band 5 ([336..400) MiB) between active Band 4 and active Band 6.
+        //   Block 10 [320..352) spans Band 4 & 5 -> MUST NOT unmap
+        //   Block 11 [352..384) lies strictly inside Band 5 -> MUST unmap
+        //   Block 12 [384..416) spans Band 5 & 6 -> MUST NOT unmap
+        var singleFree = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, blockSize, targetVirtualSize,
+            new HashSet<ulong> { 5 }, AllPresent);
+        Assert.Equal([11UL], singleFree);
+
+        // Case 2: Two adjacent free Bands 5 & 6 ([336..464) MiB) between active Band 4 and active Band 7.
+        //   Must unmap Block 11 [352..384), boundary Block 12 [384..416), and Block 13 [416..448) (96 MiB total),
+        //   while NEVER unmapping Block 10 (Band 4|5) or Block 14 (Band 6|7)!
+        var adjacentFree = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, blockSize, targetVirtualSize,
+            new HashSet<ulong> { 5, 6 }, AllPresent);
+        Assert.Equal([11UL, 12UL, 13UL], adjacentFree);
+
+        // Case 3: Defensive guard — even if caller includes Band 0 (VBR/SUPB/boot) and tail band 30 (Backup SUPB/VBR),
+        //   MBR/GPT Block 0 [0..32), Band 0 Block 1 [32..64), Band 0|1 boundary Block 2 [64..96),
+        //   Band 29|30 boundary Block 60 [1920..1952), tail Band 30 Block 61 [1952..1984), and unmapped tail/BackupGPT
+        //   Blocks 62 & 63 MUST NEVER be unmapped!
+        var allBandsClaimedFree = Enumerable.Range(0, (int)targetContainers).Select(i => (ulong)i).ToHashSet();
+        var safeBlocks = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, blockSize, targetVirtualSize,
+            allBandsClaimedFree, AllPresent);
+
+        Assert.DoesNotContain(0UL, safeBlocks);
+        Assert.DoesNotContain(1UL, safeBlocks);
+        Assert.DoesNotContain(2UL, safeBlocks);
+        Assert.DoesNotContain(60UL, safeBlocks);
+        Assert.DoesNotContain(61UL, safeBlocks);
+        Assert.DoesNotContain(62UL, safeBlocks);
+        Assert.DoesNotContain(63UL, safeBlocks);
+        // Bands 1..29 occupy [80 MiB .. 1936 MiB). Fully contained 32 MiB blocks are Blocks 3 [96..128) .. 59 [1888..1920) = 57 blocks (= 2*29 - 1).
+        Assert.Equal(57, safeBlocks.Count);
+        Assert.Equal(3UL, safeBlocks[0]);
+        Assert.Equal(59UL, safeBlocks[^1]);
+
+        // Case 4: Non-standard geometry — 128 MiB VHDX block size (larger than 1 ReFS band!) with partOff = 16 MiB.
+        //   Block 1 [128..256) MiB covers offsets [112..240) inside partition => Bands 1, 2, 3.
+        //   Only unmapped when ALL THREE Bands 1, 2, 3 are provably free!
+        var block128MissingBand2 = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, (uint)(128 * miB), targetVirtualSize,
+            new HashSet<ulong> { 1, 3 }, AllPresent);
+        Assert.Empty(block128MissingBand2);
+
+        var block128AllThree = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, (uint)(128 * miB), targetVirtualSize,
+            new HashSet<ulong> { 1, 2, 3 }, AllPresent);
+        Assert.Equal([1UL], block128AllThree);
+
+        // Case 5: NotPresent blocks are never emitted for unmap (already zero on host)
+        var onlyBlock11Present = ReFsInPlaceShrinker.FindUnmappableLowRegionVhdxBlocks(
+            partOff, targetContainers, bandBytes, blockSize, targetVirtualSize,
+            new HashSet<ulong> { 5, 6 }, blk => blk == 11 ? VhdxBatPayloadState.FullyPresent : VhdxBatPayloadState.NotPresent);
+        Assert.Equal([11UL], onlyBlock11Present);
+    }
+
+    [Fact]
+    public void SelectCompactLowDestinationBands_MaximizesContiguousFreeRunsAndPacksFrontContiguously()
+    {
+        // Free runs: [10..29] (len 20), [40..41] (len 2), [50] (len 1), [100..200] (len 101)
+        var freeBands = new List<ulong>();
+        for (ulong b = 10; b <= 29; b++) freeBands.Add(b);
+        freeBands.Add(40); freeBands.Add(41);
+        freeBands.Add(50);
+        for (ulong b = 100; b <= 200; b++) freeBands.Add(b);
+
+        // Need 6 destination bands:
+        //   Step A consumes shortest complete runs: [50] (len 1), [40, 41] (len 2) => 3 bands
+        //   Step B packs remaining 3 bands contiguously at front of earliest remaining run [10..29] => 10, 11, 12
+        //   Surviving free runs: [13..29] (17) and [100..200] (101) -> ONLY 2 runs instead of 4 (saves +64 MiB boundary blocks!)
+        var ordered = ReFsInPlaceShrinker.SelectCompactLowDestinationBands(freeBands, neededCount: 6);
+        var chosen = ordered.Take(6).ToList();
+        Assert.Equal([50UL, 40UL, 41UL, 10UL, 11UL, 12UL], chosen);
+
+        // Single huge free run [50..200], need 5: must fill contiguously [50, 51, 52, 53, 54], leaving [55..200] unbroken!
+        var singleRun = Enumerable.Range(50, 151).Select(i => (ulong)i).ToList();
+        var orderedSingle = ReFsInPlaceShrinker.SelectCompactLowDestinationBands(singleRun, neededCount: 5);
+        Assert.Equal([50UL, 51UL, 52UL, 53UL, 54UL], orderedSingle.Take(5).ToList());
+    }
+
+    [Fact]
+    public void TwoStageVhdxShrink_Stage1JournalExcludesDeadTail_AndStage2CompactionIsCrashAndCancelSafe()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-TwoStageUnit-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            const ulong miB = 1024UL * 1024UL;
+            const ulong giB = 1024UL * miB;
+            var vhdxPath = Path.Combine(tempDir, "twostage-4g.vhdx");
+            var journalPath = vhdxPath + UndoJournal.DefaultFileExtension;
+
+            var svc = new VirtualDiskService();
+            svc.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 4 * giB, Dynamic: true));
+
+            // Write:
+            //   - Retained low blocks at payload blocks 0, 1, 10, 11 (4 x 32 MiB = 128 MiB)
+            //   - Provably-free low blocks at payload blocks 3, 4, 5, 6 (4 x 32 MiB = 128 MiB)
+            //   - High dead-tail blocks (>= 2 GiB, payload blocks 64..71 = 8 x 32 MiB = 256 MiB)
+            var retainedPatterns = new Dictionary<ulong, byte[]>();
+            var rng = new Random(20261206);
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                var blkSize = (ulong)rw.BlockSizeBytes;
+                Assert.Equal(32 * miB, blkSize);
+
+                foreach (var lowFreeBlk in new ulong[] { 3, 4, 5, 6 })
+                {
+                    var noise = new byte[4096];
+                    rng.NextBytes(noise);
+                    rw.Write(lowFreeBlk * blkSize, noise);
+                }
+
+                foreach (var highBlk in new ulong[] { 64, 65, 66, 67, 68, 69, 70, 71 })
+                {
+                    var dead = new byte[4096];
+                    rng.NextBytes(dead);
+                    rw.Write(highBlk * blkSize, dead);
+                }
+
+                // Put retained blocks at BOTH low host offsets (blk 0, 1) AND high host offsets (blk 10, 11 after high dead blocks!)
+                // so Stage 2 genuinely has to copy retained blocks into freed holes!
+                foreach (var keepBlk in new ulong[] { 0, 1, 10, 11 })
+                {
+                    var pat = new byte[4096];
+                    rng.NextBytes(pat);
+                    retainedPatterns[keepBlk] = pat;
+                    rw.Write(keepBlk * blkSize + 4096, pat);
+                }
+                rw.Flush();
+            }
+
+            var hostBefore = (ulong)new FileInfo(vhdxPath).Length;
+            Assert.True(hostBefore >= 512 * miB, $"Expected >= 512 MiB host file before shrink, got {hostBefore:N0}.");
+            var shaBefore = ComputeSha256(vhdxPath);
+
+            // 1. Stage 1 logical shrink + low-region BAT unmap (NO host compaction, NO SetLength)
+            //    Verify Stage 1 UndoJournal is TINY (only BAT + VDS + Headers, ZERO dead-tail backup!)
+            //    AND verify Stage 1 UndoJournal rolls back to 100% byte-identical original SHA-256!
+            ulong stage1JournalSize;
+            using (var journal = UndoJournal.Create(journalPath, hostBefore, targetVhdxPath: vhdxPath))
+            {
+                using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+                {
+                    var s1 = rw.CommitLogicalShrinkWithoutCompaction(
+                        newVirtualDiskSizeBytes: 2 * giB,
+                        lowPayloadBlocksToUnmap: new ulong[] { 3, 4, 5, 6 },
+                        onBeforeRawFileOverwrite: (off, pre) => journal.RecordPreImage(off, pre),
+                        onWalBarrier: () => journal.Flush());
+
+                    Assert.Equal(8UL, s1.FreedHighBatBlocks);
+                    Assert.Equal(4UL, s1.UnmappedLowBatBlocks);
+                    Assert.Equal(hostBefore, s1.HostFileSizeBytes); // Stage 1 does NOT truncate tail
+                }
+                stage1JournalSize = journal.CurrentJournalSizeBytes;
+                Assert.True(stage1JournalSize < 4 * miB,
+                    $"Stage 1 UndoJournal should NOT back up 384 MiB dead tail/free blocks; actual size={stage1JournalSize:N0} B.");
+            }
+
+            // Roll back Stage 1 and assert byte-for-byte identical original SHA-256!
+            var replayed = UndoJournal.Rollback(journalPath, vhdxPath);
+            Assert.True(replayed > 0);
+            File.Delete(journalPath);
+            Assert.Equal((long)hostBefore, new FileInfo(vhdxPath).Length);
+            Assert.Equal(shaBefore, ComputeSha256(vhdxPath));
+
+            // 2. Re-apply Stage 1 and commit it (deleting Stage 1 UndoJournal)
+            using (var journal = UndoJournal.Create(journalPath, hostBefore, targetVhdxPath: vhdxPath))
+            {
+                using var rw = VhdxRawDisk.OpenReadWrite(vhdxPath);
+                rw.CommitLogicalShrinkWithoutCompaction(
+                    2 * giB,
+                    lowPayloadBlocksToUnmap: new ulong[] { 3, 4, 5, 6 },
+                    onBeforeRawFileOverwrite: (off, pre) => journal.RecordPreImage(off, pre),
+                    onWalBarrier: () => journal.Flush());
+                journal.CommitAndDelete();
+            }
+            Assert.False(File.Exists(journalPath));
+
+            // 3. Stage 2 fault injection during block copy AND before BAT commit:
+            //    on-disk BAT must remain untouched and all retained data 100% readable!
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                var plan = rw.PlanHostCompaction();
+                Assert.True(plan.Moves.Count >= 2, $"Expected >= 2 host blocks to move in Stage 2, got {plan.Moves.Count}.");
+
+                // 3a. Simulated crash mid-copy
+                Assert.Throws<IOException>(() => rw.CopyHostBlocksForCompaction(
+                    plan.Moves,
+                    onBlockMovedProgress: null,
+                    faultInjectionHook: stage => { if (stage == "Stage2DuringBlockCopy") throw new IOException("Simulated Stage 2 copy crash"); }));
+
+                // 3b. Simulated cancellation mid-copy
+                using var cts = new CancellationTokenSource();
+                var (_, _, cancelled) = rw.CopyHostBlocksForCompaction(
+                    plan.Moves,
+                    onBlockMovedProgress: (_, _, _, _) => cts.Cancel(),
+                    faultInjectionHook: null,
+                    cancellationToken: cts.Token);
+                Assert.True(cancelled);
+            }
+            AssertAllRetainedBlocksIntact(vhdxPath, retainedPatterns);
+
+            // 3c. Simulated fault during Stage 2 mini-journal BAT commit -> rollback mini-journal preserves valid Stage 1 VHDX!
+            using (var miniJournal = UndoJournal.Create(journalPath, hostBefore, targetVhdxPath: vhdxPath))
+            {
+                using var rw = VhdxRawDisk.OpenReadWrite(vhdxPath);
+                var plan = rw.PlanHostCompaction();
+                rw.CopyHostBlocksForCompaction(plan.Moves, null, null);
+                rw.FlushStreamToDisk();
+                rw.ApplyCompactionBatAndHeaders(
+                    plan.Moves,
+                    onBeforeRawFileOverwrite: (off, pre) => miniJournal.RecordPreImage(off, pre),
+                    onWalBarrier: () => miniJournal.Flush());
+                // Simulate crash BEFORE miniJournal.CommitAndDelete() and BEFORE TruncateHostFileTail
+            }
+            Assert.True(UndoJournal.Rollback(journalPath, vhdxPath) > 0);
+            File.Delete(journalPath);
+            AssertAllRetainedBlocksIntact(vhdxPath, retainedPatterns);
+
+            // 4. Full Stage 2 compaction completion -> host file shrinks from >=512 MiB to ~128 MiB + overhead!
+            using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                var plan = rw.PlanHostCompaction();
+                var (moved, bytesMoved, cancelled) = rw.CopyHostBlocksForCompaction(plan.Moves, null, null);
+                Assert.False(cancelled);
+                Assert.Equal((ulong)plan.Moves.Count, moved);
+                Assert.Equal(plan.TotalBytesToMove, bytesMoved);
+                rw.FlushStreamToDisk();
+
+                using (var miniJournal = UndoJournal.Create(journalPath, rw.HostFileSizeBytes, targetVhdxPath: vhdxPath))
+                {
+                    rw.ApplyCompactionBatAndHeaders(
+                        plan.Moves,
+                        onBeforeRawFileOverwrite: (off, pre) => miniJournal.RecordPreImage(off, pre),
+                        onWalBarrier: () => miniJournal.Flush());
+                    miniJournal.CommitAndDelete();
+                }
+
+                rw.TruncateHostFileTail(plan.ProjectedHostFileSizeBytes);
+            }
+
+            var hostAfter = (ulong)new FileInfo(vhdxPath).Length;
+            Assert.True(hostAfter <= 160 * miB,
+                $"Expected compacted host file <= 160 MiB (4 retained 32 MiB blocks + VHDX overhead), got {hostAfter:N0} B.");
+            Assert.True(hostBefore - hostAfter >= 352 * miB,
+                $"Expected >= 352 MiB total reclaimed (256 MiB high + 128 MiB low), got {hostBefore - hostAfter:N0} B.");
+            AssertAllRetainedBlocksIntact(vhdxPath, retainedPatterns);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+        }
+
+        static void AssertAllRetainedBlocksIntact(string path, Dictionary<ulong, byte[]> expected)
+        {
+            using var ro = VhdxRawDisk.OpenReadOnly(path);
+            var blkSize = (ulong)ro.BlockSizeBytes;
+            foreach (var (blk, pat) in expected)
+            {
+                var actual = new byte[pat.Length];
+                ro.Read(blk * blkSize + 4096, actual);
+                Assert.Equal(pat, actual);
+            }
+            // Verify unmapped low blocks read as pure zero
+            var zeroCheck = new byte[4096];
+            ro.Read(3 * blkSize, zeroCheck);
+            Assert.All(zeroCheck, b => Assert.Equal((byte)0, b));
+        }
+
+        static string ComputeSha256(string path)
+        {
+            using var fs = File.OpenRead(path);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs));
+        }
+    }
+
+    [Fact]
+    public void HostCompactionPlan_ProtectsMidFileRelocatedBatRegion_LikeExpanded64TiBVhdx()
+    {
+        // Mirrors real Windows vhdmp.sys expanded VHDX layout (e.g. D:\DD.vhdx):
+        //   [0..1 MiB) Header, [1..2 MiB) Log, [2..3 MiB) Metadata,
+        //   payload blocks at 4 MiB .. 200 MiB,
+        //   relocated BAT region MID-FILE at [200 MiB .. 217 MiB),
+        //   more payload blocks after 217 MiB!
+        const ulong miB = 1024UL * 1024UL;
+        const uint blockSize = (uint)(32 * miB);
+
+        var sysRegions = new (ulong Start, ulong End)[]
+        {
+            (0UL, 1 * miB),
+            (1 * miB, 2 * miB),
+            (2 * miB, 3 * miB),
+            (200 * miB, 217 * miB), // Mid-file relocated BAT region!
+        };
+
+        // Retained blocks:
+        //   blk 0 at 4 MiB ([4..36)), hole at [36..68), [68..100), [100..132), [132..164), [164..196) (5 holes before BAT!)
+        //   blk 1 at 217 MiB ([217..249)), hole at [249..281)
+        //   blk 2 at 313 MiB ([313..345)), blk 3 at 345 MiB ([345..377))
+        var retained = new (ulong PayloadBlockIndex, int BatEntryIndex, ulong HostOffset)[]
+        {
+            (0, 0, 4 * miB),
+            (1, 1, 217 * miB),
+            (2, 2, 313 * miB),
+            (3, 3, 345 * miB),
+        };
+
+        var plan = VhdxRawDisk.ComputeHostCompactionPlan(sysRegions, 400 * miB, blockSize, retained);
+
+        // Highest 3 blocks (345, 313, 217) should move into holes BELOW the mid-file BAT (36, 68, 100)!
+        Assert.Equal(3, plan.Moves.Count);
+        Assert.Equal(3UL * blockSize, plan.TotalBytesToMove);
+        // Every destination MUST NOT overlap [200..217) BAT or any other system region or retained block!
+        foreach (var m in plan.Moves)
+        {
+            var dStart = m.DestinationHostOffset;
+            var dEnd = dStart + blockSize;
+            foreach (var (sStart, sEnd) in sysRegions)
+            {
+                Assert.False(dStart < sEnd && sStart < dEnd,
+                    $"Move destination [0x{dStart:X}..0x{dEnd:X}) overlapped system region [0x{sStart:X}..0x{sEnd:X})!");
+            }
+            Assert.True(dStart < m.SourceHostOffset);
+        }
+        // Projected end MUST NEVER truncate below the mid-file BAT end (217 MiB)!
+        Assert.Equal(217 * miB, plan.ProjectedHostFileSizeBytes);
+    }
+
     private static void WriteSyntheticGpt(
         MemoryBlockDevice dev,
         Guid diskGuid,

@@ -6,10 +6,10 @@ Windows 原生仅支持对 VHDX 与 ReFS / Dev Drive 执行 Extend，不提供�
 
 - `src/ShrinkDevDrive.Core`：核心业务与原生互操作库（与 UI 完全解耦，供 CLI 与 WebView2 + 嵌入式 Web UI 桌面端共同复用）
   - `InPlace/`：纯 C# / .NET 10 离线原地缩容引擎：
-    - `Vhdx/`：`[MS-VHDX]` 原生解析器、严格只读打开、BAT 映射、原地截断与宿主机块紧缩（`VhdxRawDisk`、`VhdxChecksums`）
+    - `Vhdx/`：`[MS-VHDX]` 原生解析器、严格只读打开、BAT 映射、支持中置扩容 BAT 区域障碍保护的两阶段逻辑缩容与崩溃安全宿主机块紧缩（`VhdxRawDisk`、`VhdxChecksums`）
     - `Gpt/`：UEFI GPT & Protective MBR 原地解析与缩容编辑器（`GptDiskParser`、`GptDiskEditor`，精确重算 IEEE CRC-32）
-    - `ReFs/`：ReFS 3.14 全链路校验和（VBR u16 / Castagnoli CRC-32C / Rocksoft CRC-64-NVME / SHA-256）、只读解析与 Merkle 校验器（`ReFsVolumeReader`）、MSB+ 多层 B+ 树构建器（`ReFsBPlusTreeBuilder`）与离线原地缩容引擎（`ReFsInPlaceShrinker`，支持高区容器重定位、双 Container Table 更新、Allocator 裁剪与多余空元数据池回收、Redo Log 保护、挂载验收门禁）
-    - `UndoJournal.cs`：带头校验与帧级 CRC-32C 的 `.shrink-undo` 原子撤销日志，在异常、取消或挂载验收失败时逆序逐字节无损还原原 `.vhdx`
+    - `ReFs/`：ReFS 3.14 全链路校验和（VBR u16 / Castagnoli CRC-32C / Rocksoft CRC-64-NVME / SHA-256）、只读解析与 Merkle 校验器（`ReFsVolumeReader`）、MSB+ 多层 B+ 树构建器（`ReFsBPlusTreeBuilder`）与两阶段离线原地缩容引擎（`ReFsInPlaceShrinker`，阶段 1 负责高区容器紧凑重定位、双 Container Table 更新、Allocator 裁剪、空元数据池回收、几何证明的低区空闲 Band BAT 去分配与挂载验收；阶段 2 负责无死尾日志负担的崩溃安全宿主机块紧致与尾部截断）
+    - `UndoJournal.cs`：大缓冲顺序写 + 显式 WAL 刷盘屏障 + 帧级 CRC-32C 的 `.shrink-undo` 原子撤销日志，在阶段 1 异常、取消或挂载验收失败时逆序逐字节无损还原原 `.vhdx`
   - `Native/`：`virtdisk.dll`、`kernel32.dll`、`advapi32.dll`、`rstrtmgr.dll` 原生 P/Invoke、特权激活与主动削权（`HardenProcessPrivileges` 基于 `SE_PRIVILEGE_REMOVED` 仅保留最小白名单）
   - `Discovery/`：非提权即可运行的 `VhdxDiscoveryService`（聚合 `AutoAttachVirtualDisks`、CIM `MSFT_Disk` 虚拟盘、`FindFirstVolumeW` 卷与 Dev Drive 探测）
   - `Ipc/`：无本地 TCP 端口的短生命周期 Named Pipe IPC（随机管道名 + 严格 `PipeSecurity` ACL + 一次性自毁令牌文件 + 常量时间鉴权 + NDJSON 帧上限与流式进度/取消）
@@ -46,6 +46,7 @@ shrinkdevdrive compact <path.vhdx> [--no-retrim] [--no-zero-scan] [--dry-run] [-
 shrinkdevdrive shrink <path.vhdx> --size <target> \
   [--strategy auto|refs-inplace|ntfs-inplace|inplace|rebuild] \
   [--no-reclaim-metadata-pools] \
+  [--no-reclaim-low-blocks] \
   [--staging-dir <dir>] \
   [--downgrade-devdrive] \
   [--no-hash-verify] \

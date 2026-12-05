@@ -46,7 +46,8 @@ public sealed record BridgeShrinkPayload(
     bool AllowOnlineSource = false,
     string? StagingDirectory = null,
     bool UseElevatedWorker = false,
-    bool ReclaimExcessMetadataPools = true);
+    bool ReclaimExcessMetadataPools = true,
+    bool ReclaimFreeLowRegionVhdxBlocks = true);
 
 public sealed record BridgeRecoverScanPayload(
     string Path,

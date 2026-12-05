@@ -195,6 +195,11 @@ export interface InPlaceShrinkPlanSummary {
   checkpoint0Relocated: boolean;
   checkpoint1Relocated: boolean;
   isLiveMountedSampling: boolean;
+  unmappedLowRegionVhdxBlocks?: number;
+  estimatedLowRegionHostBytesReclaimed?: number;
+  estimatedHighRegionHostBytesReclaimed?: number;
+  estimatedStage2HostBlocksToMove?: number;
+  estimatedStage2HostMoveBytes?: number;
 }
 
 export interface ShrinkPlan {
@@ -261,6 +266,12 @@ export interface InPlaceShrinkResultSummary {
   postShrinkChecksumsFailed: number;
   mountVerificationPassed: boolean;
   rolledBack: boolean;
+  unmappedLowRegionVhdxBlocks?: number;
+  lowRegionHostBytesReclaimed?: number;
+  stage2HostBlocksMoved?: number;
+  stage2HostBytesMoved?: number;
+  stage1UndoJournalPeakBytes?: number;
+  stage2CompactionCancelled?: boolean;
 }
 
 export interface ShrinkWorkflowResult {

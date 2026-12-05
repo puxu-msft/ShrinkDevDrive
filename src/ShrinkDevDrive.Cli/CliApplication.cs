@@ -297,6 +297,10 @@ public sealed class CliApplication
         {
             Description = "Do not reclaim excess empty ContainerAlloc/SmallAlloc metadata reserve pools during ReFS in-place shrink (default reclaims them)."
         };
+        var noReclaimLowBlocksOpt = new Option<bool>("--no-reclaim-low-blocks")
+        {
+            Description = "Do not unmap provably-free low-region VHDX BAT blocks (< target size) during ReFS in-place shrink (default unmaps them for deeper host space recovery)."
+        };
         var stagingDirOpt = new Option<string?>("--staging-dir")
         {
             Description = "Optional directory for staging VHDX (RebuildAndMigrate) or temporary .shrink-undo journal (ReFsInPlace)."
@@ -335,6 +339,7 @@ public sealed class CliApplication
         cmd.Add(sizeOpt);
         cmd.Add(strategyOpt);
         cmd.Add(noReclaimPoolsOpt);
+        cmd.Add(noReclaimLowBlocksOpt);
         cmd.Add(stagingDirOpt);
         cmd.Add(downgradeDevDriveOpt);
         cmd.Add(noHashVerifyOpt);
@@ -350,6 +355,7 @@ public sealed class CliApplication
             var rawSize = parseResult.GetValue(sizeOpt)!;
             var strategyText = parseResult.GetValue(strategyOpt) ?? "auto";
             var reclaimPools = !parseResult.GetValue(noReclaimPoolsOpt);
+            var reclaimLowBlocks = !parseResult.GetValue(noReclaimLowBlocksOpt);
             var stagingDir = parseResult.GetValue(stagingDirOpt);
             var downgradeDevDrive = parseResult.GetValue(downgradeDevDriveOpt);
             var noHashVerify = parseResult.GetValue(noHashVerifyOpt);
@@ -385,7 +391,8 @@ public sealed class CliApplication
                     DowngradeDevDriveToStandardReFs: downgradeDevDrive,
                     AllowOnlineSource: allowOnline,
                     StagingDirectory: stagingDir,
-                    ReclaimExcessMetadataPools: reclaimPools);
+                    ReclaimExcessMetadataPools: reclaimPools,
+                    ReclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks);
 
                 var plan = _orchestrator.PlanShrink(options, ct);
 

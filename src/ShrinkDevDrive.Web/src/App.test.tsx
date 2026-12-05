@@ -563,7 +563,12 @@ describe('ShrinkDevDrive Web UI', () => {
           reclaimedEmptySmallAllocBands: 199,
           reclaimedMetadataPoolBytes: 339 * GIB,
           highRegionVhdxHostBytes: 183 * GIB,
-          estimatedHostBytesReclaimed: 165 * GIB,
+          estimatedHighRegionHostBytesReclaimed: 165 * GIB,
+          unmappedLowRegionVhdxBlocks: 6400,
+          estimatedLowRegionHostBytesReclaimed: 200 * GIB,
+          estimatedHostBytesReclaimed: 365 * GIB,
+          estimatedStage2HostBlocksToMove: 3200,
+          estimatedStage2HostMoveBytes: 100 * GIB,
           estimatedUndoJournalBytes: 19 * GIB,
           checkpoint0Relocated: false,
           checkpoint1Relocated: true,
@@ -584,7 +589,19 @@ describe('ShrinkDevDrive Web UI', () => {
         bytesCopied: 9 * GIB,
         totalBytes: 18 * GIB,
         currentPath: '',
-        message: 'Relocating container 0x40AEC',
+        message: 'Stage 1: Relocating container 0x40AEC',
+      });
+      callbacks?.onProgress?.({
+        phase: 'CompactingHostVhdx',
+        percentComplete: 88,
+        filesProcessed: 2400,
+        totalFiles: 3200,
+        hardLinksCreated: 0,
+        reparsePointsCreated: 0,
+        bytesCopied: 75 * GIB,
+        totalBytes: 100 * GIB,
+        currentPath: '',
+        message: 'Stage 2: Compacted host block 2400/3200',
       });
       return {
         vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
@@ -592,7 +609,7 @@ describe('ShrinkDevDrive Web UI', () => {
         virtualSizeBeforeBytes: 2048 * GIB,
         virtualSizeAfterBytes: 1500 * GIB,
         hostFileSizeBeforeBytes: 600 * GIB,
-        hostFileSizeAfterBytes: 435 * GIB,
+        hostFileSizeAfterBytes: 235 * GIB,
         backupVhdxPath: null,
         inPlaceResult: {
           oldTotalContainers: 1048575,
@@ -606,6 +623,12 @@ describe('ShrinkDevDrive Web UI', () => {
           postShrinkChecksumsFailed: 0,
           mountVerificationPassed: true,
           rolledBack: false,
+          unmappedLowRegionVhdxBlocks: 6400,
+          lowRegionHostBytesReclaimed: 200 * GIB,
+          stage2HostBlocksMoved: 3200,
+          stage2HostBytesMoved: 100 * GIB,
+          stage1UndoJournalPeakBytes: 19 * GIB,
+          stage2CompactionCancelled: false,
         },
         totalDuration: '00:00:25',
         notes: [],
@@ -616,15 +639,19 @@ describe('ShrinkDevDrive Web UI', () => {
     await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
     expect(await screen.findByText(/支持原地缩容/)).toBeInTheDocument();
 
-    // Open advanced options and verify ReFsInPlace strategy selector option exists
+    // Open advanced options and verify ReFsInPlace strategy selector and low-region reclaim toggle exist
     await user.click(screen.getByRole('button', { name: /高级选项/ }));
     expect(screen.getByRole('option', { name: /ReFS 原地缩容/ })).toBeInTheDocument();
+    expect(screen.getByText(/原地缩容时回收低区 100% 空闲 Band 的 VHDX 块/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
     expect(await screen.findByText(/原地缩容 · 免全盘双份复制 · 原样保留 CoW\/硬链接/)).toBeInTheDocument();
     expect(screen.getByText(/无需 UAC，免提权离线执行/)).toBeInTheDocument();
     expect(screen.getByText(/299 个容器/)).toBeInTheDocument();
     expect(screen.getByText(/339\.00 GiB/)).toBeInTheDocument();
+    expect(screen.getByText(/~365\.00 GiB/)).toBeInTheDocument();
+    expect(screen.getByText(/6,400 块/)).toBeInTheDocument();
+    expect(screen.getByText(/3,200 块/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /确认并开始收缩/ }));
     expect(screen.getByText(/不会触发 Windows UAC/)).toBeInTheDocument();
@@ -632,6 +659,8 @@ describe('ShrinkDevDrive Web UI', () => {
     await user.click(screen.getByRole('button', { name: /立即执行收缩/ }));
     expect(await screen.findByText(/563 项校验 0 失败/)).toBeInTheDocument();
     expect(screen.getByText(/真实 refs\.sys 挂载通过/)).toBeInTheDocument();
+    expect(screen.getByText(/6,400 块/)).toBeInTheDocument();
+    expect(screen.getByText(/3,200 块搬运/)).toBeInTheDocument();
   });
 
   it('discovers and rolls back .shrink-undo in-place undo journals in RecoveryView', async () => {

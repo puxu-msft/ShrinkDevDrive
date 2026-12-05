@@ -280,8 +280,11 @@ public sealed class CliOutputFormatter
             WriteRow("Containers", $"{ip.OldTotalContainers:N0} -> {ip.TargetTotalContainers:N0}");
             WriteRow("Containers to Relocate", $"{ip.ContainersToRelocate:N0} ({ByteSizeParser.FormatBinary(ip.AllocatedDataToRelocateBytes)} allocated data / {ByteSizeParser.FormatBinary(ip.ContainerRelocationSpanBytes)} span)");
             WriteRow("Reclaimable Meta Pools", $"{ip.ReclaimedEmptyContainerAllocBands:N0} ContainerAlloc + {ip.ReclaimedEmptySmallAllocBands:N0} SmallAlloc ({ByteSizeParser.FormatBinary(ip.ReclaimedMetadataPoolBytes)})");
-            WriteRow("High-Region VHDX Blocks", $"{ByteSizeParser.FormatBinary(ip.HighRegionVhdxHostBytes)} (Est. host reclaim ~{ByteSizeParser.FormatBinary(ip.EstimatedHostBytesReclaimed)})");
-            WriteRow("Undo Journal Space", $"~{ByteSizeParser.FormatBinary(ip.EstimatedUndoJournalBytes)} in '{plan.StagingDirectory}'");
+            WriteRow("High-Region Reclaim", $"~{ByteSizeParser.FormatBinary(ip.EstimatedHighRegionHostBytesReclaimed)} (existing high VHDX blocks {ByteSizeParser.FormatBinary(ip.HighRegionVhdxHostBytes)})");
+            WriteRow("Low-Region Free Unmap", $"{ip.UnmappedLowRegionVhdxBlocks:N0} block(s) (~{ByteSizeParser.FormatBinary(ip.EstimatedLowRegionHostBytesReclaimed)})");
+            WriteRow("Est. Total Host Reclaim", $"~{ByteSizeParser.FormatBinary(ip.EstimatedHostBytesReclaimed)} (High + Low)");
+            WriteRow("Stage 2 Host Compaction", $"{ip.EstimatedStage2HostBlocksToMove:N0} block(s) (~{ByteSizeParser.FormatBinary(ip.EstimatedStage2HostMoveBytes)} move)");
+            WriteRow("Stage 1 Undo Journal", $"~{ByteSizeParser.FormatBinary(ip.EstimatedUndoJournalBytes)} in '{plan.StagingDirectory}'");
             WriteRow("Checkpoints Relocated", $"CHKP#0={ip.Checkpoint0Relocated}, CHKP#1={ip.Checkpoint1Relocated}");
         }
         else
@@ -317,6 +320,11 @@ public sealed class CliOutputFormatter
         {
             WriteRow("Containers", $"{ipRes.OldTotalContainers:N0} -> {ipRes.NewTotalContainers:N0} (Relocated: {ipRes.ContainersRelocated:N0}, {ByteSizeParser.FormatBinary(ipRes.DataBytesRelocated)})");
             WriteRow("Reclaimed Meta Pools", $"{ipRes.ReclaimedEmptyContainerAllocBands:N0} ContainerAlloc + {ipRes.ReclaimedEmptySmallAllocBands:N0} SmallAlloc ({ByteSizeParser.FormatBinary(ipRes.ReclaimedMetadataPoolBytes)})");
+            WriteRow("Low-Region Unmapped", $"{ipRes.UnmappedLowRegionVhdxBlocks:N0} VHDX block(s) ({ByteSizeParser.FormatBinary(ipRes.LowRegionHostBytesReclaimed)})");
+            WriteRow("Stage 2 Host Compact", ipRes.Stage2CompactionCancelled
+                ? "Cancelled safely (Stage 1 VHDX valid)"
+                : $"{ipRes.Stage2HostBlocksMoved:N0} block(s) moved ({ByteSizeParser.FormatBinary(ipRes.Stage2HostBytesMoved)})");
+            WriteRow("Stage 1 Undo Peak", ByteSizeParser.FormatBinary(ipRes.Stage1UndoJournalPeakBytes));
             WriteRow("Post-Shrink Checksums", $"{ipRes.PostShrinkChecksumsVerified:N0} verified, {ipRes.PostShrinkChecksumsFailed} failed (MountVerified={ipRes.MountVerificationPassed})");
         }
         else
@@ -451,11 +459,14 @@ public sealed class CliOutputFormatter
                 or MigrationPhase.RelocatingContainers
                 or MigrationPhase.RebuildingMetadata
                 or MigrationPhase.ShrinkingGptAndVhdx
-                or MigrationPhase.VerifyingMount;
+                or MigrationPhase.VerifyingMount
+                or MigrationPhase.CompactingHostVhdx;
 
-            var line = isInPlacePhase
-                ? $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Containers {p.FilesProcessed}/{p.TotalFiles} | {p.CurrentRelativePath}"
-                : $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Files {p.FilesProcessed}/{p.TotalFiles} | HL {p.HardLinksCreated} | {ByteSizeParser.FormatBinary(p.BytesCopied)}/{ByteSizeParser.FormatBinary(p.TotalBytes)}";
+            var line = p.Phase == MigrationPhase.CompactingHostVhdx
+                ? $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | HostBlocks {p.FilesProcessed}/{p.TotalFiles} | {ByteSizeParser.FormatBinary(p.BytesCopied)}/{ByteSizeParser.FormatBinary(p.TotalBytes)}"
+                : isInPlacePhase
+                    ? $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Containers {p.FilesProcessed}/{p.TotalFiles} | {p.CurrentRelativePath}"
+                    : $"[{bar}] {p.PercentComplete,5:F1}% | {p.Phase,-21} | Files {p.FilesProcessed}/{p.TotalFiles} | HL {p.HardLinksCreated} | {ByteSizeParser.FormatBinary(p.BytesCopied)}/{ByteSizeParser.FormatBinary(p.TotalBytes)}";
 
             if (_isInteractiveTerminal)
             {

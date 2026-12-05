@@ -311,7 +311,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                         DowngradeDevDriveToStandardReFs: p.DowngradeDevDriveToStandardReFs,
                         AllowOnlineSource: p.AllowOnlineSource,
                         StagingDirectory: p.StagingDirectory,
-                        ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools);
+                        ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
+                        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
 
                     var outcome = await ExecuteViaWorkerAsync(
                         request.RequestId,
@@ -339,7 +340,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     DowngradeDevDriveToStandardReFs: p.DowngradeDevDriveToStandardReFs,
                     AllowOnlineSource: p.AllowOnlineSource,
                     StagingDirectory: p.StagingDirectory,
-                    ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools);
+                    ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
+                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
 
                 var localPlan = await Task.Run(() => _orchestrator.PlanShrink(opts, ct), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, new { requestedSize = parsed, plan = localPlan });
@@ -381,7 +383,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     DowngradeDevDriveToStandardReFs: p.DowngradeDevDriveToStandardReFs,
                     AllowOnlineSource: p.AllowOnlineSource,
                     StagingDirectory: p.StagingDirectory,
-                    ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools);
+                    ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
+                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
 
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,

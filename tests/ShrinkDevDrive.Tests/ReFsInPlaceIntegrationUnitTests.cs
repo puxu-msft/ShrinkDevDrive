@@ -194,7 +194,7 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
 
     [Fact]
     [Trait(TestLayers.TraitName, TestLayers.Unit)]
-    public async Task CliShrink_ParsesNewInPlaceStrategyAliases_AndNoReclaimMetadataPoolsFlag()
+    public async Task CliShrink_ParsesNewInPlaceStrategyAliases_AndReclaimFlags()
     {
         var vhdxPath = Path.Combine(_tempDir, "strategy-parse.vhdx");
         File.WriteAllText(vhdxPath, "DUMMY");
@@ -211,11 +211,19 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
         })
         {
             var app = new CliApplication(orchestrator: stubOrch, stdout: new StringWriter(), stderr: new StringWriter(), isInteractiveTerminal: false);
-            var code = await app.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--strategy", arg, "--no-reclaim-metadata-pools", "--dry-run", "--json"]);
+            var code = await app.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--strategy", arg, "--no-reclaim-metadata-pools", "--no-reclaim-low-blocks", "--dry-run", "--json"]);
             Assert.Equal(ExitCodes.Success, code);
             Assert.Equal(expected, recorded[^1].Strategy);
             Assert.False(recorded[^1].ReclaimExcessMetadataPools);
+            Assert.False(recorded[^1].ReclaimFreeLowRegionVhdxBlocks);
         }
+
+        // Default behavior keeps both reclaim optimizations enabled
+        var defaultApp = new CliApplication(orchestrator: stubOrch, stdout: new StringWriter(), stderr: new StringWriter(), isInteractiveTerminal: false);
+        var defaultCode = await defaultApp.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--dry-run", "--json"]);
+        Assert.Equal(ExitCodes.Success, defaultCode);
+        Assert.True(recorded[^1].ReclaimExcessMetadataPools);
+        Assert.True(recorded[^1].ReclaimFreeLowRegionVhdxBlocks);
     }
 
     private sealed class StubVhdxService(ulong virtualSize, bool attached) : IVirtualDiskService

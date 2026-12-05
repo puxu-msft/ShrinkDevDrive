@@ -42,12 +42,13 @@ type OperationMode = 'shrink' | 'compact';
 type ShrinkStrategyOption = 'auto' | 'reFsInPlace' | 'nativeNtfsInPlace' | 'rebuildAndMigrate';
 
 const IN_PLACE_PHASE_LABELS: Record<string, string> = {
-  PreCheck: '基线校验与安全预检',
-  CreatingUndoJournal: '创建 .shrink-undo 安全撤销日志',
-  RelocatingContainers: '原地重定位高区容器（保留 CoW / 硬链接）',
-  RebuildingMetadata: '重建 Container Table / Allocator 与全树校验和',
-  ShrinkingGptAndVhdx: '原地更新 GPT 并截断回收 VHDX 宿主机块',
-  VerifyingMount: '真实 refs.sys 挂载验收与挂载点恢复',
+  PreCheck: '阶段 1：基线校验与安全预检',
+  CreatingUndoJournal: '阶段 1：创建 .shrink-undo WAL 撤销日志',
+  RelocatingContainers: '阶段 1：原地重定位高区容器（保留 CoW / 硬链接）',
+  RebuildingMetadata: '阶段 1：重建 Container Table / Allocator 与全树校验和',
+  ShrinkingGptAndVhdx: '阶段 1：更新 GPT、逻辑缩容并释放高低区空闲 BAT 块',
+  VerifyingMount: '阶段 1：真实 refs.sys 挂载验收（通过后提交撤销日志）',
+  CompactingHostVhdx: '阶段 2：无死尾日志负担宿主机块紧致与尾部截断',
   Completed: '原地缩容完成',
 };
 
@@ -79,6 +80,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   const [targetSizeText, setTargetSizeText] = useState('');
   const [strategy, setStrategy] = useState<ShrinkStrategyOption>('auto');
   const [reclaimMetadataPools, setReclaimMetadataPools] = useState(true);
+  const [reclaimLowBlocks, setReclaimLowBlocks] = useState(true);
   const [stagingDir, setStagingDir] = useState('');
   const [keepBackup, setKeepBackup] = useState(true);
   const [verifyHashes, setVerifyHashes] = useState(true);
@@ -186,6 +188,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         targetSizeInput: targetSizeText,
         strategy,
         reclaimExcessMetadataPools: reclaimMetadataPools,
+        reclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
         verifyContentHashes: verifyHashes,
         keepBackup,
         restoreDriveLetter: restoreMounts,
@@ -242,6 +245,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
           targetSizeInput: targetSizeText,
           strategy,
           reclaimExcessMetadataPools: reclaimMetadataPools,
+          reclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
           verifyContentHashes: verifyHashes,
           keepBackup,
           restoreDriveLetter: restoreMounts,
@@ -752,6 +756,18 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 </label>
 
                 <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reclaimLowBlocks}
+                    onChange={(e) => {
+                      setReclaimLowBlocks(e.target.checked);
+                      setShrinkPlanEnv(null);
+                    }}
+                  />
+                  原地缩容时回收低区 100% 空闲 Band 的 VHDX 块（深度瘦身，推荐开启）
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" checked={keepBackup} onChange={(e) => setKeepBackup(e.target.checked)} />
                   重建迁移成功后保留原 VHDX 备份（Rebuild 模式）
                 </label>
@@ -864,14 +880,14 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     sub={`${shrinkPlanEnv.plan.inPlaceSummary.reclaimedEmptyContainerAllocBands.toLocaleString()} ContainerAlloc + ${shrinkPlanEnv.plan.inPlaceSummary.reclaimedEmptySmallAllocBands.toLocaleString()} SmallAlloc`}
                   />
                   <MetricTile
-                    label="预计截断回收宿主机空间"
+                    label="预计总计释放宿主机空间"
                     value={`~${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedHostBytesReclaimed)}`}
-                    sub={`高区现有 VHDX 块 ${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.highRegionVhdxHostBytes)}`}
+                    sub={`高区 ~${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedHighRegionHostBytesReclaimed ?? shrinkPlanEnv.plan.inPlaceSummary.highRegionVhdxHostBytes)} + 低区 ~${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedLowRegionHostBytesReclaimed ?? 0)}（${(shrinkPlanEnv.plan.inPlaceSummary.unmappedLowRegionVhdxBlocks ?? 0).toLocaleString()} 块）`}
                   />
                   <MetricTile
-                    label="Undo Journal 回滚临时空间"
-                    value={`~${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedUndoJournalBytes)}`}
-                    sub={`容器 ${shrinkPlanEnv.plan.inPlaceSummary.oldTotalContainers.toLocaleString()} → ${shrinkPlanEnv.plan.inPlaceSummary.targetTotalContainers.toLocaleString()}`}
+                    label="阶段 1 日志与阶段 2 紧致"
+                    value={`日志 ~${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedUndoJournalBytes)}`}
+                    sub={`阶段 2 搬运 ${(shrinkPlanEnv.plan.inPlaceSummary.estimatedStage2HostBlocksToMove ?? 0).toLocaleString()} 块（${formatBytes(shrinkPlanEnv.plan.inPlaceSummary.estimatedStage2HostMoveBytes ?? 0)}）`}
                   />
                 </div>
               )}
@@ -1173,7 +1189,11 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono-data">
                 <span>
-                  {isInPlaceProgressPhase(liveProgress.phase) ? (
+                  {liveProgress.phase === 'CompactingHostVhdx' ? (
+                    <>
+                      {liveProgress.percentComplete.toFixed(1)}% · 阶段 2 宿主机块 {liveProgress.filesProcessed}/{liveProgress.totalFiles}
+                    </>
+                  ) : isInPlaceProgressPhase(liveProgress.phase) ? (
                     <>
                       {liveProgress.percentComplete.toFixed(1)}% · 容器 {liveProgress.filesProcessed}/{liveProgress.totalFiles}
                     </>
@@ -1282,7 +1302,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
           </div>
 
           {shrinkResult.inPlaceResult && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <MetricTile
                 label="重定位高区容器"
                 value={`${shrinkResult.inPlaceResult.containersRelocated.toLocaleString()} 个容器`}
@@ -1294,9 +1314,22 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 sub={`${shrinkResult.inPlaceResult.reclaimedEmptyContainerAllocBands.toLocaleString()} ContainerAlloc + ${shrinkResult.inPlaceResult.reclaimedEmptySmallAllocBands.toLocaleString()} SmallAlloc`}
               />
               <MetricTile
-                label="CoW / 硬链接 / 重解析点"
-                value="原地零改写保留"
-                sub="仅更新 Container Table 与 Allocator"
+                label="低区空闲 VHDX 块回收"
+                value={`${(shrinkResult.inPlaceResult.unmappedLowRegionVhdxBlocks ?? 0).toLocaleString()} 块`}
+                sub={`额外释放 ${formatBytes(shrinkResult.inPlaceResult.lowRegionHostBytesReclaimed ?? 0)} · 日志峰值 ${formatBytes(shrinkResult.inPlaceResult.stage1UndoJournalPeakBytes ?? 0)}`}
+              />
+              <MetricTile
+                label="阶段 2 宿主机紧致"
+                value={
+                  shrinkResult.inPlaceResult.stage2CompactionCancelled
+                    ? '已安全取消'
+                    : `${(shrinkResult.inPlaceResult.stage2HostBlocksMoved ?? 0).toLocaleString()} 块搬运`
+                }
+                sub={
+                  shrinkResult.inPlaceResult.stage2CompactionCancelled
+                    ? '阶段 1 缩容结果 100% 有效'
+                    : `紧致搬运 ${formatBytes(shrinkResult.inPlaceResult.stage2HostBytesMoved ?? 0)} · 原地保留 CoW/硬链接`
+                }
               />
             </div>
           )}
