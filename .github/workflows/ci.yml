@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, 'puxu-msft-*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build & 4-Layer Test Pyramid (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.x'
+          cache: 'npm'
+          cache-dependency-path: src/ShrinkDevDrive.Web/package-lock.json
+
+      - name: Inspect runner environment (OS, Admin, Dev Drive)
+        shell: pwsh
+        run: |
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($id)
+          $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "OS Version     : $([Environment]::OSVersion)"
+          Write-Host "IsAdmin        : $isAdmin"
+          Write-Host "Dev Drive Query:"
+          fsutil devdrv query 2>&1 | ForEach-Object { Write-Host "  $_" }
+
+      - name: Build & Test Web UI (npm ci, build, Vitest)
+        shell: pwsh
+        working-directory: src/ShrinkDevDrive.Web
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Debug & Release (0 warnings)
+        shell: pwsh
+        run: |
+          dotnet build ShrinkDevDrive.sln -c Debug --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build ShrinkDevDrive.sln -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: L0 — Unit Tests
+        shell: pwsh
+        run: .\scripts\test.ps1 -Layer Unit -Configuration Release -NoBuild -ResultsDirectory TestResults
+
+      - name: L1 — Integration Tests (Local FS, VirtDisk, Swap, Recovery, CLI)
+        shell: pwsh
+        run: .\scripts\test.ps1 -Layer Integration -Configuration Release -NoBuild -ResultsDirectory TestResults
+
+      - name: L2 — Elevated E2E Tests (Real ReFS/NTFS VHDX Compact, Shrink, CLI, Lock, Fault Rollback)
+        shell: pwsh
+        run: .\scripts\test.ps1 -Layer ElevatedE2E -Configuration Release -NoBuild -ResultsDirectory TestResults
+
+      - name: L3 — Elevated Dev Drive E2E Tests (Auto-skips cleanly if runner OS lacks Dev Drive)
+        shell: pwsh
+        run: .\scripts\test.ps1 -Layer ElevatedDevDrive -Configuration Release -NoBuild -ResultsDirectory TestResults
+
+      - name: Upload TRX test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-windows
+          path: TestResults/**/*.trx
+          if-no-files-found: warn

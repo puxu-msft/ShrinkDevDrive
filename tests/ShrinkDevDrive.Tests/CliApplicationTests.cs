@@ -1,0 +1,241 @@
+using System.Text.Json;
+using ShrinkDevDrive.Cli;
+using ShrinkDevDrive.Core.Migration;
+using ShrinkDevDrive.Core.Native;
+using ShrinkDevDrive.Core.VirtualDisk;
+using ShrinkDevDrive.Core.Volume;
+using ShrinkDevDrive.Core.Workflows;
+using ShrinkDevDrive.Tests.Infrastructure;
+
+namespace ShrinkDevDrive.Tests;
+
+public sealed class CliApplicationTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public CliApplicationTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-CliTest-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir))
+        {
+            try { Directory.Delete(_tempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public async Task EnvCommand_EmitsValidJsonAndZeroExitCode()
+    {
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var app = new CliApplication(stdout: stdout, stderr: stderr, isInteractiveTerminal: false);
+
+        var code = await app.InvokeAsync(["env", "--json"]);
+
+        Assert.Equal(ExitCodes.Success, code);
+        using var doc = JsonDocument.Parse(stdout.ToString());
+        Assert.True(doc.RootElement.TryGetProperty("osVersion", out _));
+        Assert.True(doc.RootElement.TryGetProperty("isAdministrator", out _));
+        Assert.True(doc.RootElement.TryGetProperty("devDriveStatus", out _));
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public async Task InspectAndCompactCommands_WorkWithDryRunConfirmationAndJsonOnTempVhdx()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "cli-test.vhdx");
+        var vdisk = new VirtualDiskService();
+        vdisk.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 1UL * 1024 * 1024 * 1024, Dynamic: true));
+
+        // 1. inspect --json
+        var inspectOut = new StringWriter();
+        var inspectApp = new CliApplication(stdout: inspectOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var inspectCode = await inspectApp.InvokeAsync(["inspect", vhdxPath, "--json"]);
+        Assert.Equal(ExitCodes.Success, inspectCode);
+        using (var doc = JsonDocument.Parse(inspectOut.ToString()))
+        {
+            Assert.Equal("vhdx", doc.RootElement.GetProperty("report").GetProperty("diskInfo").GetProperty("format").GetString());
+            Assert.Equal(1UL * 1024 * 1024 * 1024, doc.RootElement.GetProperty("report").GetProperty("diskInfo").GetProperty("virtualSizeBytes").GetUInt64());
+        }
+
+        // 2. compact --no-retrim --dry-run --json (detached + no-retrim works non-elevated!)
+        var dryOut = new StringWriter();
+        var dryApp = new CliApplication(stdout: dryOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var dryCode = await dryApp.InvokeAsync(["compact", vhdxPath, "--no-retrim", "--dry-run", "--json"]);
+        Assert.Equal(ExitCodes.Success, dryCode);
+        using (var doc = JsonDocument.Parse(dryOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("dryRun").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("plan").GetProperty("canProceed").GetBoolean());
+        }
+
+        // 3. compact --no-retrim declined confirmation -> exit code 5 (CancelledByUser)
+        var declineApp = new CliApplication(
+            stdout: new StringWriter(),
+            stderr: new StringWriter(),
+            confirmPrompt: _ => false,
+            isInteractiveTerminal: true);
+        var declineCode = await declineApp.InvokeAsync(["compact", vhdxPath, "--no-retrim"]);
+        Assert.Equal(ExitCodes.CancelledByUser, declineCode);
+
+        // 4. compact --no-retrim --yes --json -> executes real virtdisk.dll CompactVirtualDisk and succeeds
+        var execOut = new StringWriter();
+        var execApp = new CliApplication(stdout: execOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var execCode = await execApp.InvokeAsync(["compact", vhdxPath, "--no-retrim", "--yes", "--json"]);
+        Assert.Equal(ExitCodes.Success, execCode);
+        using (var doc = JsonDocument.Parse(execOut.ToString()))
+        {
+            Assert.False(doc.RootElement.GetProperty("reTrimExecuted").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("compactResult").GetProperty("hostFileSizeAfterBytes").GetUInt64() > 0);
+        }
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public async Task ShrinkCommand_MapsExitCodesForParseError_InvalidSize_ElevationRequired_AndLockedVolume()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "shrink-cli.vhdx");
+        File.WriteAllText(vhdxPath, "DUMMY");
+
+        // 0. Missing required --size with --json -> ExitCodes.InvalidArgumentsOrPrecheckBlocked (2) + JSON envelope
+        var parseOut = new StringWriter();
+        var appParse = new CliApplication(stdout: parseOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var parseCode = await appParse.InvokeAsync(["shrink", vhdxPath, "--json"]);
+        Assert.Equal(ExitCodes.InvalidArgumentsOrPrecheckBlocked, parseCode);
+        using (var doc = JsonDocument.Parse(parseOut.ToString()))
+        {
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("PARSE_ERROR", doc.RootElement.GetProperty("errorCode").GetString());
+        }
+
+        // 1. Invalid size format -> ExitCodes.InvalidArgumentsOrPrecheckBlocked (2) + JSON error envelope
+        var invalidOut = new StringWriter();
+        var appInvalid = new CliApplication(stdout: invalidOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var invalidCode = await appInvalid.InvokeAsync(["shrink", vhdxPath, "--size", "50XB", "--json"]);
+        Assert.Equal(ExitCodes.InvalidArgumentsOrPrecheckBlocked, invalidCode);
+        using (var doc = JsonDocument.Parse(invalidOut.ToString()))
+        {
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("INVALID_SIZE", doc.RootElement.GetProperty("errorCode").GetString());
+        }
+
+        // 2. Non-elevated dry-run -> ExitCodes.ElevationRequired (3) + JSON plan with requestedSize
+        var elevOut = new StringWriter();
+        var elevApp = new CliApplication(
+            orchestrator: new StubCliOrchestrator(blockerCode: "ELEVATION_REQUIRED"),
+            stdout: elevOut,
+            stderr: new StringWriter(),
+            isInteractiveTerminal: false);
+        var elevCode = await elevApp.InvokeAsync(["shrink", vhdxPath, "--size", "50GB", "--dry-run", "--json"]);
+        Assert.Equal(ExitCodes.ElevationRequired, elevCode);
+        using (var doc = JsonDocument.Parse(elevOut.ToString()))
+        {
+            Assert.Equal(50_000_000_000UL, doc.RootElement.GetProperty("requestedSize").GetProperty("bytes").GetUInt64());
+            Assert.True(doc.RootElement.GetProperty("requestedSize").GetProperty("isDecimalUnit").GetBoolean());
+        }
+
+        // 3. Locked volume -> ExitCodes.VolumeLocked (4)
+        var lockOut = new StringWriter();
+        var lockApp = new CliApplication(
+            orchestrator: new StubCliOrchestrator(blockerCode: "VOLUME_IN_USE"),
+            stdout: lockOut,
+            stderr: new StringWriter(),
+            isInteractiveTerminal: false);
+        var lockCode = await lockApp.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--dry-run", "--json"]);
+        Assert.Equal(ExitCodes.VolumeLocked, lockCode);
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public async Task RecoverCommand_ListsRollsBackAndCleansStagingViaCli()
+    {
+        var origPath = Path.Combine(_tempDir, "disk.vhdx");
+        var stagingPath = Path.Combine(_tempDir, "disk.shrink-staging-111.vhdx");
+        var backupPath = Path.Combine(_tempDir, "disk.shrink-backup-20261205.vhdx");
+        var journalPath = origPath + ".shrink-journal.json";
+
+        File.WriteAllText(origPath, "BAD-SWAPPED");
+        File.WriteAllText(backupPath, "GOOD-ORIGINAL");
+        var journal = new SwapJournal(origPath, stagingPath, backupPath, SwapTransactionState.Swapped, DateTimeOffset.UtcNow);
+        File.WriteAllText(journalPath, JsonSerializer.Serialize(journal));
+
+        // 1. recover --list --json
+        var listOut = new StringWriter();
+        var app = new CliApplication(stdout: listOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var listCode = await app.InvokeAsync(["recover", _tempDir, "--list", "--json"]);
+        Assert.Equal(ExitCodes.Success, listCode);
+        using (var doc = JsonDocument.Parse(listOut.ToString()))
+        {
+            Assert.Equal(1, doc.RootElement.GetProperty("journals").GetArrayLength());
+        }
+
+        // 2. recover --apply --delete-journal declined confirmation -> CancelledByUser (5)
+        var declineApp = new CliApplication(
+            stdout: new StringWriter(),
+            stderr: new StringWriter(),
+            confirmPrompt: _ => false,
+            isInteractiveTerminal: true);
+        Assert.Equal(ExitCodes.CancelledByUser, await declineApp.InvokeAsync(["recover", _tempDir, "--apply", "--delete-journal"]));
+
+        // 3. recover --apply --delete-journal --yes --json -> rolls back AND cleans staging
+        var actOut = new StringWriter();
+        var actApp = new CliApplication(stdout: actOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        var actCode = await actApp.InvokeAsync(["recover", _tempDir, "--apply", "--delete-journal", "--yes", "--json"]);
+        Assert.Equal(ExitCodes.Success, actCode);
+        Assert.Equal("GOOD-ORIGINAL", File.ReadAllText(origPath));
+        Assert.False(File.Exists(stagingPath));
+        Assert.False(File.Exists(journalPath));
+    }
+
+    private sealed class StubCliOrchestrator(string? blockerCode = null) : IShrinkOrchestrator
+    {
+        public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false) =>
+            new(
+                new VirtualDiskInfo(vhdxPath, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic,
+                    100UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024,
+                    32 * 1024 * 1024, 512, 4096, Guid.NewGuid(), Guid.NewGuid(), true, false, 0, null),
+                false, null, null, Array.Empty<VolumeInfo>(), null);
+
+        public CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) =>
+            new(options.VhdxPath, Inspect(options.VhdxPath), options.ReTrimBeforeCompact, options.ZeroScan, false,
+                Array.Empty<OccupyingProcessInfo>(),
+                blockerCode is null ? Array.Empty<PlanBlocker>() : [new PlanBlocker(blockerCode, "Blocked in stub")],
+                Array.Empty<PlanWarning>(),
+                ["Compact step"]);
+
+        public CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+
+        public ShrinkPlan PlanShrink(ShrinkWorkflowOptions options, CancellationToken cancellationToken = default) =>
+            new(
+                options.VhdxPath,
+                Inspect(options.VhdxPath),
+                ShrinkStrategy.RebuildAndMigrate,
+                ShrinkStrategy.RebuildAndMigrate,
+                100UL * 1024 * 1024 * 1024,
+                10UL * 1024 * 1024 * 1024,
+                options.TargetVirtualSizeBytes,
+                2UL * 1024 * 1024 * 1024,
+                50UL * 1024 * 1024 * 1024,
+                true,
+                true,
+                true,
+                options.KeepBackup,
+                options.AllowOnlineSource,
+                Path.GetDirectoryName(Path.GetFullPath(options.VhdxPath))!,
+                Path.GetDirectoryName(Path.GetFullPath(options.VhdxPath))!,
+                null,
+                Array.Empty<OccupyingProcessInfo>(),
+                blockerCode is null ? Array.Empty<PlanBlocker>() : [new PlanBlocker(blockerCode, "Blocked in stub")],
+                Array.Empty<PlanWarning>(),
+                ["Rebuild step"]);
+
+        public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+    }
+}
