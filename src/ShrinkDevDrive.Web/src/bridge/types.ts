@@ -1,0 +1,388 @@
+export interface OccupyingProcessInfo {
+  processId: number;
+  processName: string;
+  displayName?: string | null;
+  executablePath?: string | null;
+  detectionSource: string;
+}
+
+export interface TokenPrivilegeInfo {
+  name: string;
+  isEnabled: boolean;
+  enabledByDefault: boolean;
+}
+
+export interface DevDriveStatus {
+  systemDevDriveEnabled: boolean;
+  isDevDrive: boolean;
+  isTrusted: boolean;
+  rawQueryOutput: string;
+}
+
+export interface AutoAttachEntry {
+  keyName: string;
+  registeredPath: string;
+}
+
+export interface EnvInfo {
+  osVersion: string;
+  dotNetRuntime: string;
+  isAdministrator: boolean;
+  privileges: {
+    isAdministrator: boolean;
+    backupEnabled: boolean;
+    restoreEnabled: boolean;
+    securityEnabled: boolean;
+    takeOwnershipEnabled: boolean;
+  };
+  tokenPrivileges: TokenPrivilegeInfo[];
+  devDriveStatus: DevDriveStatus;
+  autoAttachVirtualDisks: AutoAttachEntry[];
+  workerExecutableExists: boolean;
+  systemTheme: 'light' | 'dark';
+}
+
+export interface DiscoveredVhdxItem {
+  id: string;
+  vhdxPath: string | null;
+  displayName: string;
+  existsOnDisk: boolean;
+  hostFileSizeBytes: number | null;
+  virtualSizeBytes: number | null;
+  allocationType: string | null;
+  isAutoAttachRegistered: boolean;
+  autoAttachKeyName: string | null;
+  isCurrentlyAttached: boolean;
+  diskNumber: number | null;
+  volumeGuidPath: string | null;
+  mountPaths: string[];
+  fileSystem: string | null;
+  volumeLabel: string | null;
+  totalVolumeBytes: number | null;
+  usedVolumeBytes: number | null;
+  freeVolumeBytes: number | null;
+  isDevDrive: boolean | null;
+  isDevDriveTrusted: boolean | null;
+  discoverySources: string[];
+  notes: string[];
+}
+
+export interface VhdxDiscoveryReport {
+  scannedUtc: string;
+  isAdministrator: boolean;
+  systemDevDriveEnabled: boolean;
+  items: DiscoveredVhdxItem[];
+  warnings: string[];
+}
+
+export interface VirtualDiskInfo {
+  path: string;
+  format: string;
+  allocationType: string;
+  virtualSizeBytes: number;
+  physicalSizeBytes: number;
+  hostFileSizeBytes: number;
+  blockSizeBytes: number;
+  logicalSectorSizeBytes: number;
+  physicalSectorSizeBytes: number;
+  identifier: string;
+  virtualDiskId: string;
+  is4kAligned: boolean;
+  isLoaded: boolean;
+  fragmentationPercentage?: number | null;
+  smallestSafeVirtualSizeBytes?: number | null;
+}
+
+export interface VolumeInfo {
+  volumeGuidPath: string;
+  mountPaths: string[];
+  diskNumber?: number | null;
+  fileSystem: string;
+  label: string;
+  volumeSerialNumber: number;
+  clusterSizeBytes: number;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  devDrive?: DevDriveStatus | null;
+}
+
+export interface ReFsOfflineProbeSummary {
+  isReFs: boolean;
+  version?: string | null;
+  clusterSizeBytes: number;
+  totalContainers: number;
+  totalClusters: number;
+  partitionOffsetBytes: number;
+  partitionLengthBytes: number;
+  supportsInPlaceShrink: boolean;
+  unsupportedReason?: string | null;
+  isCleanlyDismounted: boolean;
+  hasPendingVhdxLog: boolean;
+  checksumsVerified: number;
+  checksumsFailed: number;
+  activeDataContainers: number;
+  allocatedDataBytes: number;
+  emptyContainerAllocPoolBands: number;
+  emptySmallAllocPoolBands: number;
+  reclaimableMetadataPoolBytes: number;
+  redoLogBands: number;
+}
+
+export interface VhdxInspectionReport {
+  diskInfo: VirtualDiskInfo;
+  wasAlreadyAttached: boolean;
+  physicalDrivePath?: string | null;
+  volumes: VolumeInfo[];
+  autoAttachEntry?: AutoAttachEntry | null;
+  reFsInPlaceSummary?: ReFsOfflineProbeSummary | null;
+}
+
+export interface InspectEnvelope {
+  report: VhdxInspectionReport;
+  estimatedMinimumSafeVirtualSizeBytes?: number | null;
+  minimumSafeBasis?: string | null;
+}
+
+export interface PlanBlocker {
+  code: string;
+  message: string;
+  remediation?: string | null;
+}
+
+export interface PlanWarning {
+  code: string;
+  message: string;
+}
+
+export interface HostStorageCheck {
+  targetDirectory: string;
+  stagingDirectory: string;
+  backupDirectory: string;
+  isCrossVolumeStaging: boolean;
+  targetDriveFreeBytes: number;
+  stagingDriveFreeBytes: number;
+  estimatedRequiredStagingBytes: number;
+  estimatedRequiredTargetBytes: number;
+  hasSufficientSpace: boolean;
+}
+
+export interface CompactPlan {
+  vhdxPath: string;
+  inspection: VhdxInspectionReport;
+  reTrimPlanned: boolean;
+  zeroScanPlanned: boolean;
+  requiresElevation: boolean;
+  occupyingProcesses: OccupyingProcessInfo[];
+  blockers: PlanBlocker[];
+  warnings: PlanWarning[];
+  steps: string[];
+  canProceed: boolean;
+}
+
+export interface InPlaceShrinkPlanSummary {
+  oldTotalContainers: number;
+  targetTotalContainers: number;
+  containersToRelocate: number;
+  containerRelocationSpanBytes: number;
+  allocatedDataToRelocateBytes: number;
+  reclaimedEmptyContainerAllocBands: number;
+  reclaimedEmptySmallAllocBands: number;
+  reclaimedMetadataPoolBytes: number;
+  highRegionVhdxHostBytes: number;
+  estimatedHostBytesReclaimed: number;
+  estimatedUndoJournalBytes: number;
+  checkpoint0Relocated: boolean;
+  checkpoint1Relocated: boolean;
+  isLiveMountedSampling: boolean;
+}
+
+export interface ShrinkPlan {
+  vhdxPath: string;
+  inspection: VhdxInspectionReport;
+  recommendedStrategy: string;
+  selectedStrategy: string;
+  currentVirtualSizeBytes: number;
+  currentHostFileSizeBytes: number;
+  targetVirtualSizeBytes: number;
+  sourceUsedBytes?: number | null;
+  estimatedMinimumSafeVirtualSizeBytes?: number | null;
+  isDevDrive: boolean;
+  devDriveFloorApplies: boolean;
+  requiresElevation: boolean;
+  keepBackup: boolean;
+  allowOnlineSource: boolean;
+  stagingDirectory: string;
+  backupDirectory: string;
+  hostStorageCheck?: HostStorageCheck | null;
+  occupyingProcesses: OccupyingProcessInfo[];
+  blockers: PlanBlocker[];
+  warnings: PlanWarning[];
+  steps: string[];
+  inPlaceSummary?: InPlaceShrinkPlanSummary | null;
+  canProceed: boolean;
+}
+
+export interface PlanShrinkEnvelope {
+  requestedSize: {
+    bytes: number;
+    originalInput: string;
+    unit: string;
+    isDecimalUnit: boolean;
+  };
+  plan: ShrinkPlan;
+}
+
+export interface CompactWorkflowResult {
+  vhdxPath: string;
+  reTrimExecuted: boolean;
+  compactResult: {
+    path: string;
+    physicalSizeBeforeBytes: number;
+    physicalSizeAfterBytes: number;
+    hostFileSizeBeforeBytes: number;
+    hostFileSizeAfterBytes: number;
+    reclaimedBytes: number;
+    duration: string;
+    diagnostics?: string | null;
+  };
+  notes: string[];
+}
+
+export interface InPlaceShrinkResultSummary {
+  oldTotalContainers: number;
+  newTotalContainers: number;
+  containersRelocated: number;
+  dataBytesRelocated: number;
+  reclaimedEmptyContainerAllocBands: number;
+  reclaimedEmptySmallAllocBands: number;
+  reclaimedMetadataPoolBytes: number;
+  postShrinkChecksumsVerified: number;
+  postShrinkChecksumsFailed: number;
+  mountVerificationPassed: boolean;
+  rolledBack: boolean;
+}
+
+export interface ShrinkWorkflowResult {
+  vhdxPath: string;
+  executedStrategy: string;
+  virtualSizeBeforeBytes: number;
+  virtualSizeAfterBytes: number;
+  hostFileSizeBeforeBytes: number;
+  hostFileSizeAfterBytes: number;
+  backupVhdxPath?: string | null;
+  migrationReport?: {
+    directoriesCopied: number;
+    uniqueFilesCopied: number;
+    hardLinksCreated: number;
+    reparsePointsCopied: number;
+    alternateDataStreamsCopied: number;
+    sparseFilesPreserved: number;
+    totalLogicalBytes: number;
+    physicalBytesWritten: number;
+    duration: string;
+  } | null;
+  verificationReport?: {
+    passed: boolean;
+    sourceFiles: number;
+    destinationFiles: number;
+    hardLinkGroupsVerified: number;
+    reparsePointsVerified: number;
+    alternateDataStreamsVerified: number;
+    filesHashed: number;
+  } | null;
+  inPlaceResult?: InPlaceShrinkResultSummary | null;
+  totalDuration: string;
+  notes: string[];
+}
+
+export interface DiscoveredUndoJournal {
+  journalPath: string;
+  targetVhdxPath?: string | null;
+  originalFileLengthBytes: number;
+  journalSizeBytes: number;
+  createdUtc: string;
+  validEntryCount: number;
+  isHeaderValid: boolean;
+  targetExists: boolean;
+  targetIsAttached: boolean;
+  needsRollback: boolean;
+  recommendedAction: string;
+}
+
+export interface DiscoveredJournal {
+  journalPath: string;
+  journal: {
+    originalPath: string;
+    newPath: string;
+    backupPath: string;
+    state: string;
+    updatedUtc: string;
+  };
+  originalExists: boolean;
+  newExists: boolean;
+  backupExists: boolean;
+  needsRollback: boolean;
+  recommendedAction: string;
+}
+
+export interface OrphanStagingFile {
+  path: string;
+  sizeBytes: number;
+  lastWriteUtc: string;
+  isAttached: boolean;
+  referencedByActiveJournal: boolean;
+}
+
+export interface RetainedBackupFile {
+  path: string;
+  sizeBytes: number;
+  lastWriteUtc: string;
+}
+
+export interface RecoveryScanResult {
+  scannedPath: string;
+  journals: DiscoveredJournal[];
+  undoJournals?: DiscoveredUndoJournal[];
+  orphanStagingFiles: OrphanStagingFile[];
+  backupFiles: RetainedBackupFile[];
+}
+
+export interface RecoveryActionResult {
+  rolledBackJournals: string[];
+  rolledBackUndoJournals?: string[];
+  cleanedUndoJournals?: string[];
+  cleanedStagingFiles: string[];
+  notes: string[];
+}
+
+export interface ProgressEventPayload {
+  phase: string;
+  percentComplete: number;
+  filesProcessed: number;
+  totalFiles: number;
+  hardLinksCreated: number;
+  reparsePointsCreated: number;
+  bytesCopied: number;
+  totalBytes: number;
+  currentPath: string;
+  message?: string | null;
+}
+
+export interface LogEventPayload {
+  level: string;
+  message: string;
+  timestampUtc: string;
+}
+
+export interface BridgeError extends Error {
+  exitCode: number;
+  errorCode: string;
+  occupyingProcesses?: OccupyingProcessInfo[];
+}
+
+export interface InvokeCallbacks {
+  requestId?: string;
+  onProgress?: (progress: ProgressEventPayload) => void;
+  onLog?: (log: LogEventPayload) => void;
+}

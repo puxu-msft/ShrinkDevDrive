@@ -1,0 +1,692 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+import { WebView2HostBridge, type HostEvent, type IHostBridge } from './bridge/hostBridge';
+import type {
+  EnvInfo,
+  InspectEnvelope,
+  InvokeCallbacks,
+  PlanShrinkEnvelope,
+  RecoveryActionResult,
+  RecoveryScanResult,
+  ShrinkWorkflowResult,
+  VhdxDiscoveryReport,
+} from './bridge/types';
+import { formatBytes, GIB, parseSizeInput } from './utils/format';
+
+class MockHostBridge implements IHostBridge {
+  public readonly isWebViewHost = true;
+  public readonly calls: Array<{ action: string; payload: unknown; callbacks?: InvokeCallbacks }> = [];
+  public readonly cancelledIds: string[] = [];
+  private readonly listeners = new Set<(ev: HostEvent) => void>();
+  private readonly handlers = new Map<string, (payload: unknown, callbacks?: InvokeCallbacks) => Promise<unknown>>();
+
+  public on(action: string, handler: (payload: unknown, callbacks?: InvokeCallbacks) => Promise<unknown>): this {
+    this.handlers.set(action, handler);
+    return this;
+  }
+
+  public emit(eventName: string, data: Record<string, unknown> | null): void {
+    for (const l of this.listeners) {
+      l({ eventName, data });
+    }
+  }
+
+  public async invoke<TResult>(action: string, payload?: unknown, callbacks?: InvokeCallbacks): Promise<TResult> {
+    this.calls.push({ action, payload, callbacks });
+    const handler = this.handlers.get(action);
+    if (!handler) {
+      return {} as TResult;
+    }
+    return (await handler(payload, callbacks)) as TResult;
+  }
+
+  public async cancel(targetRequestId: string): Promise<void> {
+    this.cancelledIds.push(targetRequestId);
+  }
+
+  public onHostEvent(listener: (event: HostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+}
+
+function createBaseBridge(): MockHostBridge {
+  const env: EnvInfo = {
+    osVersion: 'Microsoft Windows NT 10.0.26300.0',
+    dotNetRuntime: '10.0.15',
+    isAdministrator: false,
+    privileges: {
+      isAdministrator: false,
+      backupEnabled: false,
+      restoreEnabled: false,
+      securityEnabled: false,
+      takeOwnershipEnabled: false,
+    },
+    tokenPrivileges: [{ name: 'SeChangeNotifyPrivilege', isEnabled: true, enabledByDefault: true }],
+    devDriveStatus: { systemDevDriveEnabled: true, isDevDrive: false, isTrusted: false, rawQueryOutput: 'enabled' },
+    autoAttachVirtualDisks: [{ keyName: '{abc}', registeredPath: 'D:\\Dev\\DevDrive.vhdx' }],
+    workerExecutableExists: true,
+    systemTheme: 'light',
+  };
+
+  const discovery: VhdxDiscoveryReport = {
+    scannedUtc: '2026-12-06T00:00:00Z',
+    isAdministrator: false,
+    systemDevDriveEnabled: true,
+    items: [
+      {
+        id: 'vhdx:d:\\dev\\devdrive.vhdx',
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        displayName: 'DevWork (DevDrive.vhdx)',
+        existsOnDisk: true,
+        hostFileSizeBytes: 60 * GIB,
+        virtualSizeBytes: 120 * GIB,
+        allocationType: 'Dynamic',
+        isAutoAttachRegistered: true,
+        autoAttachKeyName: '{abc}',
+        isCurrentlyAttached: true,
+        diskNumber: 2,
+        volumeGuidPath: '\\\\?\\Volume{1111}\\',
+        mountPaths: ['E:\\'],
+        fileSystem: 'ReFS',
+        volumeLabel: 'DevWork',
+        totalVolumeBytes: 120 * GIB,
+        usedVolumeBytes: 30 * GIB,
+        freeVolumeBytes: 90 * GIB,
+        isDevDrive: true,
+        isDevDriveTrusted: true,
+        discoverySources: ['AutoAttachRegistry', 'MountedVirtualDisk', 'MountedVolume'],
+        notes: [],
+      },
+    ],
+    warnings: [],
+  };
+
+  const inspectEnv: InspectEnvelope = {
+    report: {
+      diskInfo: {
+        path: 'D:\\Dev\\DevDrive.vhdx',
+        format: 'Vhdx',
+        allocationType: 'Dynamic',
+        virtualSizeBytes: 120 * GIB,
+        physicalSizeBytes: 60 * GIB,
+        hostFileSizeBytes: 60 * GIB,
+        blockSizeBytes: 32 * 1024 * 1024,
+        logicalSectorSizeBytes: 512,
+        physicalSectorSizeBytes: 4096,
+        identifier: '11111111-1111-1111-1111-111111111111',
+        virtualDiskId: '11111111-1111-1111-1111-111111111111',
+        is4kAligned: true,
+        isLoaded: true,
+      },
+      wasAlreadyAttached: true,
+      physicalDrivePath: '\\\\.\\PhysicalDrive2',
+      volumes: [
+        {
+          volumeGuidPath: '\\\\?\\Volume{1111}\\',
+          mountPaths: ['E:\\'],
+          diskNumber: 2,
+          fileSystem: 'ReFS',
+          label: 'DevWork',
+          volumeSerialNumber: 123,
+          clusterSizeBytes: 4096,
+          totalBytes: 120 * GIB,
+          usedBytes: 30 * GIB,
+          freeBytes: 90 * GIB,
+          devDrive: { systemDevDriveEnabled: true, isDevDrive: true, isTrusted: true, rawQueryOutput: 'trusted' },
+        },
+      ],
+      autoAttachEntry: { keyName: '{abc}', registeredPath: 'D:\\Dev\\DevDrive.vhdx' },
+    },
+    estimatedMinimumSafeVirtualSizeBytes: 50 * GIB,
+    minimumSafeBasis: 'Dev Drive 50 GiB 最小限制',
+  };
+
+  return new MockHostBridge()
+    .on('env', async () => env)
+    .on('discover', async () => discovery)
+    .on('inspect', async () => inspectEnv)
+    .on('setTitleBarTheme', async () => ({ theme: 'light' }))
+    .on('revealInExplorer', async () => ({ revealed: 'D:\\Dev\\DevDrive.vhdx' }));
+}
+
+describe('ShrinkDevDrive Web UI', () => {
+  it('displays discovered Dev Drive cards and enforces 50 GiB Dev Drive floor guidance', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    render(<App bridge={bridge} />);
+
+    // Dashboard displays auto-discovered Dev Drive
+    expect(await screen.findByText('DevWork (DevDrive.vhdx)')).toBeInTheDocument();
+    expect(screen.getByText(/Dev Drive · 已信任/)).toBeInTheDocument();
+    expect(screen.getByText(/开机自动挂载/)).toBeInTheDocument();
+
+    // Open Workspace
+    await user.click(screen.getByRole('button', { name: /检查与收缩规划/ }));
+    const sizeInput = await screen.findByLabelText(/目标虚拟容量/);
+
+    // Enter 40GiB -> Dev Drive 50 GiB redline warning + downgrade checkbox appear
+    await user.clear(sizeInput);
+    await user.type(sizeInput, '40GiB');
+    expect(await screen.findByText(/Windows 强制 Dev Drive 最小容量为 50 GiB/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/--downgrade-devdrive/)).toBeInTheDocument();
+
+    // Enter 50GB (decimal SI) -> displays decimal unit clarification
+    await user.clear(sizeInput);
+    await user.type(sizeInput, '50GB');
+    expect(screen.getByText(/十进制 1000 进制单位/)).toBeInTheDocument();
+  });
+
+  it('shows Dry-Run hard blockers with occupying processes and allows retry', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+    const planSpy = vi.fn(async () => {
+      const resp: PlanShrinkEnvelope = {
+        requestedSize: { bytes: 60 * GIB, originalInput: '60GiB', unit: 'GiB', isDecimalUnit: false },
+        plan: {
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          inspection: (await bridge.invoke<InspectEnvelope>('inspect')).report,
+          recommendedStrategy: 'rebuildAndMigrate',
+          selectedStrategy: 'rebuildAndMigrate',
+          currentVirtualSizeBytes: 120 * GIB,
+          currentHostFileSizeBytes: 60 * GIB,
+          targetVirtualSizeBytes: 60 * GIB,
+          sourceUsedBytes: 30 * GIB,
+          estimatedMinimumSafeVirtualSizeBytes: 50 * GIB,
+          isDevDrive: true,
+          devDriveFloorApplies: true,
+          requiresElevation: true,
+          keepBackup: true,
+          allowOnlineSource: false,
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          hostStorageCheck: {
+            targetDirectory: 'D:\\Dev',
+            stagingDirectory: 'D:\\Dev',
+            backupDirectory: 'D:\\Dev',
+            isCrossVolumeStaging: false,
+            targetDriveFreeBytes: 200 * GIB,
+            stagingDriveFreeBytes: 200 * GIB,
+            estimatedRequiredStagingBytes: 35 * GIB,
+            estimatedRequiredTargetBytes: 35 * GIB,
+            hasSufficientSpace: true,
+          },
+          occupyingProcesses: [
+            { processId: 4242, processName: 'node', executablePath: 'E:\\tools\\node.exe', detectionSource: 'RestartManager' },
+          ],
+          blockers: [
+            { code: 'VOLUME_IN_USE', message: 'Volume E:\\ is in use by node (PID 4242).', remediation: 'Close node.exe' },
+          ],
+          warnings: [],
+          steps: ['Quiesce source VHDX', 'Migrate & verify'],
+          canProceed: false,
+        },
+      };
+      return resp;
+    });
+    bridge.on('planShrink', planSpy);
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    await screen.findByLabelText(/目标虚拟容量/);
+
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+
+    expect(await screen.findByText(/存在 1 项硬阻塞/)).toBeInTheDocument();
+    expect(screen.getAllByText(/node \(PID 4242\)/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole('button', { name: /确认并开始收缩/ })).not.toBeInTheDocument();
+
+    // Clicking retry re-invokes planShrink
+    await user.click(screen.getByRole('button', { name: /重新检测占用/ }));
+    await waitFor(() => expect(planSpy).toHaveBeenCalledTimes(2));
+  });
+
+  it('streams live progress, supports cancel, and renders before/after summary with explorer reveal', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    bridge.on('planShrink', async () => {
+      const resp: PlanShrinkEnvelope = {
+        requestedSize: { bytes: 60 * GIB, originalInput: '60GiB', unit: 'GiB', isDecimalUnit: false },
+        plan: {
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          inspection: (await bridge.invoke<InspectEnvelope>('inspect')).report,
+          recommendedStrategy: 'rebuildAndMigrate',
+          selectedStrategy: 'rebuildAndMigrate',
+          currentVirtualSizeBytes: 120 * GIB,
+          currentHostFileSizeBytes: 60 * GIB,
+          targetVirtualSizeBytes: 60 * GIB,
+          sourceUsedBytes: 30 * GIB,
+          estimatedMinimumSafeVirtualSizeBytes: 50 * GIB,
+          isDevDrive: true,
+          devDriveFloorApplies: true,
+          requiresElevation: true,
+          keepBackup: true,
+          allowOnlineSource: false,
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          hostStorageCheck: null,
+          occupyingProcesses: [],
+          blockers: [{ code: 'ELEVATION_REQUIRED', message: 'Needs UAC' }],
+          warnings: [],
+          steps: ['Rebuild & migrate', 'Verify SHA-256'],
+          canProceed: false,
+        },
+      };
+      return resp;
+    });
+
+    let resolveShrink!: (val: ShrinkWorkflowResult) => void;
+    bridge.on('shrink', (_payload, callbacks) => {
+      callbacks?.onProgress?.({
+        phase: 'Copying',
+        percentComplete: 62.5,
+        filesProcessed: 125,
+        totalFiles: 200,
+        hardLinksCreated: 40,
+        reparsePointsCreated: 8,
+        bytesCopied: 15 * GIB,
+        totalBytes: 24 * GIB,
+        currentPath: 'repo\\src\\app.ts',
+      });
+      callbacks?.onLog?.({ level: 'info', message: 'Worker hardened token', timestampUtc: '2026-12-06T00:00:00Z' });
+      return new Promise<ShrinkWorkflowResult>((res) => {
+        resolveShrink = res;
+      });
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    await screen.findByLabelText(/目标虚拟容量/);
+
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    await user.click(await screen.findByRole('button', { name: /确认并开始收缩/ }));
+    expect(screen.getByText(/触发一次 Windows UAC 提权/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /立即执行收缩/ }));
+
+    // Live progress is shown and Cancel button works
+    expect(await screen.findByText(/62\.5%/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /取消任务/ }));
+    expect(bridge.cancelledIds.length).toBe(1);
+
+    // Complete shrink and verify result comparison + reveal backup
+    await act(async () => {
+      resolveShrink({
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        executedStrategy: 'rebuildAndMigrate',
+        virtualSizeBeforeBytes: 120 * GIB,
+        virtualSizeAfterBytes: 60 * GIB,
+        hostFileSizeBeforeBytes: 60 * GIB,
+        hostFileSizeAfterBytes: 32 * GIB,
+        backupVhdxPath: 'D:\\Dev\\DevDrive.shrink-backup-20261206.vhdx',
+        verificationReport: {
+          passed: true,
+          sourceFiles: 200,
+          destinationFiles: 200,
+          hardLinkGroupsVerified: 12,
+          reparsePointsVerified: 8,
+          alternateDataStreamsVerified: 2,
+          filesHashed: 180,
+        },
+        totalDuration: '00:00:42',
+        notes: [],
+      });
+    });
+
+    expect(await screen.findByText(/Shrink 收缩成功/)).toBeInTheDocument();
+    expect(screen.getByText(/SHA-256 全通过/)).toBeInTheDocument();
+    expect(screen.getByText(/DevDrive\.shrink-backup-20261206\.vhdx/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /在资源管理器中定位/ }));
+    expect(
+      bridge.calls.some(
+        (c) =>
+          c.action === 'revealInExplorer' &&
+          (c.payload as { path: string }).path === 'D:\\Dev\\DevDrive.shrink-backup-20261206.vhdx',
+      ),
+    ).toBe(true);
+  });
+
+  it('scans and executes crash recovery and responds to native fileDropped host events', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let scannedCount = 0;
+    bridge.on('recoverScan', async (): Promise<RecoveryScanResult> => {
+      scannedCount++;
+      if (scannedCount === 1) {
+        return {
+          scannedPath: 'D:\\Dev',
+          journals: [
+            {
+              journalPath: 'D:\\Dev\\DevDrive.vhdx.shrink-journal.json',
+              journal: {
+                originalPath: 'D:\\Dev\\DevDrive.vhdx',
+                newPath: 'D:\\Dev\\DevDrive.shrink-staging-1.vhdx',
+                backupPath: 'D:\\Dev\\DevDrive.shrink-backup-1.vhdx',
+                state: 'swapped',
+                updatedUtc: '2026-12-06T00:00:00Z',
+              },
+              originalExists: true,
+              newExists: false,
+              backupExists: true,
+              needsRollback: true,
+              recommendedAction: 'Rollback required',
+            },
+          ],
+          orphanStagingFiles: [],
+          backupFiles: [{ path: 'D:\\Dev\\DevDrive.shrink-backup-1.vhdx', sizeBytes: 10 * GIB, lastWriteUtc: '2026-12-06T00:00:00Z' }],
+        };
+      }
+      return { scannedPath: 'D:\\Dev', journals: [], orphanStagingFiles: [], backupFiles: [] };
+    });
+
+    bridge.on('recoverApply', async (): Promise<RecoveryActionResult> => ({
+      rolledBackJournals: ['D:\\Dev\\DevDrive.vhdx.shrink-journal.json'],
+      cleanedStagingFiles: ['D:\\Dev\\DevDrive.shrink-staging-1.vhdx'],
+      notes: ['Rollback completed cleanly.'],
+    }));
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('DevWork (DevDrive.vhdx)');
+
+    // Navigate to Recovery view
+    await user.click(screen.getByRole('button', { name: /崩溃恢复与清理/ }));
+    const pathInput = screen.getByLabelText(/恢复扫描路径/);
+    await user.type(pathInput, 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+
+    expect(await screen.findByText(/待回滚：1 项/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /执行恢复与清理/ }));
+    await user.click(screen.getByRole('button', { name: /确认执行/ }));
+    expect(await screen.findByText(/恢复操作已完成/)).toBeInTheDocument();
+
+    // Native window drag-drop event opens Workspace directly
+    act(() => {
+      bridge.emit('fileDropped', { path: 'D:\\Dev\\DevDrive.vhdx' });
+    });
+    expect(await screen.findByLabelText(/目标虚拟容量/)).toBeInTheDocument();
+  });
+
+  it('parses IEC vs SI sizes accurately and bridges WebView2 progress/log/response messages', async () => {
+    expect(parseSizeInput('50GiB')).toEqual({ bytes: 50 * GIB, isDecimalUnit: false, unit: 'GiB' });
+    expect(parseSizeInput('50GB')).toEqual({ bytes: 50_000_000_000, isDecimalUnit: true, unit: 'GB' });
+    expect(parseSizeInput('invalid')).toBeNull();
+    expect(formatBytes(50 * GIB)).toBe('50.00 GiB');
+
+    const listeners: Array<(ev: { data: unknown }) => void> = [];
+    const posted: unknown[] = [];
+    const fakeWebView = {
+      postMessage(msg: unknown) {
+        posted.push(msg);
+      },
+      addEventListener(_type: 'message', cb: (ev: { data: unknown }) => void) {
+        listeners.push(cb);
+      },
+      removeEventListener(_type: 'message', cb: (ev: { data: unknown }) => void) {
+        const idx = listeners.indexOf(cb);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+
+    const wvBridge = new WebView2HostBridge(fakeWebView);
+    const progressSeen: number[] = [];
+    const reqPromise = wvBridge.invoke<{ ok: boolean }>('compact', { vhdxPath: 'D:\\x.vhdx' }, {
+      requestId: 'wv-1',
+      onProgress: (p) => progressSeen.push(p.percentComplete),
+    });
+
+    expect(posted).toHaveLength(1);
+    expect(listeners).toHaveLength(1);
+    const emitMsg = (data: unknown) => {
+      for (const cb of listeners) cb({ data });
+    };
+    emitMsg({
+      type: 'progress',
+      requestId: 'wv-1',
+      progress: {
+        phase: 'Compacting',
+        percentComplete: 50,
+        filesProcessed: 1,
+        totalFiles: 2,
+        hardLinksCreated: 0,
+        reparsePointsCreated: 0,
+        bytesCopied: 0,
+        totalBytes: 0,
+        currentPath: '',
+      },
+    });
+    emitMsg({ type: 'response', requestId: 'wv-1', ok: true, data: { ok: true } });
+
+    const result = await reqPromise;
+    expect(result.ok).toBe(true);
+    expect(progressSeen).toEqual([50]);
+  });
+
+  it('renders ReFsInPlace strategy badge, Dry-Run metrics, non-UAC offline indicator, and in-place execution summary', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    // Simulate a detached ReFS 3.14 VHDX (offline user-mode ReFsInPlace, no UAC!)
+    bridge.on('inspect', async (): Promise<InspectEnvelope> => ({
+      report: {
+        diskInfo: {
+          path: 'D:\\Dev\\Offline64T.vhdx',
+          format: 'Vhdx',
+          allocationType: 'Dynamic',
+          virtualSizeBytes: 2048 * GIB,
+          physicalSizeBytes: 600 * GIB,
+          hostFileSizeBytes: 600 * GIB,
+          blockSizeBytes: 32 * 1024 * 1024,
+          logicalSectorSizeBytes: 512,
+          physicalSectorSizeBytes: 4096,
+          identifier: '22222222-2222-2222-2222-222222222222',
+          virtualDiskId: '22222222-2222-2222-2222-222222222222',
+          is4kAligned: true,
+          isLoaded: false,
+        },
+        wasAlreadyAttached: false,
+        physicalDrivePath: null,
+        volumes: [],
+        autoAttachEntry: null,
+        reFsInPlaceSummary: {
+          isReFs: true,
+          version: '3.14',
+          clusterSizeBytes: 4096,
+          totalContainers: 32767,
+          totalClusters: 32767 * 16384,
+          partitionOffsetBytes: 16 * 1024 * 1024,
+          partitionLengthBytes: 2047 * GIB,
+          supportsInPlaceShrink: true,
+          unsupportedReason: null,
+          isCleanlyDismounted: true,
+          hasPendingVhdxLog: false,
+          checksumsVerified: 25000,
+          checksumsFailed: 0,
+          activeDataContainers: 500,
+          allocatedDataBytes: 25 * GIB,
+          emptyContainerAllocPoolBands: 5200,
+          emptySmallAllocPoolBands: 200,
+          reclaimableMetadataPoolBytes: 337 * GIB,
+          redoLogBands: 32,
+        },
+      },
+      estimatedMinimumSafeVirtualSizeBytes: 40 * GIB,
+      minimumSafeBasis: 'ReFS 3.14 离线只读原地估算',
+    }));
+
+    bridge.on('planShrink', async (): Promise<PlanShrinkEnvelope> => ({
+      requestedSize: { bytes: 1500 * GIB, originalInput: '1500GiB', unit: 'GiB', isDecimalUnit: false },
+      plan: {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        inspection: (await bridge.invoke<InspectEnvelope>('inspect')).report,
+        recommendedStrategy: 'reFsInPlace',
+        selectedStrategy: 'reFsInPlace',
+        currentVirtualSizeBytes: 2048 * GIB,
+        currentHostFileSizeBytes: 600 * GIB,
+        targetVirtualSizeBytes: 1500 * GIB,
+        sourceUsedBytes: 25 * GIB,
+        estimatedMinimumSafeVirtualSizeBytes: 40 * GIB,
+        isDevDrive: false,
+        devDriveFloorApplies: false,
+        requiresElevation: false,
+        keepBackup: false,
+        allowOnlineSource: false,
+        stagingDirectory: 'D:\\Dev',
+        backupDirectory: 'D:\\Dev',
+        hostStorageCheck: {
+          targetDirectory: 'D:\\Dev',
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          isCrossVolumeStaging: false,
+          targetDriveFreeBytes: 300 * GIB,
+          stagingDriveFreeBytes: 300 * GIB,
+          estimatedRequiredStagingBytes: 19 * GIB,
+          estimatedRequiredTargetBytes: 0,
+          hasSufficientSpace: true,
+        },
+        occupyingProcesses: [],
+        blockers: [],
+        warnings: [],
+        steps: ['Open detached VHDX', 'Create .shrink-undo', 'Relocate 299 containers'],
+        inPlaceSummary: {
+          oldTotalContainers: 1048575,
+          targetTotalContainers: 23999,
+          containersToRelocate: 299,
+          containerRelocationSpanBytes: 18 * GIB,
+          allocatedDataToRelocateBytes: 10 * GIB,
+          reclaimedEmptyContainerAllocBands: 5228,
+          reclaimedEmptySmallAllocBands: 199,
+          reclaimedMetadataPoolBytes: 339 * GIB,
+          highRegionVhdxHostBytes: 183 * GIB,
+          estimatedHostBytesReclaimed: 165 * GIB,
+          estimatedUndoJournalBytes: 19 * GIB,
+          checkpoint0Relocated: false,
+          checkpoint1Relocated: true,
+          isLiveMountedSampling: false,
+        },
+        canProceed: true,
+      },
+    }));
+
+    bridge.on('shrink', async (_payload, callbacks): Promise<ShrinkWorkflowResult> => {
+      callbacks?.onProgress?.({
+        phase: 'RelocatingContainers',
+        percentComplete: 45,
+        filesProcessed: 150,
+        totalFiles: 299,
+        hardLinksCreated: 0,
+        reparsePointsCreated: 0,
+        bytesCopied: 9 * GIB,
+        totalBytes: 18 * GIB,
+        currentPath: '',
+        message: 'Relocating container 0x40AEC',
+      });
+      return {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        executedStrategy: 'reFsInPlace',
+        virtualSizeBeforeBytes: 2048 * GIB,
+        virtualSizeAfterBytes: 1500 * GIB,
+        hostFileSizeBeforeBytes: 600 * GIB,
+        hostFileSizeAfterBytes: 435 * GIB,
+        backupVhdxPath: null,
+        inPlaceResult: {
+          oldTotalContainers: 1048575,
+          newTotalContainers: 23999,
+          containersRelocated: 299,
+          dataBytesRelocated: 18 * GIB,
+          reclaimedEmptyContainerAllocBands: 5228,
+          reclaimedEmptySmallAllocBands: 199,
+          reclaimedMetadataPoolBytes: 339 * GIB,
+          postShrinkChecksumsVerified: 563,
+          postShrinkChecksumsFailed: 0,
+          mountVerificationPassed: true,
+          rolledBack: false,
+        },
+        totalDuration: '00:00:25',
+        notes: [],
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    expect(await screen.findByText(/支持原地缩容/)).toBeInTheDocument();
+
+    // Open advanced options and verify ReFsInPlace strategy selector option exists
+    await user.click(screen.getByRole('button', { name: /高级选项/ }));
+    expect(screen.getByRole('option', { name: /ReFS 原地缩容/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    expect(await screen.findByText(/原地缩容 · 免全盘双份复制 · 原样保留 CoW\/硬链接/)).toBeInTheDocument();
+    expect(screen.getByText(/无需 UAC，免提权离线执行/)).toBeInTheDocument();
+    expect(screen.getByText(/299 个容器/)).toBeInTheDocument();
+    expect(screen.getByText(/339\.00 GiB/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /确认并开始收缩/ }));
+    expect(screen.getByText(/不会触发 Windows UAC/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /立即执行收缩/ }));
+    expect(await screen.findByText(/563 项校验 0 失败/)).toBeInTheDocument();
+    expect(screen.getByText(/真实 refs\.sys 挂载通过/)).toBeInTheDocument();
+  });
+
+  it('discovers and rolls back .shrink-undo in-place undo journals in RecoveryView', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let scanCall = 0;
+    bridge.on('recoverScan', async (): Promise<RecoveryScanResult> => {
+      scanCall++;
+      if (scanCall === 1) {
+        return {
+          scannedPath: 'D:\\Dev',
+          journals: [],
+          undoJournals: [
+            {
+              journalPath: 'D:\\Dev\\DevDrive.vhdx.shrink-undo',
+              targetVhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+              originalFileLengthBytes: 60 * GIB,
+              journalSizeBytes: 256 * 1024 * 1024,
+              createdUtc: '2026-12-06T02:00:00Z',
+              validEntryCount: 14,
+              isHeaderValid: true,
+              targetExists: true,
+              targetIsAttached: false,
+              needsRollback: true,
+              recommendedAction: 'Incomplete in-place shrink detected; roll back undo journal.',
+            },
+          ],
+          orphanStagingFiles: [],
+          backupFiles: [],
+        };
+      }
+      return { scannedPath: 'D:\\Dev', journals: [], undoJournals: [], orphanStagingFiles: [], backupFiles: [] };
+    });
+
+    bridge.on('recoverApply', async (): Promise<RecoveryActionResult> => ({
+      rolledBackJournals: [],
+      rolledBackUndoJournals: ['D:\\Dev\\DevDrive.vhdx.shrink-undo'],
+      cleanedUndoJournals: [],
+      cleanedStagingFiles: [],
+      notes: ['Rolled back in-place undo journal cleanly.'],
+    }));
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('DevWork (DevDrive.vhdx)');
+
+    await user.click(screen.getByRole('button', { name: /崩溃恢复与清理/ }));
+    await user.type(screen.getByLabelText(/恢复扫描路径/), 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+
+    expect(await screen.findByText(/发现的原地缩容撤销日志 \(\.shrink-undo\)/)).toBeInTheDocument();
+    expect(screen.getByText(/已录 14 帧/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /执行恢复与清理/ }));
+    await user.click(screen.getByRole('button', { name: /确认执行/ }));
+    expect(await screen.findByText(/已回滚原地撤销日志：/)).toBeInTheDocument();
+  });
+});

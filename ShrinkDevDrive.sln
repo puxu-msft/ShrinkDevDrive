@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShrinkDevDrive.Core", "src\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShrinkDevDrive.Cli", "src\ShrinkDevDrive.Cli\ShrinkDevDrive.Cli.csproj", "{E8C71617-A841-4ED9-87A4-757EA96B67B8}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShrinkDevDrive.App", "src\ShrinkDevDrive.App\ShrinkDevDrive.App.csproj", "{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -43,6 +45,18 @@ Global
 		{E8C71617-A841-4ED9-87A4-757EA96B67B8}.Release|x64.Build.0 = Release|Any CPU
 		{E8C71617-A841-4ED9-87A4-757EA96B67B8}.Release|x86.ActiveCfg = Release|Any CPU
 		{E8C71617-A841-4ED9-87A4-757EA96B67B8}.Release|x86.Build.0 = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|x64.Build.0 = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Debug|x86.Build.0 = Debug|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|x64.ActiveCfg = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|x64.Build.0 = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|x86.ActiveCfg = Release|Any CPU
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -50,5 +64,6 @@ Global
 	GlobalSection(NestedProjects) = preSolution
 		{25E56B14-53F3-4E02-9154-63F36EE2B26E} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{E8C71617-A841-4ED9-87A4-757EA96B67B8} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{7F6B81A0-5D9C-4A27-B231-9E45C2E3F104} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

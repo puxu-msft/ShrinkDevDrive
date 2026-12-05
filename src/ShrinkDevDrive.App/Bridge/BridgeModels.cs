@@ -1,0 +1,82 @@
+using System.Text.Json;
+using ShrinkDevDrive.Core.Ipc;
+using ShrinkDevDrive.Core.Volume;
+using ShrinkDevDrive.Core.Workflows;
+
+namespace ShrinkDevDrive.App.Bridge;
+
+public sealed record BridgeRequest(
+    string RequestId,
+    string Action,
+    JsonElement? Payload = null);
+
+public sealed record BridgeOutboundMessage(
+    string Type,
+    string? RequestId = null,
+    bool? Ok = null,
+    JsonElement? Data = null,
+    int? ExitCode = null,
+    string? ErrorCode = null,
+    string? ErrorMessage = null,
+    IReadOnlyList<OccupyingProcessInfo>? OccupyingProcesses = null,
+    IpcProgressPayload? Progress = null,
+    IpcLogPayload? Log = null,
+    string? EventName = null);
+
+public sealed record BridgeInspectPayload(
+    string VhdxPath,
+    bool AttachReadOnly = false);
+
+public sealed record BridgeCompactPayload(
+    string VhdxPath,
+    bool ReTrimBeforeCompact = true,
+    bool ZeroScan = true,
+    bool UseElevatedWorker = false);
+
+public sealed record BridgeShrinkPayload(
+    string VhdxPath,
+    string? TargetSizeInput = null,
+    ulong? TargetVirtualSizeBytes = null,
+    ShrinkStrategy Strategy = ShrinkStrategy.Auto,
+    bool AllowRebuildFallbackForNtfs = true,
+    bool VerifyContentHashes = true,
+    bool KeepBackup = true,
+    bool RestoreDriveLetter = true,
+    bool DowngradeDevDriveToStandardReFs = false,
+    bool AllowOnlineSource = false,
+    string? StagingDirectory = null,
+    bool UseElevatedWorker = false,
+    bool ReclaimExcessMetadataPools = true);
+
+public sealed record BridgeRecoverScanPayload(
+    string Path,
+    bool Recursive = false);
+
+public sealed record BridgeRecoverApplyPayload(
+    string Path,
+    bool Recursive = false,
+    bool Rollback = true,
+    bool CleanupStaging = true,
+    bool DeleteJournal = false,
+    bool Elevated = false);
+
+public sealed record BridgeCancelPayload(string TargetRequestId);
+
+public sealed record BridgePickPayload(string? InitialDirectory = null);
+
+public sealed record BridgeRevealPayload(string Path);
+
+public sealed record BridgeThemePayload(string Theme);
+
+public interface IAppNativeServices
+{
+    Task<string?> PickVhdxFileAsync(string? initialDirectory = null);
+
+    Task<string?> PickDirectoryAsync(string? initialDirectory = null);
+
+    void RevealInExplorer(string path);
+
+    string GetSystemTheme();
+
+    void ApplyTitleBarTheme(string theme);
+}

@@ -1,0 +1,40 @@
+<Window x:Class="ShrinkDevDrive.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="ShrinkDevDrive"
+        Width="1260"
+        Height="840"
+        MinWidth="960"
+        MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        AllowDrop="True"
+        PreviewDragOver="Window_PreviewDragOver"
+        PreviewDrop="Window_PreviewDrop"
+        Background="#F3F3F3">
+  <Grid>
+    <wv2:WebView2 x:Name="WebView" />
+
+    <Border x:Name="DropOverlay"
+            Visibility="Collapsed"
+            Background="#CC0F172A"
+            BorderBrush="#38BDF8"
+            BorderThickness="2"
+            CornerRadius="12"
+            Margin="20"
+            IsHitTestVisible="False">
+      <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+        <TextBlock Text="释放以加载 VHDX 文件"
+                   Foreground="White"
+                   FontSize="22"
+                   FontWeight="SemiBold"
+                   HorizontalAlignment="Center" />
+        <TextBlock Text="支持直接拖入任意本地 .vhdx 虚拟磁盘（只读安全检查，不修改磁盘）"
+                   Foreground="#CBD5E1"
+                   FontSize="13"
+                   Margin="0,8,0,0"
+                   HorizontalAlignment="Center" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>

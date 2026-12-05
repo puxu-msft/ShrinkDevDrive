@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --surface-canvas: #f3f3f3;
+    --surface-card: rgba(255, 255, 255, 0.86);
+    --surface-subtle: #eaeef3;
+    --border-subtle: rgba(15, 23, 42, 0.1);
+    --text-primary: #1a1f29;
+    --text-secondary: #526072;
+    --accent: #0067c0;
+    --accent-hover: #005a9e;
+  }
+
+  .dark {
+    --surface-canvas: #202020;
+    --surface-card: rgba(43, 43, 43, 0.88);
+    --surface-subtle: #2d2d2d;
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --text-primary: #f3f4f6;
+    --text-secondary: #a1a8b3;
+    --accent: #4cc2ff;
+    --accent-hover: #70cfff;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
+  code,
+  pre,
+  .font-mono-data {
+    font-family: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.fluent-card {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  backdrop-filter: blur(18px);
+}
+
+.fluent-subtle {
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
