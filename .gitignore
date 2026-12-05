@@ -1,0 +1,23 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+
+# Temporary VHDX / test artifacts
+*.vhdx
+*.vhd
+*.tmp
+.poc-temp/
+
+# Frontend build / dependencies
+node_modules/
+*.tsbuildinfo
+src/ShrinkDevDrive.Web/dist/
+src/ShrinkDevDrive.App/wwwroot/
