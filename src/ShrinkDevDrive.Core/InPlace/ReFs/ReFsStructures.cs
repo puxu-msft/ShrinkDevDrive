@@ -1,0 +1,200 @@
+namespace ShrinkDevDrive.Core.InPlace.ReFs;
+
+public sealed record ReFsVbr(
+    ulong SectorOffsetInVolume,
+    string Signature,
+    string FsrsSignature,
+    ushort Length,
+    ushort StoredChecksum,
+    ushort ComputedChecksum,
+    ulong TotalSectors,
+    uint BytesPerSector,
+    uint SectorsPerCluster,
+    byte MajorVersion,
+    byte MinorVersion,
+    ulong VolumeSerialNumber,
+    ulong BytesPerContainer,
+    byte[] RawBytes)
+{
+    public bool IsValidSignature => Signature == "ReFS" && FsrsSignature == "FSRS";
+    public bool IsChecksumValid => IsValidSignature && StoredChecksum == ComputedChecksum;
+    public uint BytesPerCluster => BytesPerSector * SectorsPerCluster;
+    public ulong TotalClusters => SectorsPerCluster == 0 ? 0 : TotalSectors / SectorsPerCluster;
+    public uint MetadataPageSizeBytes => BytesPerCluster == 4096 ? 16384u : BytesPerCluster;
+    public uint ClustersPerMetadataPage => BytesPerCluster == 0 ? 0 : MetadataPageSizeBytes / BytesPerCluster;
+    public uint ClustersPerContainer => BytesPerCluster == 0 ? 0 : (uint)(BytesPerContainer / BytesPerCluster);
+    public ulong TotalContainers => ClustersPerContainer == 0 ? 0 : TotalClusters / ClustersPerContainer;
+    public int ContainerShift => BytesPerCluster == 4096 ? 15 : 11;
+    public ulong ContainerClusterMask => BytesPerCluster == 4096 ? 0x3FFFUL : 0x3FFUL;
+}
+
+public sealed record ReFsPageHeader(
+    string Signature,
+    uint FixedFlags,
+    ulong SequenceOrVersion,
+    Guid VolumeSignature,
+    ulong Lcn0,
+    ulong Lcn1,
+    ulong Lcn2,
+    ulong Lcn3,
+    ulong TableIdLow,
+    ulong TableIdHigh)
+{
+    public const int SizeBytes = 0x50;
+
+    public ulong[] GetActiveLcns(int count)
+    {
+        var all = new[] { Lcn0, Lcn1, Lcn2, Lcn3 };
+        var take = Math.Clamp(count, 1, 4);
+        var result = new ulong[take];
+        Array.Copy(all, result, take);
+        return result;
+    }
+}
+
+public sealed record ReFsPageReference(
+    ulong Lcn0,
+    ulong Lcn1,
+    ulong Lcn2,
+    ulong Lcn3,
+    ushort Flags,
+    byte ChecksumType,
+    byte ChecksumOffsetInRef,
+    ushort ChecksumLength,
+    ushort ChecksumAllocatedLength,
+    byte[] StoredChecksum,
+    byte[] RawBytes)
+{
+    public bool IsEmpty => Lcn0 == 0 && Lcn1 == 0 && Lcn2 == 0 && Lcn3 == 0;
+}
+
+public sealed record ReFsSuperblock(
+    string Role,
+    ulong PhysicalLcn,
+    int PageSizeBytes,
+    ReFsPageHeader Header,
+    Guid SuperblockGuid,
+    ulong Unknown60,
+    ulong VirtualClock,
+    uint CheckpointsOffset,
+    uint CheckpointsCount,
+    uint SelfDescriptorOffset,
+    uint SelfDescriptorLength,
+    IReadOnlyList<ulong> CheckpointLcns,
+    ReFsPageReference SelfDescriptor,
+    bool IsSelfChecksumValid,
+    ReFsChecksumAlgorithm MatchedAlgorithm,
+    bool MatchedSkipRange,
+    byte[] RawBytes);
+
+public sealed record ReFsCheckpointRootEntry(
+    int RootIndex,
+    uint EntryOffsetInChkp,
+    uint EntryLength,
+    ReFsPageReference PageRef);
+
+public sealed record ReFsCheckpoint(
+    int SlotIndex,
+    ulong PhysicalLcn,
+    int PageSizeBytes,
+    ReFsPageHeader Header,
+    ushort MajorVersion,
+    ushort MinorVersion,
+    uint SelfDescriptorOffset,
+    uint SelfDescriptorLength,
+    ulong VirtualClock,
+    ulong AllocatorClock,
+    ReFsPageReference SelfDescriptor,
+    bool IsSelfChecksumValid,
+    ReFsChecksumAlgorithm MatchedAlgorithm,
+    bool MatchedSkipRange,
+    IReadOnlyList<ReFsCheckpointRootEntry> Roots,
+    byte[] RawBytes);
+
+public sealed record ReFsBPlusRow(
+    int RowIndex,
+    int RowOffsetInNode,
+    uint RawOffsetEntry,
+    uint RowLength,
+    ushort RowFlags,
+    bool IsDeleted,
+    byte[] Key,
+    byte[] Value);
+
+public sealed record ReFsBPlusPage(
+    ulong VirtualOrPhysicalLcn,
+    ulong ResolvedPhysicalLcn,
+    bool IsPhysicalAddressed,
+    ReFsPageHeader Header,
+    uint TableHeaderDataOffset,
+    byte[] TableDescriptorBytes,
+    byte TreeLevel,
+    byte NodeFlags,
+    uint DataAreaStart,
+    uint DataAreaEnd,
+    uint FreeDataBytes,
+    uint RowOffsetsStart,
+    uint RowCount,
+    uint RowOffsetsEnd,
+    bool IsChecksumValid,
+    string? ChecksumNote,
+    IReadOnlyList<ReFsBPlusRow> Rows);
+
+public sealed record ReFsContainerMapping(
+    ulong ContainerId,
+    ulong PhysicalStartCluster,
+    ulong PhysicalLengthClusters,
+    ulong SecondaryStartOrFlags,
+    uint RowValueLength,
+    byte[] RawKey,
+    byte[] RawValue);
+
+public sealed record ReFsTreeAudit(
+    int RootIndex,
+    ulong TableIdLow,
+    ulong TableIdHigh,
+    bool IsPhysicalAddressed,
+    ulong RootLcn,
+    int TotalPagesVisited,
+    int InternalPages,
+    int LeafPages,
+    int LiveRows,
+    int DeletedRows,
+    int ChecksumPassed,
+    int ChecksumFailed,
+    byte[] RootTableDescriptorBytes,
+    IReadOnlyList<string> Errors);
+
+public sealed record ReFsChecksumFailure(
+    string Context,
+    ulong Lcn,
+    byte ChecksumType,
+    string StoredHex,
+    string ExpectedHex,
+    string? ProbeHit);
+
+public sealed record ReFsPhysicalBandSummary(
+    ulong TotalContainers,
+    ulong MappedContainerCount,
+    ulong HighestMappedPhysicalContainerIndex,
+    ulong ContainersAtOrAboveThreshold,
+    IReadOnlyDictionary<ulong, ReFsContainerMapping> PhysicalStartClusterToContainer);
+
+public sealed record ReFsVolumeSnapshot(
+    ulong PartitionOffsetBytes,
+    ulong PartitionLengthBytes,
+    ReFsVbr PrimaryVbr,
+    ReFsVbr BackupVbr,
+    ReFsSuperblock PrimarySuperblock,
+    ReFsSuperblock BackupSuperblock1,
+    ReFsSuperblock BackupSuperblock2,
+    IReadOnlyList<ReFsCheckpoint> Checkpoints,
+    ReFsCheckpoint ActiveCheckpoint,
+    IReadOnlyList<ReFsTreeAudit> Trees,
+    IReadOnlyList<ReFsContainerMapping> ContainerTable7,
+    IReadOnlyList<ReFsContainerMapping> ContainerTable8,
+    bool ContainerTablesMatch,
+    int TotalChecksumsVerified,
+    int TotalChecksumsFailed,
+    IReadOnlyList<ReFsChecksumFailure> ChecksumFailures,
+    IReadOnlyList<string> DiagnosticNotes);

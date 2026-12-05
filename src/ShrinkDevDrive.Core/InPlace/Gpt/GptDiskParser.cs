@@ -1,0 +1,212 @@
+using System.Buffers.Binary;
+using System.Text;
+
+namespace ShrinkDevDrive.Core.InPlace.Gpt;
+
+/// <summary>
+/// Pure C# UEFI GPT & Protective MBR parser with strict IEEE CRC-32 validation.
+/// </summary>
+public static class GptDiskParser
+{
+    private const uint IeeeCrc32Poly = 0xEDB88320u;
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
+    private static ReadOnlySpan<byte> GptSignature => "EFI PART"u8;
+
+    private static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            var crc = i;
+            for (var b = 0; b < 8; b++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ IeeeCrc32Poly : crc >> 1;
+            }
+            table[i] = crc;
+        }
+        return table;
+    }
+
+    public static uint ComputeIeeeCrc32(ReadOnlySpan<byte> data)
+    {
+        uint crc = 0xFFFF_FFFFu;
+        for (var i = 0; i < data.Length; i++)
+        {
+            crc = Crc32Table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+        }
+        return ~crc;
+    }
+
+    public static uint ComputeGptHeaderCrc32(ReadOnlySpan<byte> headerBytes, uint headerSize)
+    {
+        if (headerSize < 92 || headerSize > (uint)headerBytes.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(headerSize), $"Invalid GPT header size {headerSize}.");
+        }
+
+        Span<byte> copy = headerSize <= 512 ? stackalloc byte[(int)headerSize] : new byte[headerSize];
+        headerBytes.Slice(0, (int)headerSize).CopyTo(copy);
+        copy.Slice(16, 4).Clear();
+        return ComputeIeeeCrc32(copy);
+    }
+
+    public static GptDiskLayout Parse(IVirtualBlockDevice device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        var sectorSize = device.LogicalSectorSizeBytes;
+        if (sectorSize < 512 || (sectorSize & (sectorSize - 1)) != 0)
+        {
+            throw new InvalidDataException($"Unsupported logical sector size: {sectorSize}.");
+        }
+
+        var totalSectors = device.VirtualDiskSizeBytes / sectorSize;
+        if (totalSectors < 68)
+        {
+            throw new InvalidDataException($"Virtual disk too small for GPT ({totalSectors} sectors).");
+        }
+
+        // LBA 0: Protective MBR
+        var mbrBuf = new byte[sectorSize];
+        device.Read(0, mbrBuf);
+        var mbr = ParseProtectiveMbr(mbrBuf);
+
+        // LBA 1: Primary GPT Header + Partition Entries
+        var primaryBuf = new byte[sectorSize];
+        device.Read(sectorSize, primaryBuf);
+        var (primaryHeader, primaryArrayRaw) = ParseHeaderAndArray(device, 1, primaryBuf, sectorSize);
+
+        // Backup GPT Header (typically Last LBA = totalSectors - 1)
+        var backupLba = primaryHeader.IsSignatureValid && primaryHeader.AlternateLba > 1 && primaryHeader.AlternateLba < totalSectors
+            ? primaryHeader.AlternateLba
+            : totalSectors - 1;
+
+        GptHeader? backupHeader = null;
+        byte[]? backupArrayRaw = null;
+        if (backupLba < totalSectors)
+        {
+            var backupBuf = new byte[sectorSize];
+            device.Read(backupLba * sectorSize, backupBuf);
+            (backupHeader, backupArrayRaw) = ParseHeaderAndArray(device, backupLba, backupBuf, sectorSize);
+        }
+
+        var partitions = ParsePartitionEntries(primaryArrayRaw, primaryHeader.NumberOfPartitionEntries, primaryHeader.SizeOfPartitionEntry);
+        var arraysMatch = backupArrayRaw is not null && primaryArrayRaw.AsSpan().SequenceEqual(backupArrayRaw);
+
+        return new GptDiskLayout(
+            LogicalSectorSizeBytes: sectorSize,
+            TotalSectors: totalSectors,
+            ProtectiveMbr: mbr,
+            PrimaryHeader: primaryHeader,
+            BackupHeader: backupHeader,
+            Partitions: partitions,
+            BackupPartitionArrayMatchesPrimary: arraysMatch);
+    }
+
+    private static ProtectiveMbrInfo ParseProtectiveMbr(ReadOnlySpan<byte> mbr)
+    {
+        var bootSig = mbr[510] == 0x55 && mbr[511] == 0xAA;
+        for (var i = 0; i < 4; i++)
+        {
+            var off = 446 + i * 16;
+            var type = mbr[off + 4];
+            if (type == 0xEE)
+            {
+                var startLba = BinaryPrimitives.ReadUInt32LittleEndian(mbr.Slice(off + 8, 4));
+                var sizeLba = BinaryPrimitives.ReadUInt32LittleEndian(mbr.Slice(off + 12, 4));
+                return new ProtectiveMbrInfo(bootSig, true, type, startLba, sizeLba);
+            }
+        }
+        return new ProtectiveMbrInfo(bootSig, false, mbr[446 + 4], 0, 0);
+    }
+
+    private static (GptHeader Header, byte[] RawArray) ParseHeaderAndArray(
+        IVirtualBlockDevice device,
+        ulong lba,
+        ReadOnlySpan<byte> sector,
+        uint sectorSize)
+    {
+        var sigOk = sector.Slice(0, 8).SequenceEqual(GptSignature);
+        var revision = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(8, 4));
+        var headerSize = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(12, 4));
+        var storedHeaderCrc = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(16, 4));
+        var myLba = BinaryPrimitives.ReadUInt64LittleEndian(sector.Slice(24, 8));
+        var altLba = BinaryPrimitives.ReadUInt64LittleEndian(sector.Slice(32, 8));
+        var firstUsable = BinaryPrimitives.ReadUInt64LittleEndian(sector.Slice(40, 8));
+        var lastUsable = BinaryPrimitives.ReadUInt64LittleEndian(sector.Slice(48, 8));
+        var diskGuid = new Guid(sector.Slice(56, 16));
+        var partEntryLba = BinaryPrimitives.ReadUInt64LittleEndian(sector.Slice(72, 8));
+        var numEntries = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(80, 4));
+        var entrySize = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(84, 4));
+        var storedArrayCrc = BinaryPrimitives.ReadUInt32LittleEndian(sector.Slice(88, 4));
+
+        var computedHeaderCrc = sigOk && headerSize >= 92 && headerSize <= sectorSize
+            ? ComputeGptHeaderCrc32(sector, headerSize)
+            : 0u;
+
+        byte[] rawArray = [];
+        uint computedArrayCrc = 0u;
+        if (sigOk && numEntries > 0 && numEntries <= 4096 && entrySize >= 128 && entrySize <= 1024)
+        {
+            var arrayLen = (ulong)numEntries * entrySize;
+            var arrayOffset = partEntryLba * sectorSize;
+            if (arrayOffset <= device.VirtualDiskSizeBytes && arrayLen <= device.VirtualDiskSizeBytes - arrayOffset)
+            {
+                rawArray = new byte[arrayLen];
+                device.Read(arrayOffset, rawArray);
+                computedArrayCrc = ComputeIeeeCrc32(rawArray);
+            }
+        }
+
+        var header = new GptHeader(
+            Lba: lba,
+            Revision: revision,
+            HeaderSize: headerSize,
+            StoredHeaderCrc32: storedHeaderCrc,
+            ComputedHeaderCrc32: computedHeaderCrc,
+            MyLba: myLba,
+            AlternateLba: altLba,
+            FirstUsableLba: firstUsable,
+            LastUsableLba: lastUsable,
+            DiskGuid: diskGuid,
+            PartitionEntryLba: partEntryLba,
+            NumberOfPartitionEntries: numEntries,
+            SizeOfPartitionEntry: entrySize,
+            StoredPartitionArrayCrc32: storedArrayCrc,
+            ComputedPartitionArrayCrc32: computedArrayCrc,
+            IsSignatureValid: sigOk);
+
+        return (header, rawArray);
+    }
+
+    private static List<GptPartitionEntry> ParsePartitionEntries(ReadOnlySpan<byte> rawArray, uint count, uint entrySize)
+    {
+        var list = new List<GptPartitionEntry>();
+        if (rawArray.IsEmpty || entrySize < 128)
+        {
+            return list;
+        }
+
+        for (var i = 0; i < (int)count; i++)
+        {
+            var off = i * (int)entrySize;
+            if (off + 128 > rawArray.Length)
+            {
+                break;
+            }
+            var slice = rawArray.Slice(off, (int)entrySize);
+            var typeGuid = new Guid(slice.Slice(0, 16));
+            if (typeGuid == Guid.Empty)
+            {
+                continue;
+            }
+            var uniqueGuid = new Guid(slice.Slice(16, 16));
+            var startLba = BinaryPrimitives.ReadUInt64LittleEndian(slice.Slice(32, 8));
+            var endLba = BinaryPrimitives.ReadUInt64LittleEndian(slice.Slice(40, 8));
+            var attributes = BinaryPrimitives.ReadUInt64LittleEndian(slice.Slice(48, 8));
+            var name = Encoding.Unicode.GetString(slice.Slice(56, 72)).TrimEnd('\0');
+            list.Add(new GptPartitionEntry(i, typeGuid, uniqueGuid, startLba, endLba, attributes, name));
+        }
+
+        return list;
+    }
+}
