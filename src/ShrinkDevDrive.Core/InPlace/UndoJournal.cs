@@ -629,6 +629,184 @@ public sealed class UndoJournal : IDisposable
             $"Undo journal '{journalPath}' failed integrity verification ({scan.IntegrityStatus} at offset {scan.FirstErrorOffset:N0}: {scan.FirstErrorMessage}); refusing rollback to protect target VHDX.");
     }
 
+    /// <summary>
+    /// Performs the same Stage 1 / Stage 2 VHDX file-length and header generation compatibility checks as
+    /// <see cref="VerifyTargetStreamBeforeReplay"/> strictly read-only (<c>FileShare.ReadWrite | FileShare.Delete</c>),
+    /// allowing RecoveryService to validate generation compatibility during Scan and BEFORE detaching a mounted VHDX (SR-02).
+    /// </summary>
+    public static bool TryVerifyTargetGenerationReadOnly(
+        UndoJournalHeaderInfo info,
+        string targetVhdxPath,
+        out string? mismatchReason)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetVhdxPath);
+
+        var hasGenerationGuards = info.PreFileWriteGuid != Guid.Empty || info.PreDataWriteGuid != Guid.Empty;
+        if (!hasGenerationGuards && info.JournalKind != UndoJournalKind.Stage2MiniBatUndo)
+        {
+            mismatchReason = null;
+            return true;
+        }
+
+        try
+        {
+            using var tfs = new FileStream(
+                Path.GetFullPath(targetVhdxPath),
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                4096,
+                FileOptions.RandomAccess);
+
+            return CheckTargetStreamGeneration(
+                info.JournalPath,
+                targetVhdxPath,
+                info.JournalKind,
+                info.OriginalFileLength,
+                info.PreSequenceNumber,
+                info.PreFileWriteGuid,
+                info.PreDataWriteGuid,
+                info.PreLogGuid,
+                info.ExpectedPostFileWriteGuid,
+                info.ExpectedBatchLogGuid,
+                tfs,
+                out mismatchReason);
+        }
+        catch (Exception ex)
+        {
+            mismatchReason = $"Unable to read target VHDX '{targetVhdxPath}' for generation verification: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static bool CheckTargetStreamGeneration(
+        string journalPath,
+        string targetPath,
+        UndoJournalKind journalKind,
+        ulong originalLength,
+        ulong preSequenceNumber,
+        Guid preFileWriteGuid,
+        Guid preDataWriteGuid,
+        Guid preLogGuid,
+        Guid expectedPostFileWriteGuid,
+        Guid expectedBatchLogGuid,
+        FileStream targetStream,
+        out string? errorMessage)
+    {
+        if (journalKind == UndoJournalKind.Stage2MiniBatUndo)
+        {
+            if (targetStream.Length != checked((long)originalLength))
+            {
+                errorMessage =
+                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) differs from batch pre-image length ({originalLength:N0} B).";
+                return false;
+            }
+
+            if (preDataWriteGuid != Guid.Empty || preFileWriteGuid != Guid.Empty)
+            {
+                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
+                if (!ok)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.";
+                    return false;
+                }
+
+                if (preDataWriteGuid != Guid.Empty && liveDataGuid != preDataWriteGuid)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) does not match batch pre-image DataWriteGuid ({preDataWriteGuid}). " +
+                        "The disk was externally mounted or modified after the interrupted batch.";
+                    return false;
+                }
+
+                if (expectedPostFileWriteGuid != Guid.Empty)
+                {
+                    if (liveFileGuid != preFileWriteGuid && liveFileGuid != expectedPostFileWriteGuid)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) matches neither batch pre-image ({preFileWriteGuid}) nor expected batch post-write ({expectedPostFileWriteGuid}). " +
+                            "The disk was modified outside this batch (even if DataWriteGuid was preserved).";
+                        return false;
+                    }
+                }
+                else if (preFileWriteGuid != Guid.Empty && liveSeq == preSequenceNumber && liveFileGuid != preFileWriteGuid)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) does not match batch pre-image FileWriteGuid ({preFileWriteGuid}).";
+                    return false;
+                }
+
+                if (expectedBatchLogGuid != Guid.Empty)
+                {
+                    if (liveLogGuid != preLogGuid && liveLogGuid != expectedBatchLogGuid)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) matches neither pre-image ({preLogGuid}) nor expected batch log ({expectedBatchLogGuid}).";
+                        return false;
+                    }
+                }
+                else if (liveSeq == preSequenceNumber && liveLogGuid != preLogGuid)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) does not match pre-image LogGuid ({preLogGuid}).";
+                    return false;
+                }
+
+                var maxSeqDelta = expectedPostFileWriteGuid != Guid.Empty ? 16UL : 8UL;
+                if (liveSeq < preSequenceNumber || liveSeq > preSequenceNumber + maxSeqDelta)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) is outside allowable batch window [{preSequenceNumber}..{preSequenceNumber + maxSeqDelta}] (LogGuid={liveLogGuid}).";
+                    return false;
+                }
+            }
+        }
+        else if (journalKind == UndoJournalKind.Stage1Undo)
+        {
+            if (preFileWriteGuid != Guid.Empty || preDataWriteGuid != Guid.Empty)
+            {
+                if (targetStream.Length < checked((long)originalLength))
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) is smaller than pre-transaction length ({originalLength:N0} B).";
+                    return false;
+                }
+
+                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
+                if (!ok)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.";
+                    return false;
+                }
+
+                if (liveSeq < preSequenceNumber)
+                {
+                    errorMessage =
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) regressed below pre-transaction SequenceNumber ({preSequenceNumber}).";
+                    return false;
+                }
+
+                if (liveSeq == preSequenceNumber)
+                {
+                    if ((preFileWriteGuid != Guid.Empty && liveFileGuid != preFileWriteGuid)
+                        || (preDataWriteGuid != Guid.Empty && liveDataGuid != preDataWriteGuid)
+                        || liveLogGuid != preLogGuid)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX header at SequenceNumber {liveSeq} does not match recorded pre-transaction GUIDs.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        errorMessage = null;
+        return true;
+    }
+
     private static void VerifyTargetStreamBeforeReplay(
         string journalPath,
         string targetPath,
@@ -661,101 +839,21 @@ public sealed class UndoJournal : IDisposable
         }
 
         // SR-02: Strict VHDX generation & file-length gate for BOTH Stage 1 and Stage 2 journals!
-        if (hdr.JournalKind == UndoJournalKind.Stage2MiniBatUndo)
+        if (!CheckTargetStreamGeneration(
+                journalPath,
+                targetPath,
+                hdr.JournalKind,
+                hdr.OriginalLength,
+                hdr.PreSequenceNumber,
+                hdr.PreFileWriteGuid,
+                hdr.PreDataWriteGuid,
+                hdr.PreLogGuid,
+                hdr.ExpectedPostFileWriteGuid,
+                hdr.ExpectedBatchLogGuid,
+                targetStream,
+                out var genError))
         {
-            if (targetStream.Length != checked((long)hdr.OriginalLength))
-            {
-                throw new InvalidOperationException(
-                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) differs from batch pre-image length ({hdr.OriginalLength:N0} B).");
-            }
-
-            if (hdr.PreDataWriteGuid != Guid.Empty || hdr.PreFileWriteGuid != Guid.Empty)
-            {
-                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
-                if (!ok)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.");
-                }
-
-                if (hdr.PreDataWriteGuid != Guid.Empty && liveDataGuid != hdr.PreDataWriteGuid)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) does not match batch pre-image DataWriteGuid ({hdr.PreDataWriteGuid}). " +
-                        "The disk was externally mounted or modified after the interrupted batch.");
-                }
-
-                if (hdr.ExpectedPostFileWriteGuid != Guid.Empty)
-                {
-                    if (liveFileGuid != hdr.PreFileWriteGuid && liveFileGuid != hdr.ExpectedPostFileWriteGuid)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) matches neither batch pre-image ({hdr.PreFileWriteGuid}) nor expected batch post-write ({hdr.ExpectedPostFileWriteGuid}). " +
-                            "The disk was modified outside this batch (even if DataWriteGuid was preserved).");
-                    }
-                }
-                else if (hdr.PreFileWriteGuid != Guid.Empty && liveSeq == hdr.PreSequenceNumber && liveFileGuid != hdr.PreFileWriteGuid)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) does not match batch pre-image FileWriteGuid ({hdr.PreFileWriteGuid}).");
-                }
-
-                if (hdr.ExpectedBatchLogGuid != Guid.Empty)
-                {
-                    if (liveLogGuid != hdr.PreLogGuid && liveLogGuid != hdr.ExpectedBatchLogGuid)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) matches neither pre-image ({hdr.PreLogGuid}) nor expected batch log ({hdr.ExpectedBatchLogGuid}).");
-                    }
-                }
-                else if (liveSeq == hdr.PreSequenceNumber && liveLogGuid != hdr.PreLogGuid)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) does not match pre-image LogGuid ({hdr.PreLogGuid}).");
-                }
-
-                var maxSeqDelta = hdr.ExpectedPostFileWriteGuid != Guid.Empty ? 16UL : 8UL;
-                if (liveSeq < hdr.PreSequenceNumber || liveSeq > hdr.PreSequenceNumber + maxSeqDelta)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) is outside allowable batch window [{hdr.PreSequenceNumber}..{hdr.PreSequenceNumber + maxSeqDelta}] (LogGuid={liveLogGuid}).");
-                }
-            }
-        }
-        else if (hdr.JournalKind == UndoJournalKind.Stage1Undo)
-        {
-            if (hdr.PreFileWriteGuid != Guid.Empty || hdr.PreDataWriteGuid != Guid.Empty)
-            {
-                if (targetStream.Length < checked((long)hdr.OriginalLength))
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) is smaller than pre-transaction length ({hdr.OriginalLength:N0} B).");
-                }
-
-                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
-                if (!ok)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 1 undo journal '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.");
-                }
-
-                if (liveSeq < hdr.PreSequenceNumber)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) regressed below pre-transaction SequenceNumber ({hdr.PreSequenceNumber}).");
-                }
-
-                if (liveSeq == hdr.PreSequenceNumber)
-                {
-                    if ((hdr.PreFileWriteGuid != Guid.Empty && liveFileGuid != hdr.PreFileWriteGuid)
-                        || (hdr.PreDataWriteGuid != Guid.Empty && liveDataGuid != hdr.PreDataWriteGuid)
-                        || liveLogGuid != hdr.PreLogGuid)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX header at SequenceNumber {liveSeq} does not match recorded pre-transaction GUIDs.");
-                    }
-                }
-            }
+            throw new InvalidOperationException(genError);
         }
     }
 

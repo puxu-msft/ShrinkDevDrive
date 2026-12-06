@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.InPlace;
@@ -35,17 +36,23 @@ public readonly record struct FileIdentityInfo(
 /// </summary>
 public sealed class CrossProcessFileTransactionLease : IDisposable
 {
-    private Mutex? _mutex;
+    private CrossProcessTargetLease.CrossProcessTargetLeaseHandle? _leaseHandle;
     private bool _disposed;
 
     public FileIdentityInfo FileIdentity { get; }
     public string MutexName { get; }
+    public bool IsInheritedScope { get; }
 
-    internal CrossProcessFileTransactionLease(FileIdentityInfo fileIdentity, string mutexName, Mutex mutex)
+    internal CrossProcessFileTransactionLease(
+        FileIdentityInfo fileIdentity,
+        string mutexName,
+        CrossProcessTargetLease.CrossProcessTargetLeaseHandle? leaseHandle,
+        bool isInheritedScope = false)
     {
         FileIdentity = fileIdentity;
         MutexName = mutexName;
-        _mutex = mutex;
+        _leaseHandle = leaseHandle;
+        IsInheritedScope = isInheritedScope;
     }
 
     public void Dispose()
@@ -55,12 +62,8 @@ public sealed class CrossProcessFileTransactionLease : IDisposable
             return;
         }
         _disposed = true;
-        var m = Interlocked.Exchange(ref _mutex, null);
-        if (m is not null)
-        {
-            try { m.ReleaseMutex(); } catch { /* ignore */ }
-            m.Dispose();
-        }
+        var handle = Interlocked.Exchange(ref _leaseHandle, null);
+        handle?.Dispose();
     }
 }
 
@@ -175,34 +178,56 @@ public static class FileIdentityHelper
     }
 
     /// <summary>
-    /// Computes the full 64-hex-character (256-bit) SHA-256 hash of a stable <see cref="FileIdentityInfo"/>
-    /// (zero 32-bit truncation) for cross-process transaction lease names (SR-01).
+    /// Formats a valid <see cref="FileIdentityInfo"/> into the unified canonical identity key
+    /// (<c>FID:&lt;vol&gt;:&lt;hi&gt;:&lt;lo&gt;</c>) shared by App, Worker, CLI, Recovery, and in-place storage engines (SR-01 &amp; SR-24).
     /// </summary>
-    public static string ComputeFullIdentityHash(FileIdentityInfo identity)
+    public static string FormatCanonicalIdentityKey(FileIdentityInfo identity)
     {
         if (!identity.IsValid)
         {
-            throw new InvalidOperationException("Cannot compute transaction identity hash for an invalid FileIdentityInfo (SR-01).");
+            throw new InvalidOperationException("Cannot format canonical identity key for an invalid FileIdentityInfo (SR-01).");
         }
 
-        Span<byte> raw = stackalloc byte[24];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(raw.Slice(0, 8), identity.VolumeSerialNumber);
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(raw.Slice(8, 8), identity.FileIdLow);
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(raw.Slice(16, 8), identity.FileIdHigh);
-        var hash = SHA256.HashData(raw);
+        return $"FID:{identity.VolumeSerialNumber:X16}:{identity.FileIdHigh:X16}:{identity.FileIdLow:X16}";
+    }
+
+    /// <summary>
+    /// Computes the full 64-hex-character (256-bit) SHA-256 hash of a stable <see cref="FileIdentityInfo"/>
+    /// (zero 32-bit truncation) for unified cross-process transaction lease names (SR-01 &amp; SR-24).
+    /// </summary>
+    public static string ComputeFullIdentityHash(FileIdentityInfo identity)
+    {
+        var canonicalKey = FormatCanonicalIdentityKey(identity);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonicalKey));
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    /// <summary>
+    /// Computes the unified cross-process named mutex identifier (<c>Local\ShrinkDevDrive.Lease.&lt;64-hex-sha256&gt;</c>)
+    /// shared across AppBridgeDispatcher, CLI, WorkerIpcHandler, and ReFsInPlaceShrinker (SR-01 &amp; SR-24).
+    /// </summary>
+    public static string ComputeCanonicalLeaseMutexName(string canonicalKey)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(canonicalKey);
+        var normalized = canonicalKey.Trim().ToUpperInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+        return $@"Local\ShrinkDevDrive.Lease.{hash}";
+    }
+
     public static string GetCrossProcessLeaseMutexName(FileIdentityInfo identity) =>
-        $"Local\\ShrinkDevDrive.Tx.{ComputeFullIdentityHash(identity)}";
+        ComputeCanonicalLeaseMutexName(FormatCanonicalIdentityKey(identity));
 
     /// <summary>
-    /// Acquires a non-blocking cross-process named lease bound to the target file's full 256-bit OS identity hash (SR-01).
-    /// Fails immediately if another process/session/alias already holds an active transaction on the same underlying file.
+    /// Acquires a non-blocking cross-process named lease bound to the target file's unified 256-bit OS identity
+    /// mutex (<c>Local\ShrinkDevDrive.Lease.&lt;sha256&gt;</c>, SR-01 &amp; SR-24).
+    /// Fails immediately if another process/session/alias already holds an active operation or transaction on the
+    /// same underlying file, unless <paramref name="allowInheritedExecutionScope"/> is true and the enclosing
+    /// authenticated App/Worker/CLI command already holds the exact same lease key.
     /// </summary>
     public static CrossProcessFileTransactionLease AcquireCrossProcessTransactionLease(
         FileIdentityInfo identity,
-        string? pathForDiagnostics = null)
+        string? pathForDiagnostics = null,
+        bool allowInheritedExecutionScope = false)
     {
         if (!identity.IsValid)
         {
@@ -210,36 +235,22 @@ public static class FileIdentityHelper
                 $"Refusing to acquire transaction lease for '{pathForDiagnostics ?? "<unknown>"}': stable OS file identity is missing (SR-01).");
         }
 
-        var mutexName = GetCrossProcessLeaseMutexName(identity);
-        var mutex = new Mutex(initiallyOwned: false, name: mutexName);
-        var acquired = false;
-        try
-        {
-            try
-            {
-                acquired = mutex.WaitOne(0);
-            }
-            catch (AbandonedMutexException)
-            {
-                // Previous holder crashed abruptly without releasing; OS granted ownership to us.
-                acquired = true;
-            }
+        var canonicalKey = FormatCanonicalIdentityKey(identity);
+        var mutexName = ComputeCanonicalLeaseMutexName(canonicalKey);
 
-            if (!acquired)
-            {
-                throw new InvalidOperationException(
-                    $"Refusing to start concurrent transaction on '{pathForDiagnostics ?? identity.ToString()}': " +
-                    $"another ShrinkDevDrive operation already holds an active cross-process lease ({mutexName}) on this underlying file ({identity}).");
-            }
-
-            var lease = new CrossProcessFileTransactionLease(identity, mutexName, mutex);
-            mutex = null;
-            return lease;
-        }
-        finally
+        if (allowInheritedExecutionScope && CrossProcessTargetLease.IsKeyCoveredByExecutionScope(canonicalKey))
         {
-            mutex?.Dispose();
+            return new CrossProcessFileTransactionLease(identity, mutexName, leaseHandle: null, isInheritedScope: true);
         }
+
+        if (!CrossProcessTargetLease.TryAcquire([canonicalKey], out var leaseHandle, out _))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to start concurrent transaction on '{pathForDiagnostics ?? identity.ToString()}': " +
+                $"another ShrinkDevDrive operation already holds an active cross-process lease ({mutexName}) on this underlying file ({identity}).");
+        }
+
+        return new CrossProcessFileTransactionLease(identity, mutexName, leaseHandle, isInheritedScope: false);
     }
 
     /// <summary>

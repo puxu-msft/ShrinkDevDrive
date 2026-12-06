@@ -156,6 +156,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     private readonly bool _useIsolatedHelperProcess;
     private readonly Func<IsolatedHandleScanRequest, CancellationToken, IsolatedHandleScanResult?>? _isolatedScanProvider;
     private readonly Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? _rootPagefileExclusiveProber;
+    private readonly Func<string, bool, bool, (VolumeLockProbeStatus Status, string? Diagnostic)>? _volumeLockProber;
 
     public VolumeLockInspector(
         Func<IReadOnlyList<MountedVirtualDiskRecord>>? mountedVirtualDisksProvider = null,
@@ -164,7 +165,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         Func<bool>? isAdministratorProvider = null,
         bool useIsolatedHelperProcess = true,
         Func<IsolatedHandleScanRequest, CancellationToken, IsolatedHandleScanResult?>? isolatedScanProvider = null,
-        Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? rootPagefileExclusiveProber = null)
+        Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? rootPagefileExclusiveProber = null,
+        Func<string, bool, bool, (VolumeLockProbeStatus Status, string? Diagnostic)>? volumeLockProber = null)
     {
         _mountedVirtualDisksProvider = mountedVirtualDisksProvider;
         _activePagefilePathsProvider = activePagefilePathsProvider;
@@ -173,6 +175,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         _useIsolatedHelperProcess = useIsolatedHelperProcess;
         _isolatedScanProvider = isolatedScanProvider;
         _rootPagefileExclusiveProber = rootPagefileExclusiveProber;
+        _volumeLockProber = volumeLockProber;
     }
 
     public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume) =>
@@ -384,10 +387,23 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         string? diagnostic;
         if (probeActiveVolumeLock)
         {
-            (probeStatus, diagnostic) = ProbeVolumeLock(
-                volume.VolumeGuidPath,
-                isAdmin,
-                retryOnTransientDenial: accumulators.Count == 0);
+            var retryTransient = accumulators.Count == 0
+                || accumulators.Values.All(a => a.IsSystemOrCritical);
+            (probeStatus, diagnostic) = _volumeLockProber is not null
+                ? _volumeLockProber(volume.VolumeGuidPath, isAdmin, retryTransient)
+                : ProbeVolumeLock(
+                    volume.VolumeGuidPath,
+                    isAdmin,
+                    retryOnTransientDenial: retryTransient);
+
+            // When active FSCTL_LOCK_VOLUME succeeds (VolumeLockProbeStatus.Free), the Windows kernel
+            // authoritatively guarantees zero open handles exist on the volume right now; any handles
+            // seen in the earlier snapshot (e.g., ShellHWDetection briefly probing a freshly mounted volume)
+            // have already closed and must not leave a stale IsInUse=true contradiction.
+            if (probeStatus == VolumeLockProbeStatus.Free && accumulators.Count > 0)
+            {
+                accumulators.Clear();
+            }
         }
         else
         {
@@ -3129,6 +3145,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         private int _matchedHandles;
 
         public int TotalMatchedHandles => _matchedHandles;
+        public bool IsSystemOrCritical => _isSystemOrCritical;
 
         public ProcessOccupancyAccumulator(
             int pid,

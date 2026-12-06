@@ -48,7 +48,8 @@ public sealed record DetachWorkflowOptions(
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
     IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
-    string? StagingDirectory = null);
+    string? StagingDirectory = null,
+    IReadOnlyCollection<string>? BoundVolumeGuidPaths = null);
 
 public sealed record DetachWorkflowResult(
     string VhdxPath,

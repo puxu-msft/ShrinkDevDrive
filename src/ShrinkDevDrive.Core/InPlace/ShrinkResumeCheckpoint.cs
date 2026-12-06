@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using ShrinkDevDrive.Core.InPlace.ReFs;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
+using ShrinkDevDrive.Core.Ipc;
 
 namespace ShrinkDevDrive.Core.InPlace;
 
@@ -21,11 +22,13 @@ public enum ShrinkResumePhase
 /// Callers MUST NOT treat this as a rolled-back Stage 1 or blindly remount the VHDX;
 /// the Stage 2 checkpoint remains on disk for safe inspection or '--resume'.
 /// </summary>
-public sealed class Stage2CompactionFailedException : InvalidOperationException
+public sealed class Stage2CompactionFailedException : InvalidOperationException, ITerminalStateException
 {
     public const string DefaultErrorCode = "STAGE2_COMPACTION_FAILED";
 
     public string ErrorCode => DefaultErrorCode;
+    public WorkerTerminalState TerminalState => WorkerTerminalState.PartialCommit;
+    public string? StructuredErrorCode => DefaultErrorCode;
     public string CheckpointPath { get; }
     public string VhdxPath { get; }
     public bool Stage1AlreadyCommitted => true;
@@ -61,11 +64,13 @@ public sealed record ShrinkResumeMountMetadata(
 /// (SequenceNumber, FileWriteGuid, DataWriteGuid, HostFileLength) does not match the on-disk VHDX,
 /// preventing dirty/corrupt resumes after an external mount or write.
 /// </summary>
-public sealed class ResumeFingerprintMismatchException : InvalidOperationException
+public sealed class ResumeFingerprintMismatchException : InvalidOperationException, ITerminalStateException
 {
     public const string DefaultErrorCode = "RESUME_FINGERPRINT_MISMATCH";
 
     public string ErrorCode => DefaultErrorCode;
+    public WorkerTerminalState TerminalState => WorkerTerminalState.Rejected;
+    public string? StructuredErrorCode => DefaultErrorCode;
     public string CheckpointPath { get; }
     public string VhdxPath { get; }
 
@@ -81,11 +86,13 @@ public sealed class ResumeFingerprintMismatchException : InvalidOperationExcepti
 /// Thrown when a checkpoint was interrupted during an atomic non-resumable window
 /// (specifically Stage 1B metadata commit) and must be rolled back via its Undo Journal instead of resumed.
 /// </summary>
-public sealed class ResumeRequiresRollbackException : InvalidOperationException
+public sealed class ResumeRequiresRollbackException : InvalidOperationException, ITerminalStateException
 {
     public const string DefaultErrorCode = "RESUME_REQUIRES_ROLLBACK";
 
     public string ErrorCode => DefaultErrorCode;
+    public WorkerTerminalState TerminalState => WorkerTerminalState.RecoveryRequired;
+    public string? StructuredErrorCode => DefaultErrorCode;
     public string CheckpointPath { get; }
     public string? UndoJournalPath { get; }
 
@@ -101,11 +108,13 @@ public sealed class ResumeRequiresRollbackException : InvalidOperationException
 /// Thrown when an in-place ReFS shrink is gracefully paused (via PauseToken or PreserveCheckpointOnCancel),
 /// leaving a verified, flushed .shrink-resume.json checkpoint on disk ready for seamless resume.
 /// </summary>
-public sealed class ShrinkPausedException : OperationCanceledException
+public sealed class ShrinkPausedException : OperationCanceledException, ITerminalStateException
 {
     public const string DefaultErrorCode = "PAUSED";
 
     public string ErrorCode => DefaultErrorCode;
+    public WorkerTerminalState TerminalState => WorkerTerminalState.Paused;
+    public string? StructuredErrorCode => DefaultErrorCode;
     public string CheckpointPath { get; }
     public ShrinkResumeCheckpoint Checkpoint { get; }
 

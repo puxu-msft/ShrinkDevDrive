@@ -34,7 +34,59 @@ public static class CrossProcessTargetLease
 
     private static readonly BlockingCollection<LeaseWorkItem> WorkQueue = new();
     private static readonly HashSet<string> HeldInCurrentProcess = new(StringComparer.Ordinal);
+    private static readonly AsyncLocal<HashSet<string>?> AmbientExecutionScopeKeys = new();
     private static readonly Thread OwnerThread;
+
+    /// <summary>
+    /// Returns true if the current async execution flow is already inside an enclosing authenticated
+    /// command scope (AppBridgeDispatcher, WorkerIpcHandler, or CliApplication) holding the lease for
+    /// <paramref name="canonicalKey"/> (SR-24).
+    /// </summary>
+    public static bool IsKeyCoveredByExecutionScope(string canonicalKey)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalKey))
+        {
+            return false;
+        }
+
+        var active = AmbientExecutionScopeKeys.Value;
+        return active is not null && active.Contains(canonicalKey.Trim().ToUpperInvariant());
+    }
+
+    /// <summary>
+    /// Enters a scoped ambient lease-inheritance boundary for downstream storage engines invoked within
+    /// an already-leased CLI, App, or host-leased Worker operation (preventing self-conflict while still
+    /// strictly rejecting any independent thread or external process on the same OS mutex, SR-24).
+    /// </summary>
+    public static IDisposable EnterExecutionScope(IEnumerable<string> canonicalKeys)
+    {
+        var previous = AmbientExecutionScopeKeys.Value;
+        var next = previous is not null
+            ? new HashSet<string>(previous, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var k in canonicalKeys)
+        {
+            if (!string.IsNullOrWhiteSpace(k))
+            {
+                next.Add(k.Trim().ToUpperInvariant());
+            }
+        }
+
+        AmbientExecutionScopeKeys.Value = next;
+        return new ExecutionScopeReset(previous);
+    }
+
+    private sealed class ExecutionScopeReset(HashSet<string>? previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            AmbientExecutionScopeKeys.Value = previous;
+        }
+    }
 
     static CrossProcessTargetLease()
     {
@@ -227,6 +279,10 @@ public static class CrossProcessTargetLease
                 {
                     if (ShrinkResumeCheckpoint.TryLoad(full, out var cp, out _) && cp is not null)
                     {
+                        if (cp.TargetFileIdentity.IsValid)
+                        {
+                            keys.Add(FileIdentityHelper.FormatCanonicalIdentityKey(cp.TargetFileIdentity));
+                        }
                         AddExistingFileIdentity(cp.VhdxPath);
                         AddExistingFileIdentity(cp.IsolatedWorkingVhdxPath);
                         AddExistingFileIdentity(cp.UndoJournalPath);
@@ -250,9 +306,10 @@ public static class CrossProcessTargetLease
                     {
                         if (info.TargetFileIdentity.IsValid)
                         {
-                            keys.Add($"FID:{info.TargetFileIdentity.VolumeSerialNumber:X16}:{info.TargetFileIdentity.FileIdHigh:X16}:{info.TargetFileIdentity.FileIdLow:X16}");
+                            keys.Add(FileIdentityHelper.FormatCanonicalIdentityKey(info.TargetFileIdentity));
                         }
                         AddExistingFileIdentity(info.TargetVhdxPath);
+                        AddExistingFileIdentity(info.OriginalVhdxPath);
                     }
                 }
             }
@@ -260,12 +317,17 @@ public static class CrossProcessTargetLease
             {
                 var id = TryGetFileOrDirectoryIdentity(full);
                 keys.Add(id.IsValid
-                    ? $"FID:{id.VolumeSerialNumber:X16}:{id.FileIdHigh:X16}:{id.FileIdLow:X16}"
+                    ? FileIdentityHelper.FormatCanonicalIdentityKey(id)
                     : $"VOLDIR:{full.TrimEnd('\\').ToUpperInvariant()}");
             }
             else if (isVolGuid && allowDirectoryOrVolume)
             {
                 keys.Add($"VOL:{full.TrimEnd('\\').ToUpperInvariant()}");
+            }
+            else if (File.Exists(full + ShrinkResumeCheckpoint.DefaultFileExtension))
+            {
+                // Original VHDX may currently be isolated as .shrink-inprogress-* under its recovery anchor (R2-02)
+                AddPathAndRelated(full + ShrinkResumeCheckpoint.DefaultFileExtension);
             }
         }
 
@@ -327,13 +389,8 @@ public static class CrossProcessTargetLease
         return keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
     }
 
-    public static string ComputeMutexName(string canonicalKey)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(canonicalKey);
-        var normalized = canonicalKey.Trim().ToUpperInvariant();
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant()[..32];
-        return $@"Local\ShrinkDevDrive.Lease.{hash}";
-    }
+    public static string ComputeMutexName(string canonicalKey) =>
+        FileIdentityHelper.ComputeCanonicalLeaseMutexName(canonicalKey);
 
     public static bool TryAcquire(
         IEnumerable<string> canonicalKeys,

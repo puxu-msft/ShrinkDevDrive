@@ -89,7 +89,8 @@ export type RecoveryApprovedAction =
   | 'rollbackUndoJournal'
   | 'cleanupStagingFile'
   | 'cleanupStaleUndoJournal'
-  | 'cleanupResumeCheckpoint';
+  | 'cleanupResumeCheckpoint'
+  | 'restoreIsolatedCheckpoint';
 
 export interface RecoveryApprovedItem {
   path: string;
@@ -452,9 +453,11 @@ export interface ShrinkWorkflowResult {
 }
 
 export type ShrinkResumePhase =
+  | 'stage1IsolatingTarget'
   | 'stage1RelocatingContainers'
   | 'stage1CommittingMetadata'
   | 'stage2CompactingHost'
+  | 'stage2RotatingHeader'
   | 'stage2TruncatingTail';
 
 export interface DiscoveredResumeCheckpoint {

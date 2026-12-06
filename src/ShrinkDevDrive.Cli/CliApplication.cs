@@ -51,6 +51,8 @@ public sealed class CliApplication
 
     private static void DefaultHardenElevatedPrivileges()
     {
+        // SR-27: Unconditionally refuse mutating commands if any prior temporary privilege scope failed to restore!
+        PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
         if (PrivilegeManager.IsAdministrator())
         {
             // SR-27: Hard-reject mutating commands if token privilege hardening fails or leaves non-whitelist privileges!
@@ -354,15 +356,33 @@ public sealed class CliApplication
                     return ExitCodes.VolumeLocked;
                 }
 
+                // SR-15: Freeze preview-bound volumes and (ProcessId, CreationTimeFileTime) targets BEFORE confirmation
+                // so execution never dynamically expands the termination set beyond what was inspected & approved!
+                var boundVolumeGuids = preLock.Volumes
+                    .Select(v => v.VolumeGuidPath)
+                    .Where(g => !string.IsNullOrWhiteSpace(g))
+                    .Select(g => g!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var frozenKillTargets = killUsers
+                    ? preLock.OccupyingProcesses
+                        .Where(p => !p.IsSystemOrCritical && p.CreationTimeFileTime is > 0)
+                        .Select(p => new TerminateProcessTarget(p.ProcessId, p.CreationTimeFileTime!.Value, p.ProcessName))
+                        .ToList()
+                    : new List<TerminateProcessTarget>();
+
                 if (!yes)
                 {
                     if (!json)
                     {
                         _formatter.WriteLockInspection(preLock, json: false);
                     }
+                    var killSuffix = frozenKillTargets.Count > 0
+                        ? $" (will terminate {frozenKillTargets.Count} previewed user process(es): {string.Join(", ", frozenKillTargets.Take(5).Select(t => $"{t.ExpectedProcessName}:{t.ProcessId}"))})"
+                        : string.Empty;
                     var prompt = force
-                        ? $"Force-flush, invalidate open handles ({preLock.OccupyingProcesses.Count} known process(es)), and detach '{vhdxPath}'? [y/N]: "
-                        : $"Flush and detach '{vhdxPath}'? [y/N]: ";
+                        ? $"Force-flush, invalidate open handles ({preLock.OccupyingProcesses.Count} known process(es)){killSuffix}, and detach '{vhdxPath}'? [y/N]: "
+                        : $"Flush{killSuffix} and detach '{vhdxPath}'? [y/N]: ";
                     if (!_confirmPrompt(prompt))
                     {
                         _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Detach cancelled by user (pass --yes for non-interactive execution).", json);
@@ -376,7 +396,9 @@ public sealed class CliApplication
                     var result = _orchestrator.DetachVhdx(new DetachWorkflowOptions(
                         VhdxPath: vhdxPath,
                         ForceDismount: force,
-                        TerminateUserProcesses: killUsers), ct);
+                        TerminateUserProcesses: frozenKillTargets.Count > 0,
+                        ProcessTargetsToTerminate: frozenKillTargets,
+                        BoundVolumeGuidPaths: boundVolumeGuids), ct);
                     _formatter.WriteDetachResult(result, json);
                     return ExitCodes.Success;
                 });
@@ -876,8 +898,15 @@ public sealed class CliApplication
                     ? scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || doRollback).ToList()
                     : new List<OrphanStagingFile>();
 
+                var isolatedAnchorsToRestore = doRollback
+                    ? scan.ResumeCheckpointsOrEmpty
+                        .Where(cp => cp.Phase == ShrinkResumePhase.Stage1IsolatingTarget && cp.CanRollback && !cp.NeedsManualReview)
+                        .ToList()
+                    : new List<DiscoveredResumeCheckpoint>();
+
                 if (journalsToRollback.Count == 0
                     && undoJournalsToRollback.Count == 0
+                    && isolatedAnchorsToRestore.Count == 0
                     && staleUndoToClean.Count == 0
                     && staleCheckpointsToClean.Count == 0
                     && initialStagingToClean.Count == 0)
@@ -927,6 +956,7 @@ public sealed class CliApplication
                             var rbRes = _recoveryService.ApplyApprovedManifest(rollbackManifest, deleteSwapJournalAfterRollback: deleteJournal, ct);
                             rolledBack.AddRange(rbRes.RolledBackJournals);
                             if (rbRes.RolledBackUndoJournals is not null) rolledBackUndo.AddRange(rbRes.RolledBackUndoJournals);
+                            if (rbRes.CleanedResumeCheckpoints is not null) cleanedCheckpoints.AddRange(rbRes.CleanedResumeCheckpoints);
                             notes.AddRange(rbRes.Notes);
                         }
                     }
@@ -1025,6 +1055,7 @@ public sealed class CliApplication
         }
 
         using (lease)
+        using (CrossProcessTargetLease.EnterExecutionScope(lease!.LockedKeys))
         {
             return body();
         }
@@ -1035,6 +1066,11 @@ public sealed class CliApplication
         try
         {
             return Task.FromResult(body());
+        }
+        catch (Stage2CompactionFailedException ex)
+        {
+            _formatter.WriteError(ExitCodes.ExecutionFailed, ex.ErrorCode, ex.Message, json);
+            return Task.FromResult(ExitCodes.ExecutionFailed);
         }
         catch (ShrinkPausedException ex)
         {

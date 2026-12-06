@@ -387,7 +387,22 @@ public sealed class AppBridgeDispatcher : IDisposable
                 }
             }
 
+            using var executionLeaseScope = leaseHandle is { LockedKeys.Count: > 0 }
+                ? CrossProcessTargetLease.EnterExecutionScope(leaseHandle.LockedKeys)
+                : null;
+
             await DispatchActionAsync(request, tokens, leaseHandle, tokens.CancelToken, tokens.PauseToken).ConfigureAwait(false);
+        }
+        catch (Stage2CompactionFailedException ex)
+        {
+            tokens.LastObservedTerminalState = WorkerTerminalState.PartialCommit;
+            var summary = new IpcStage2FailureSummary(
+                CheckpointPath: ex.CheckpointPath,
+                VhdxPath: ex.VhdxPath,
+                Stage1AlreadyCommitted: ex.Stage1AlreadyCommitted,
+                CommittedStage2Batches: ex.CommittedStage2Batches,
+                Message: ex.Message);
+            PostError(request.RequestId, 1, ex.ErrorCode, ex.Message, data: IpcFrameCodec.SerializePayloadToElement(summary), terminalState: WorkerTerminalState.PartialCommit);
         }
         catch (ShrinkPausedException ex)
         {
@@ -426,13 +441,14 @@ public sealed class AppBridgeDispatcher : IDisposable
         catch (OperationCanceledException ex)
         {
             // R2-09: NEVER fabricate RolledBack for local cancellation!
-            var cancelState = ex is ITerminalStateException structured
-                ? structured.TerminalState
+            var hasStructured = TerminalStateMetadata.TryGet(ex, out var structuredState, out var structuredCode);
+            var cancelState = hasStructured
+                ? structuredState
                 : isMutating
                     ? WorkerTerminalState.RecoveryRequired
                     : WorkerTerminalState.Rejected;
             tokens.LastObservedTerminalState = cancelState;
-            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "CANCELLED";
+            var errCode = hasStructured && !string.IsNullOrWhiteSpace(structuredCode) ? structuredCode : "CANCELLED";
             PostError(request.RequestId, 5, errCode, string.IsNullOrWhiteSpace(ex.Message) ? "Operation cancelled." : ex.Message, terminalState: cancelState);
         }
         catch (Exception ex) when (TryExtractStructuredRejectionErrorCode(ex, out var rejectionCode))
@@ -447,13 +463,14 @@ public sealed class AppBridgeDispatcher : IDisposable
         }
         catch (Exception ex)
         {
-            var errState = ex is ITerminalStateException structured
-                ? structured.TerminalState
+            var hasStructured = TerminalStateMetadata.TryGet(ex, out var structuredState, out var structuredCode);
+            var errState = hasStructured
+                ? structuredState
                 : isMutating
                     ? WorkerTerminalState.RecoveryRequired
                     : WorkerTerminalState.Rejected;
             tokens.LastObservedTerminalState = errState;
-            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "EXECUTION_FAILED";
+            var errCode = hasStructured && !string.IsNullOrWhiteSpace(structuredCode) ? structuredCode : "EXECUTION_FAILED";
             PostError(request.RequestId, 1, errCode, ex.Message, terminalState: errState);
         }
         finally
@@ -1374,6 +1391,11 @@ public sealed class AppBridgeDispatcher : IDisposable
                         {
                             var jItem = _recoveryService.Scan(full).Journals.FirstOrDefault();
                             if (jItem is { OriginalExists: true } && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(jItem.Journal.OriginalPath))) return true;
+                        }
+                        else if (item.ApprovedAction == RecoveryApprovedAction.RestoreIsolatedCheckpoint)
+                        {
+                            var cpItem = _recoveryService.Scan(full).ResumeCheckpointsOrEmpty.FirstOrDefault();
+                            if (cpItem is { TargetIsAttached: true }) return true;
                         }
                     }
                     return false;

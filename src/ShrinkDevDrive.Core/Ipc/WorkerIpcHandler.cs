@@ -176,25 +176,35 @@ public sealed class WorkerIpcHandler
         }
 
         // SR-24: Acquire cross-process file-identity lease for mutating commands unless the authenticated host
-        // already holds the lease on our behalf!
+        // already holds the lease on our behalf; in BOTH cases enter the ambient execution scope so downstream
+        // ReFsInPlaceShrinker shares the unified Local\ShrinkDevDrive.Lease.<sha256> lock without self-conflict!
         CrossProcessTargetLease.CrossProcessTargetLeaseHandle? workerLease = null;
-        if (isMutatingCommand && !request.HostLeaseAcquired)
+        IDisposable? workerLeaseScope = null;
+        if (isMutatingCommand)
         {
             try
             {
                 var leaseKeys = ResolveWorkerLeaseKeys(request);
-                if (leaseKeys.Count > 0 && !CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
+                if (!request.HostLeaseAcquired)
                 {
-                    await SendErrorAsync(
-                        pipe,
-                        writeLock,
-                        request.RequestId,
-                        4,
-                        "TARGET_OPERATION_IN_PROGRESS",
-                        $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'.",
-                        hardeningReport,
-                        terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
-                    return 4;
+                    if (leaseKeys.Count > 0 && !CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
+                    {
+                        await SendErrorAsync(
+                            pipe,
+                            writeLock,
+                            request.RequestId,
+                            4,
+                            "TARGET_OPERATION_IN_PROGRESS",
+                            $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'.",
+                            hardeningReport,
+                            terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
+                        return 4;
+                    }
+                }
+
+                if (leaseKeys.Count > 0)
+                {
+                    workerLeaseScope = CrossProcessTargetLease.EnterExecutionScope(leaseKeys);
                 }
             }
             catch (Exception leaseEx)
@@ -253,7 +263,7 @@ public sealed class WorkerIpcHandler
 
         try
         {
-            var resultPayload = await ExecuteCommandAsync(
+            var (resultPayload, completedTerminalState) = await ExecuteCommandAsync(
                 request,
                 hardeningReport,
                 pipe,
@@ -276,11 +286,31 @@ public sealed class WorkerIpcHandler
                     ExitCode: 0,
                     Result: resultPayload,
                     PrivilegeHardening: hardeningReport,
-                    TerminalState: WorkerTerminalState.Completed),
+                    TerminalState: completedTerminalState),
                 writeLock,
                 CancellationToken.None).ConfigureAwait(false);
 
             return 0;
+        }
+        catch (Stage2CompactionFailedException ex)
+        {
+            var summary = new IpcStage2FailureSummary(
+                CheckpointPath: ex.CheckpointPath,
+                VhdxPath: ex.VhdxPath,
+                Stage1AlreadyCommitted: ex.Stage1AlreadyCommitted,
+                CommittedStage2Batches: ex.CommittedStage2Batches,
+                Message: ex.Message);
+            await SendErrorAsync(
+                pipe,
+                writeLock,
+                request.RequestId,
+                1,
+                ex.ErrorCode,
+                ex.Message,
+                hardeningReport,
+                result: IpcFrameCodec.SerializePayloadToElement(summary),
+                terminalState: WorkerTerminalState.PartialCommit).ConfigureAwait(false);
+            return 1;
         }
         catch (ShrinkPausedException ex)
         {
@@ -327,9 +357,11 @@ public sealed class WorkerIpcHandler
         }
         catch (OperationCanceledException ex)
         {
-            // R2-09: NEVER guess RolledBack from exception text! Use structured ITerminalStateException or conservative PartialCommit/RecoveryRequired.
+            // R2-09: NEVER guess RolledBack from exception text! Use structured terminal-state metadata or conservative PartialCommit/RecoveryRequired.
             var cancelState = ClassifyFailureTerminalState(request, ex, isMutatingCommand);
-            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "CANCELLED";
+            var errCode = TerminalStateMetadata.TryGet(ex, out _, out var structuredCode) && !string.IsNullOrWhiteSpace(structuredCode)
+                ? structuredCode
+                : "CANCELLED";
             await SendErrorAsync(pipe, writeLock, request.RequestId, 5, errCode, ex.Message, hardeningReport, terminalState: cancelState).ConfigureAwait(false);
             return 5;
         }
@@ -345,12 +377,15 @@ public sealed class WorkerIpcHandler
         {
             // R2-09: NEVER guess RolledBack from ex.Message.Contains("rolled back")!
             var errState = ClassifyFailureTerminalState(request, ex, isMutatingCommand);
-            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "EXECUTION_FAILED";
+            var errCode = TerminalStateMetadata.TryGet(ex, out _, out var structuredCode) && !string.IsNullOrWhiteSpace(structuredCode)
+                ? structuredCode
+                : "EXECUTION_FAILED";
             await SendErrorAsync(pipe, writeLock, request.RequestId, 1, errCode, ex.Message, hardeningReport, terminalState: errState).ConfigureAwait(false);
             return 1;
         }
         finally
         {
+            workerLeaseScope?.Dispose();
             workerLease?.Dispose();
             // SR-27: Always restore/disable temporary SeDebugPrivilege in finally even on exception!
             tempDebugScope?.Dispose();
@@ -361,9 +396,9 @@ public sealed class WorkerIpcHandler
 
     internal static WorkerTerminalState ClassifyFailureTerminalState(IpcRequestFrame request, Exception ex, bool isMutatingCommand)
     {
-        if (ex is ITerminalStateException structured)
+        if (TerminalStateMetadata.TryGet(ex, out var structuredState, out _))
         {
-            return structured.TerminalState;
+            return structuredState;
         }
 
         if (!isMutatingCommand)
@@ -398,7 +433,9 @@ public sealed class WorkerIpcHandler
 
             if (cpPath is not null && ShrinkResumeCheckpoint.TryLoad(cpPath, out var cp, out _) && cp is not null)
             {
-                return cp.Phase is ShrinkResumePhase.Stage2CompactingHost or ShrinkResumePhase.Stage2TruncatingTail;
+                return cp.Phase is ShrinkResumePhase.Stage2CompactingHost
+                    or ShrinkResumePhase.Stage2RotatingHeader
+                    or ShrinkResumePhase.Stage2TruncatingTail;
             }
         }
         catch
@@ -431,7 +468,7 @@ public sealed class WorkerIpcHandler
     private static IReadOnlyList<string> ResolveRecoverApplyLeaseKeys(IpcRecoverApplyPayload payload) =>
         CrossProcessTargetLease.ExpandLeaseKeys(payload.Path, payload.ApprovedManifest);
 
-    private async Task<JsonElement?> ExecuteCommandAsync(
+    private async Task<(JsonElement? Payload, WorkerTerminalState TerminalState)> ExecuteCommandAsync(
         IpcRequestFrame request,
         PrivilegeHardeningReport hardening,
         Stream pipe,
@@ -460,7 +497,7 @@ public sealed class WorkerIpcHandler
                     IsAdministrator: hardening.IsAdministrator,
                     PrivilegeHardening: hardening,
                     TokenPrivileges: PrivilegeManager.GetTokenPrivileges());
-                return IpcFrameCodec.SerializePayloadToElement(ping);
+                return (IpcFrameCodec.SerializePayloadToElement(ping), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Env:
@@ -475,27 +512,27 @@ public sealed class WorkerIpcHandler
                     TokenPrivileges: PrivilegeManager.GetTokenPrivileges(),
                     DevDriveStatus: _volumeService.QueryDevDriveStatus(),
                     AutoAttachVirtualDisks: _volumeService.GetAutoAttachVirtualDisks());
-                return IpcFrameCodec.SerializePayloadToElement(env);
+                return (IpcFrameCodec.SerializePayloadToElement(env), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Discover:
             {
                 var report = await Task.Run(() => _discoveryService.Discover(ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(report);
+                return (IpcFrameCodec.SerializePayloadToElement(report), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Inspect:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcInspectPayload>(request.Payload);
                 var report = await Task.Run(() => _orchestrator.Inspect(p.VhdxPath, p.AttachReadOnly), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(report);
+                return (IpcFrameCodec.SerializePayloadToElement(report), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.InspectLocks:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcInspectLocksPayload>(request.Payload);
                 var report = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory, p.ProbeActiveVolumeLock), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(report);
+                return (IpcFrameCodec.SerializePayloadToElement(report), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Detach:
@@ -506,14 +543,15 @@ public sealed class WorkerIpcHandler
                     ForceDismount: p.ForceDismount,
                     TerminateUserProcesses: p.TerminateUserProcesses,
                     ProcessTargetsToTerminate: p.ProcessTargetsToTerminate,
-                    StagingDirectory: p.StagingDirectory);
+                    StagingDirectory: p.StagingDirectory,
+                    BoundVolumeGuidPaths: p.BoundVolumeGuidPaths);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Detaching", 20, 0, 1, 0, 0, 0, 0, p.VhdxPath,
                     p.ForceDismount ? "Force-flushing, invalidating open handles, and detaching VHDX..." : "Gently flushing and detaching VHDX..."), ct).ConfigureAwait(false);
                 var res = await Task.Run(() => _orchestrator.DetachVhdx(opts, ct), ct).ConfigureAwait(false);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Completed", 100, 1, 1, 0, 0, 0, 0, p.VhdxPath, "VHDX detached."), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(res);
+                return (IpcFrameCodec.SerializePayloadToElement(res), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.TerminateProcess:
@@ -526,7 +564,7 @@ public sealed class WorkerIpcHandler
                 }
                 var target = new TerminateProcessTarget(p.ProcessId, parsedFileTime, p.ExpectedProcessName);
                 var outcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(outcome);
+                return (IpcFrameCodec.SerializePayloadToElement(outcome), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.PlanCompact:
@@ -534,7 +572,7 @@ public sealed class WorkerIpcHandler
                 var p = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload);
                 var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock);
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(opts, ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(plan);
+                return (IpcFrameCodec.SerializePayloadToElement(plan), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.PlanShrink:
@@ -542,7 +580,7 @@ public sealed class WorkerIpcHandler
                 var p = IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload);
                 var opts = ToShrinkOptions(p);
                 var plan = await Task.Run(() => _orchestrator.PlanShrink(opts, ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(plan);
+                return (IpcFrameCodec.SerializePayloadToElement(plan), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Compact:
@@ -554,7 +592,7 @@ public sealed class WorkerIpcHandler
                 var res = await Task.Run(() => _orchestrator.Compact(opts, ct), ct).ConfigureAwait(false);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Completed", 100, 1, 1, 0, 0, 0, 0, p.VhdxPath, "Compact completed."), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(res);
+                return (IpcFrameCodec.SerializePayloadToElement(res), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.Shrink:
@@ -564,7 +602,10 @@ public sealed class WorkerIpcHandler
                 var progress = CreateMigrationProgressForwarder(pipe, writeLock, request.RequestId);
 
                 var res = await Task.Run(() => _orchestrator.Shrink(opts, progress, ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(res);
+                var terminal = res.InPlaceResult?.Stage2CompactionCancelled == true
+                    ? WorkerTerminalState.PartialCommit
+                    : WorkerTerminalState.Completed;
+                return (IpcFrameCodec.SerializePayloadToElement(res), terminal);
             }
 
             case IpcCommand.Resume:
@@ -579,14 +620,17 @@ public sealed class WorkerIpcHandler
                 var progress = CreateMigrationProgressForwarder(pipe, writeLock, request.RequestId);
 
                 var res = await Task.Run(() => _orchestrator.ResumeShrink(opts, progress, ct), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(res);
+                var terminal = res.InPlaceResult?.Stage2CompactionCancelled == true
+                    ? WorkerTerminalState.PartialCommit
+                    : WorkerTerminalState.Completed;
+                return (IpcFrameCodec.SerializePayloadToElement(res), terminal);
             }
 
             case IpcCommand.RecoverScan:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcRecoverScanPayload>(request.Payload);
                 var scan = await Task.Run(() => _recoveryService.Scan(p.Path, p.Recursive), ct).ConfigureAwait(false);
-                return IpcFrameCodec.SerializePayloadToElement(scan);
+                return (IpcFrameCodec.SerializePayloadToElement(scan), WorkerTerminalState.Completed);
             }
 
             case IpcCommand.RecoverApply:
@@ -609,7 +653,7 @@ public sealed class WorkerIpcHandler
                     () => _recoveryService.ApplyApprovedManifest(p.ApprovedManifest, deleteSwapJournalAfterRollback: p.DeleteJournal, ct),
                     ct).ConfigureAwait(false);
 
-                return IpcFrameCodec.SerializePayloadToElement(action);
+                return (IpcFrameCodec.SerializePayloadToElement(action), WorkerTerminalState.Completed);
             }
 
             default:

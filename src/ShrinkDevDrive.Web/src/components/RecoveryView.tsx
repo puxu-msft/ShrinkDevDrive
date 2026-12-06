@@ -32,12 +32,16 @@ interface RecoveryViewProps {
 
 function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
   switch (phase) {
+    case 'stage1IsolatingTarget':
+      return '阶段 1：目标盘原子隔离锚点';
     case 'stage1RelocatingContainers':
       return '阶段 1A：高区容器搬迁';
     case 'stage1CommittingMetadata':
       return '阶段 1B：元数据提交窗口（需回滚）';
     case 'stage2CompactingHost':
       return '阶段 2：宿主机分批紧致';
+    case 'stage2RotatingHeader':
+      return '阶段 2：VHDX 头代际锚定轮换';
     case 'stage2TruncatingTail':
       return '阶段 2：宿主机尾部截断收尾';
     default:
@@ -47,7 +51,11 @@ function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
 
 function computeCheckpointPercent(cp: DiscoveredResumeCheckpoint): number {
   if (cp.totalSteps <= 0) {
-    return cp.phase === 'stage2CompactingHost' || cp.phase === 'stage2TruncatingTail' ? 75 : 0;
+    return cp.phase === 'stage2CompactingHost'
+      || cp.phase === 'stage2RotatingHeader'
+      || cp.phase === 'stage2TruncatingTail'
+      ? 75
+      : 0;
   }
   return clampPercent((cp.completedSteps / cp.totalSteps) * 100);
 }

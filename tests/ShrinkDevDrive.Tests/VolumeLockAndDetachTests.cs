@@ -139,9 +139,9 @@ public sealed class VolumeLockAndDetachTests : IDisposable
         Assert.True(ProcessSafetyGuard.IsSystemOrCriticalProcess(506, "explorer", null, ancestors));
         Assert.True(ProcessSafetyGuard.IsSystemOrCriticalProcess(600, "customhost", ["WSearch (Windows Search)"], ancestors));
 
-        // Ordinary user process is allowed
-        Assert.False(ProcessSafetyGuard.IsSystemOrCriticalProcess(4242, "node", null, ancestors));
-        Assert.False(ProcessSafetyGuard.IsSystemOrCriticalProcess(8888, "pwsh.exe", null, ancestors));
+        // Ordinary user process is allowed (pass explicit synthetic selfPid so test never collides with a real testhost PID 4242/8888)
+        Assert.False(ProcessSafetyGuard.IsSystemOrCriticalProcess(4242, "node", null, ancestors, currentProcessId: 999999));
+        Assert.False(ProcessSafetyGuard.IsSystemOrCriticalProcess(8888, "pwsh.exe", null, ancestors, currentProcessId: 999999));
 
         // Direct termination attempts on System (PID 4) and self MUST be refused without throwing
         var sysOutcome = ProcessSafetyGuard.TryTerminateUserProcess(4);

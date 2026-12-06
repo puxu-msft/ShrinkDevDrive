@@ -35,6 +35,54 @@ public interface ITerminalStateException
     string? StructuredErrorCode { get; }
 }
 
+/// <summary>
+/// Attaches and extracts structured <see cref="WorkerTerminalState"/> metadata directly on exceptions
+/// (supporting both <see cref="ITerminalStateException"/> types and exact-type BCL exceptions via <see cref="Exception.Data"/>)
+/// so IPC/UI layers NEVER guess recovery state from exception message text (R2-09).
+/// </summary>
+public static class TerminalStateMetadata
+{
+    private const string TerminalStateKey = "ShrinkDevDrive.TerminalState";
+    private const string ErrorCodeKey = "ShrinkDevDrive.StructuredErrorCode";
+
+    public static TException Attach<TException>(
+        TException ex,
+        WorkerTerminalState state,
+        string? errorCode = null)
+        where TException : Exception
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        ex.Data[TerminalStateKey] = state;
+        if (!string.IsNullOrWhiteSpace(errorCode))
+        {
+            ex.Data[ErrorCodeKey] = errorCode;
+        }
+        return ex;
+    }
+
+    public static bool TryGet(Exception ex, out WorkerTerminalState state, out string? errorCode)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        if (ex is ITerminalStateException structured)
+        {
+            state = structured.TerminalState;
+            errorCode = structured.StructuredErrorCode;
+            return true;
+        }
+
+        if (ex.Data.Contains(TerminalStateKey) && ex.Data[TerminalStateKey] is WorkerTerminalState attachedState)
+        {
+            state = attachedState;
+            errorCode = ex.Data[ErrorCodeKey] as string;
+            return true;
+        }
+
+        state = default;
+        errorCode = null;
+        return false;
+    }
+}
+
 public sealed class OperationTerminalStateException : InvalidOperationException, ITerminalStateException
 {
     public WorkerTerminalState TerminalState { get; }
@@ -121,7 +169,8 @@ public sealed record IpcDetachPayload(
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
     IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
-    string? StagingDirectory = null);
+    string? StagingDirectory = null,
+    IReadOnlyList<string>? BoundVolumeGuidPaths = null);
 
 /// <summary>
 /// Process termination payload carrying a lossless unsigned decimal string for 64-bit Windows FILETIME (R2-05).
@@ -171,6 +220,13 @@ public sealed record IpcPausedSummary(
     int TotalContainers,
     ulong Stage2CompletedBlocks,
     ulong Stage2TotalBlocks,
+    string Message);
+
+public sealed record IpcStage2FailureSummary(
+    string CheckpointPath,
+    string VhdxPath,
+    bool Stage1AlreadyCommitted,
+    int CommittedStage2Batches,
     string Message);
 
 public sealed record IpcRecoverScanPayload(

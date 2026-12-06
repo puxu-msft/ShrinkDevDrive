@@ -401,15 +401,20 @@ public static class PrivilegeManager
         return report;
     }
 
-    public static void EnsureHardenedOrThrow(PrivilegeHardeningReport report)
+    public static void ThrowIfUnrestoredTemporaryPrivilege()
     {
-        ArgumentNullException.ThrowIfNull(report);
         if (HasUnrestoredTemporaryPrivilege)
         {
             var leaked = string.Join(", ", UnrestoredTemporaryPrivileges);
             throw new InvalidOperationException(
                 $"Refusing to execute mutating command because a prior temporary privilege scope failed to restore token state (unrestored=[{leaked}]: {LastTemporaryPrivilegeRestoreError ?? "unknown restore failure"}). Terminate and restart this process.");
         }
+    }
+
+    public static void EnsureHardenedOrThrow(PrivilegeHardeningReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ThrowIfUnrestoredTemporaryPrivilege();
         if (!report.IsFullyHardened)
         {
             throw new InvalidOperationException(

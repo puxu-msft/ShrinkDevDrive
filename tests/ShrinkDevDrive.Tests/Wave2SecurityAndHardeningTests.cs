@@ -407,22 +407,31 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
             }
         });
 
-        using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(120));
-        var sw = Stopwatch.StartNew();
+        using var cancelCts = new CancellationTokenSource();
+        Stopwatch? sw = null;
         var outcome = await WorkerIpcClient.RunServerSessionAsync(
             server,
             authToken,
             new IpcRequestFrame("req-flood", IpcCommand.Ping),
+            onProgress: _ =>
+            {
+                if (!cancelCts.IsCancellationRequested)
+                {
+                    sw = Stopwatch.StartNew();
+                    cancelCts.Cancel();
+                }
+            },
             cancellationToken: cancelCts.Token,
             cancelGraceTimeout: TimeSpan.FromMilliseconds(350));
-        sw.Stop();
+        sw?.Stop();
         stopFlood.Cancel();
         try { await rogueWorkerTask; } catch { }
 
         Assert.False(outcome.Success);
         Assert.Equal("CANCEL_TERMINAL_UNKNOWN", outcome.ErrorCode);
         Assert.Equal(WorkerTerminalState.Unknown, outcome.TerminalState);
-        Assert.True(sw.ElapsedMilliseconds < 2500, $"Overall cancel deadline should NOT reset on progress flood; took {sw.ElapsedMilliseconds}ms.");
+        Assert.NotNull(sw);
+        Assert.True(sw!.ElapsedMilliseconds < 2500, $"Overall cancel deadline should NOT reset on progress flood; took {sw.ElapsedMilliseconds}ms.");
 
         // 2. VolumeService.RunProcess MUST terminate child process tree when CancellationToken fires!
         var markerFile = Path.Combine(_tempDir, "should-never-exist.txt");

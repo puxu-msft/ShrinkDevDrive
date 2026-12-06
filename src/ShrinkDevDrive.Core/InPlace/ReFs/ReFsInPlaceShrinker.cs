@@ -3,6 +3,8 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using ShrinkDevDrive.Core.InPlace.Gpt;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
+using ShrinkDevDrive.Core.Ipc;
+using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.InPlace.ReFs;
 
@@ -1577,14 +1579,17 @@ public sealed class ReFsInPlaceShrinker
             ct.ThrowIfCancellationRequested();
         }
 
+        // SR-27: Refuse any disk mutation if a prior temporary privilege scope failed to restore token state!
+        PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
+
         var isResume = resumeCheckpoint is not null;
         var notes = new List<string>();
         var createdUtc = resumeCheckpoint?.CreatedUtc ?? DateTimeOffset.UtcNow;
         var transactionId = resumeCheckpoint is { TransactionId: var tid } && tid != Guid.Empty ? tid : Guid.NewGuid();
         var miniUndoPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
 
-        // SR-01: Obtain fail-closed OS file identity and acquire a cross-process named lease keyed on its full
-        // 256-bit SHA-256 hash BEFORE checking sidecars, renaming, or mutating any byte!
+        // SR-01 & SR-24: Obtain fail-closed OS file identity and acquire the unified cross-process named lease
+        // keyed on its full 256-bit SHA-256 hash BEFORE checking sidecars, renaming, or mutating any byte!
         var leaseTargetPath = isResume ? resumeCheckpoint!.EffectiveVhdxPath : fullVhdxPath;
         var leasedFileIdentity = FileIdentityHelper.GetRequiredFromPath(leaseTargetPath);
         if (isResume && resumeCheckpoint!.TargetFileIdentity.IsValid && !resumeCheckpoint.TargetFileIdentity.Matches(leasedFileIdentity))
@@ -1594,7 +1599,10 @@ public sealed class ReFsInPlaceShrinker
                 fullVhdxPath,
                 $"[{ResumeFingerprintMismatchException.DefaultErrorCode}] Target VHDX file identity ({leasedFileIdentity}) does not match checkpoint identity ({resumeCheckpoint.TargetFileIdentity}).");
         }
-        using var txLease = FileIdentityHelper.AcquireCrossProcessTransactionLease(leasedFileIdentity, leaseTargetPath);
+        using var txLease = FileIdentityHelper.AcquireCrossProcessTransactionLease(
+            leasedFileIdentity,
+            leaseTargetPath,
+            allowInheritedExecutionScope: true);
 
         // SR-01: A fresh shrink MUST NEVER overwrite or truncate any existing unfinished WAL / checkpoint / mini-WAL!
         if (!isResume)
@@ -2336,6 +2344,7 @@ public sealed class ReFsInPlaceShrinker
                 }
 
                 // SR-01: ONLY replay & delete the Undo Journal if THIS transaction actually acquired ownership of it!
+                var rollbackCompletedCleanly = false;
                 if (journalOwnedByThisTx && File.Exists(journalPath))
                 {
                     rollbackEntries = UndoJournal.Rollback(
@@ -2344,11 +2353,13 @@ public sealed class ReFsInPlaceShrinker
                         allowManualIdentityOverride: false);
                     try { File.Delete(journalPath); } catch { /* best effort */ }
                     ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+                    rollbackCompletedCleanly = !File.Exists(journalPath);
                 }
                 else if (anchorPersistedByThisRun && !File.Exists(journalPath))
                 {
                     // Failed after anchor persisted before WAL created -> no bytes mutated, clean anchor after restoring name below
                     ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+                    rollbackCompletedCleanly = !File.Exists(checkpointPath);
                 }
 
                 // Restore isolated Stage 1 working file back to original filename after rollback (or pre-WAL failure)
@@ -2362,17 +2373,39 @@ public sealed class ReFsInPlaceShrinker
                     if (!string.IsNullOrEmpty(restoreDir)) FileIdentityHelper.TryFlushDirectoryMetadata(restoreDir);
                 }
 
-                if (ex is OperationCanceledException oce)
+                // R2-09: Emit authoritative structured WorkerTerminalState instead of forcing IPC/UI to guess from error text!
+                var targetAtOriginalPath = File.Exists(fullVhdxPath);
+                WorkerTerminalState terminalState;
+                if (!journalOwnedByThisTx && !isolatedByThisRun && !anchorPersistedByThisRun)
                 {
-                    throw new OperationCanceledException(
-                        $"In-place ReFS shrink was cancelled during Stage 1 and automatically rolled back ({rollbackEntries} journal entries replayed).",
-                        oce,
-                        ct);
+                    terminalState = WorkerTerminalState.Rejected;
+                }
+                else if (rollbackCompletedCleanly && targetAtOriginalPath)
+                {
+                    terminalState = WorkerTerminalState.RolledBack;
+                }
+                else
+                {
+                    terminalState = WorkerTerminalState.RecoveryRequired;
                 }
 
-                throw new InvalidOperationException(
-                    $"In-place ReFS shrink failed during Stage 1 and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
-                    ex);
+                if (ex is OperationCanceledException oce)
+                {
+                    throw TerminalStateMetadata.Attach(
+                        new OperationCanceledException(
+                            $"In-place ReFS shrink was cancelled during Stage 1 and automatically rolled back ({rollbackEntries} journal entries replayed).",
+                            oce,
+                            ct),
+                        terminalState,
+                        errorCode: "CANCELLED");
+                }
+
+                throw TerminalStateMetadata.Attach(
+                    new InvalidOperationException(
+                        $"In-place ReFS shrink failed during Stage 1 and was automatically rolled back ({rollbackEntries} journal entries replayed): {ex.Message}",
+                        ex),
+                    terminalState,
+                    errorCode: terminalState == WorkerTerminalState.Rejected ? "REFS_INPLACE_PRECHECK_FAILED" : "EXECUTION_FAILED");
             }
         }
 
