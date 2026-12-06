@@ -753,7 +753,7 @@ public sealed partial class ReFsInPlaceShrinker
 
         public bool IsFullDataShortRun => ShortRunKind == MediumShortRunKind.FullData;
         public bool IsDelegatedShortRun => ShortRunKind == MediumShortRunKind.Delegated;
-        public bool IsAllFreeShortRun => ShortRunKind == MediumShortRunKind.AllFree;
+        public bool IsAllFreeShortRun => ShortRunKind is MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree;
 
         public ulong AllocatedClusters => HasBitmap && BitmapBytes is not null
             ? CountSetBits(BitmapBytes)

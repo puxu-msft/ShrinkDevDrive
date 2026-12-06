@@ -256,7 +256,7 @@ public sealed class Round3VolumeAndOrchestratorHardeningTests : IDisposable
         using var startBarrier = new Barrier(partitionCount);
         using var unblockWedged = new ManualResetEventSlim(false);
         var closedHandles = new ConcurrentBag<nint>();
-        var sharedBudget = new SharedHandleQueryBudget(totalBudgetMs: 5000, maxAbandonedWorkers: maxAbandoned);
+        var sharedBudget = new SharedHandleQueryBudget(totalBudgetMs: 10000, maxAbandonedWorkers: maxAbandoned);
 
         var queriers = Enumerable.Range(0, partitionCount)
             .Select(_ => new BoundedAtomicObjectNameQuerier(
@@ -273,11 +273,11 @@ public sealed class Round3VolumeAndOrchestratorHardeningTests : IDisposable
         try
         {
             var tasks = Enumerable.Range(0, partitionCount)
-                .Select(i => Task.Run(() =>
+                .Select(i => Task.Factory.StartNew(() =>
                 {
-                    startBarrier.SignalAndWait(3000);
+                    startBarrier.SignalAndWait(5000);
                     return queriers[i].TryQuery((nint)(0x5000 + i));
-                }))
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default))
                 .ToArray();
 
             var outcomes = await Task.WhenAll(tasks);

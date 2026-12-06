@@ -1226,6 +1226,55 @@ public sealed class Wave1StorageHardeningTests : IDisposable
 
     [Fact]
     [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public void ComputeRelocationPlan_TreatsPostReTrimFlaggedFreeBandsAsEmptyRelocationDestinationsAndProvablyFree()
+    {
+        const ulong cpc = 0x4000;
+        const ulong oldContainers = 8;
+        const ulong targetContainers = 6;
+
+        // Low bands 1..3 have f14=0x2000 (FlagFreeContainer) and m12=0x0006 (FlaggedFree, e.g. post-ReTrim ReFS 3.14).
+        // High band 5 holds CHKP#0 & CHKP#1 and MUST successfully relocate into a FlaggedFree low band.
+        var (dev, reader, vbr, snap) = BuildSyntheticReFsVolumeForRelocationPlan(
+            oldContainers,
+            cpc,
+            chkp0Lcn: 5 * cpc + 0x20,
+            chkp1Lcn: 5 * cpc + 0x60,
+            coResidentBitInBand5: 0x100,
+            injectF14FreeContradictionAtBand: null,
+            freeShortRunRowType12: 0x0006);
+
+        using (dev)
+        {
+            var computed = ReFsInPlaceShrinker.ComputeRelocationPlan(
+                reader,
+                snap,
+                vbr,
+                targetContainers,
+                reclaimExcessMetadataPools: false,
+                out var blockers);
+
+            Assert.Empty(blockers);
+            Assert.NotEmpty(computed.Relocations);
+            Assert.Contains(computed.Relocations, r => r.SourceBand == 5 && r.DestinationBand is 1 or 2 or 3);
+
+            // Remaining unused FlaggedFree low bands MUST also qualify as provably free for low-region BAT unmap!
+            var provablyFree = ReFsInPlaceShrinker.ComputeProvablyFreeLowBands(
+                computed.FinalBandsByIndex,
+                targetContainers,
+                computed.Relocations,
+                finalChkp0Band: computed.FinalChkp0Lcn / cpc,
+                finalChkp1Band: computed.FinalChkp1Lcn / cpc,
+                finalContainerAllocBands: new HashSet<ulong>(),
+                finalSmallAllocBands: new HashSet<ulong>(),
+                visitedSystemTreeBands: null);
+
+            Assert.NotEmpty(provablyFree);
+            Assert.All(provablyFree, b => Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFree, computed.FinalBandsByIndex[b].ShortRunKind));
+        }
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
     public void Sr05_ReadSnapshot_DetectsPrimaryVsBackupSuperblockCheckpointPointerDisagreement()
     {
         const ulong totalClusters = 128;
@@ -1336,7 +1385,8 @@ public sealed class Wave1StorageHardeningTests : IDisposable
             ulong chkp0Lcn,
             ulong chkp1Lcn,
             int? coResidentBitInBand5,
-            ulong? injectF14FreeContradictionAtBand)
+            ulong? injectF14FreeContradictionAtBand,
+            ushort freeShortRunRowType12 = 0x0002)
     {
         // Only allocate pages in band 0..1 of memory buffer so unit test uses tiny RAM (~24 MiB)
         var totalClusters = oldContainers * cpc;
@@ -1385,10 +1435,10 @@ public sealed class Wave1StorageHardeningTests : IDisposable
 
             if (b is 1 or 2 or 3 && injectF14FreeContradictionAtBand != b)
             {
-                // All-free short run
+                // All-free or post-ReTrim FlaggedFree short run
                 var val = new byte[24];
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x10, 2), 0x4000);
-                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x12, 2), 0x0002);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x12, 2), freeShortRunRowType12);
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x14, 2), 0x0200);
                 medRows.Add(new ReFsBuiltLeafRow(key, val));
             }

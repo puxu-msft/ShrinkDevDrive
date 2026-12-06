@@ -795,7 +795,7 @@ public sealed partial class ReFsInPlaceShrinker
         return result;
     }
 
-    private static HashSet<ulong> ComputeProvablyFreeLowBands(
+    internal static HashSet<ulong> ComputeProvablyFreeLowBands(
         MutableBandState[] finalBands,
         ulong targetContainers,
         IReadOnlyList<ReFsContainerRelocationPlan> relocations,

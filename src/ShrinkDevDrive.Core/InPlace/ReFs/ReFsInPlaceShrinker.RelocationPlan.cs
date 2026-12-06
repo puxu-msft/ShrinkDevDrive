@@ -847,8 +847,8 @@ public sealed partial class ReFsInPlaceShrinker
             && !rebuiltCaBands.Contains(bandIdx)
             && !rebuiltSaBands.Contains(bandIdx)
             && st.AllocatedClusters == 0
-            && ((st.Flags14 == FlagFreeContainer && (st.HasBitmap || st.ShortRunKind == MediumShortRunKind.AllFree))
-                || (st.Flags14 == FlagPartialData && st.HasBitmap));
+            && ((st.Flags14 == FlagFreeContainer && (st.HasBitmap || st.ShortRunKind is MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree))
+                || (st.Flags14 == FlagPartialData && (st.HasBitmap || st.ShortRunKind is MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree)));
 
         // 5. Build compactly-ordered low free destination bands in [1 .. newLastBand - 1]
         var rawFreeLowBands = new List<ulong>();
