@@ -7,7 +7,8 @@ public sealed record VolumeDismountState(
     bool Dismounted,
     bool Offlined,
     uint? DiskNumber = null,
-    string? Diagnostic = null);
+    string? Diagnostic = null,
+    IReadOnlyList<string>? OriginalMountPaths = null);
 
 public sealed record VolumeOnlineOutcome(
     string VolumeGuidPath,
@@ -21,7 +22,9 @@ public sealed record ForceDismountSafetyContext(
     IReadOnlyList<string>? NestedMountedVhdxPaths = null,
     uint? ExpectedDiskNumber = null,
     bool ActivePagefilesProbeFailed = false,
-    bool NestedVhdxProbeFailed = false);
+    bool NestedVhdxProbeFailed = false,
+    long? ExpectedExtentStartOffsetBytes = null,
+    long? ExpectedExtentLengthBytes = null);
 
 public interface IVolumeService
 {
@@ -111,7 +114,7 @@ public interface IVolumeService
     /// <summary>
     /// Ensures volumes residing on <paramref name="diskNumber"/> are brought back online and explicitly verifies
     /// every expected volume GUID (or at least one discovered volume when <paramref name="requireAtLeastOneVolume"/> is true)
-    /// so zero-hit enumeration or extent query errors are never treated as success (SR-14).
+    /// BEFORE executing IOCTL_VOLUME_ONLINE, so disk-number reuse or zero-hit enumeration never mutates foreign disks (SR-14).
     /// </summary>
     IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
         uint diskNumber,
@@ -120,6 +123,28 @@ public interface IVolumeService
     {
         return EnsureDiskVolumesOnlineChecked(diskNumber);
     }
+
+    /// <summary>
+    /// Ensures volumes residing on <paramref name="diskNumber"/> match <paramref name="expectedVolumeGuids"/>
+    /// BEFORE executing IOCTL_VOLUME_ONLINE, then verifies that every mount point in <paramref name="expectedMountPaths"/>
+    /// genuinely became accessible and bound to the verified online volume set (SR-14).
+    /// </summary>
+    IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
+        uint diskNumber,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
+        bool requireAtLeastOneVolume,
+        IReadOnlyCollection<string>? expectedMountPaths)
+    {
+        return EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids, requireAtLeastOneVolume);
+    }
+
+    /// <summary>
+    /// Verifies that an original mount point (drive letter or folder mount point) is accessible and resolves
+    /// to <paramref name="expectedVolumeGuidPath"/> after bringing a volume back online (SR-14).
+    /// </summary>
+    (bool Accessible, string? Diagnostic) VerifyVolumeMountPointAccessible(
+        string mountPointPath,
+        string expectedVolumeGuidPath) => (true, null);
 
     /// <summary>
     /// Ensures any volumes residing on <paramref name="diskNumber"/> are brought back online via IOCTL_VOLUME_ONLINE.

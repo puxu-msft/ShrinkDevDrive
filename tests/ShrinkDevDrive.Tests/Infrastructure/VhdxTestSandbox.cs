@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32;
@@ -65,58 +66,159 @@ public sealed class VhdxTestSandbox : IDisposable
         }
     }
 
-    public uint WaitForDiskReady(string physicalPath, int timeoutMs = 5000)
-    {
-        uint diskNum = 0;
-        var ready = WaitUntil(() =>
-        {
-            try
+    public uint WaitForDiskReady(string physicalPath, int timeoutMs = 5000) =>
+        WaitForDiskReadyCore(
+            physicalPath,
+            probeDiskReady: path =>
             {
                 using var h = Kernel32Native.CreateFileW(
-                    physicalPath,
+                    path,
                     0,
                     Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
                     nint.Zero,
                     Kernel32Native.OpenExisting,
                     0,
                     nint.Zero);
-                if (h.IsInvalid)
-                {
-                    return false;
-                }
-                diskNum = VolumeService.ParseDiskNumber(physicalPath);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }, timeoutMs, pollIntervalMs: 25);
+                return h.IsInvalid ? (false, Marshal.GetLastWin32Error()) : (true, 0);
+            },
+            parseDiskNumber: VolumeService.ParseDiskNumber,
+            timeoutMs: timeoutMs);
 
-        return ready ? diskNum : VolumeService.ParseDiskNumber(physicalPath);
+    public bool TryWaitForDiskReady(string physicalPath, out uint diskNumber, int timeoutMs = 5000)
+    {
+        try
+        {
+            diskNumber = WaitForDiskReady(physicalPath, timeoutMs);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            diskNumber = 0;
+            return false;
+        }
     }
 
-    public VolumeInfo WaitForVolumeReady(uint diskNumber, bool queryDevDrive = false, int timeoutMs = 5000)
+    internal static uint WaitForDiskReadyCore(
+        string physicalPath,
+        Func<string, (bool Ready, int Win32Error)> probeDiskReady,
+        Func<string, uint> parseDiskNumber,
+        int timeoutMs = 5000,
+        int pollIntervalMs = 25)
     {
-        VolumeInfo? found = null;
-        WaitUntil(() =>
+        uint diskNum = 0;
+        var lastWin32Err = 0;
+        Exception? lastEx = null;
+        var ready = WaitUntil(() =>
         {
             try
             {
-                var vols = VolumeService.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false);
-                found = vols.FirstOrDefault(v => !string.IsNullOrEmpty(v.FileSystem));
-                return found is not null;
+                var (isReady, err) = probeDiskReady(physicalPath);
+                lastWin32Err = err;
+                if (!isReady)
+                {
+                    return false;
+                }
+                diskNum = parseDiskNumber(physicalPath);
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
+                lastEx = ex;
                 return false;
             }
-        }, timeoutMs, pollIntervalMs: 25);
+        }, timeoutMs, pollIntervalMs: pollIntervalMs);
 
-        found ??= VolumeService.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false).First();
-        if (queryDevDrive)
+        if (!ready)
         {
-            return VolumeService.GetVolumeInfo(found.VolumeGuidPath, queryDevDrive: true) ?? found;
+            throw new TimeoutException(
+                $"Timed out after {timeoutMs} ms waiting for physical disk '{physicalPath}' to become ready " +
+                $"(lastWin32Error={lastWin32Err}, lastException='{lastEx?.Message ?? "none"}').",
+                lastEx);
+        }
+
+        return diskNum;
+    }
+
+    public VolumeInfo WaitForVolumeReady(
+        uint diskNumber,
+        bool queryDevDrive = false,
+        int timeoutMs = 5000,
+        string? expectedVolumeGuid = null) =>
+        WaitForVolumeReadyCore(
+            diskNumber,
+            enumerateVolumes: d => VolumeService.EnumerateVolumesForDisk(d, queryDevDrive: false),
+            refreshDevDriveInfo: queryDevDrive ? guid => VolumeService.GetVolumeInfo(guid, queryDevDrive: true) : null,
+            expectedVolumeGuid: expectedVolumeGuid,
+            timeoutMs: timeoutMs);
+
+    public bool TryWaitForVolumeReady(
+        uint diskNumber,
+        out VolumeInfo? volume,
+        bool queryDevDrive = false,
+        int timeoutMs = 5000,
+        string? expectedVolumeGuid = null)
+    {
+        try
+        {
+            volume = WaitForVolumeReady(diskNumber, queryDevDrive, timeoutMs, expectedVolumeGuid);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            volume = null;
+            return false;
+        }
+    }
+
+    internal static VolumeInfo WaitForVolumeReadyCore(
+        uint diskNumber,
+        Func<uint, IReadOnlyList<VolumeInfo>> enumerateVolumes,
+        Func<string, VolumeInfo?>? refreshDevDriveInfo = null,
+        string? expectedVolumeGuid = null,
+        int timeoutMs = 5000,
+        int pollIntervalMs = 25)
+    {
+        var normalizedExpected = string.IsNullOrWhiteSpace(expectedVolumeGuid)
+            ? null
+            : NormalizeTrailingSlash(expectedVolumeGuid);
+
+        VolumeInfo? found = null;
+        IReadOnlyList<VolumeInfo> lastObserved = Array.Empty<VolumeInfo>();
+        Exception? lastEx = null;
+
+        var ready = WaitUntil(() =>
+        {
+            try
+            {
+                var vols = enumerateVolumes(diskNumber);
+                lastObserved = vols;
+                found = vols.FirstOrDefault(v =>
+                    !string.IsNullOrEmpty(v.FileSystem)
+                    && (normalizedExpected is null
+                        || string.Equals(NormalizeTrailingSlash(v.VolumeGuidPath), normalizedExpected, StringComparison.OrdinalIgnoreCase)));
+                return found is not null;
+            }
+            catch (Exception ex)
+            {
+                lastEx = ex;
+                return false;
+            }
+        }, timeoutMs, pollIntervalMs: pollIntervalMs);
+
+        if (!ready || found is null)
+        {
+            var observedSummary = lastObserved.Count == 0
+                ? "none"
+                : string.Join(", ", lastObserved.Select(v => $"{v.VolumeGuidPath} (FS='{v.FileSystem}')"));
+            throw new TimeoutException(
+                $"Timed out after {timeoutMs} ms waiting for mounted volume on disk {diskNumber} to become ready " +
+                $"(expectedVolumeGuid='{normalizedExpected ?? "any"}', observedVolumes=[{observedSummary}], lastException='{lastEx?.Message ?? "none"}').",
+                lastEx);
+        }
+
+        if (refreshDevDriveInfo is not null)
+        {
+            return refreshDevDriveInfo(found.VolumeGuidPath) ?? found;
         }
         return found;
     }
@@ -135,105 +237,308 @@ public sealed class VhdxTestSandbox : IDisposable
         return WaitForVolumeReady(diskNum, queryDevDrive: queryDevDrive, timeoutMs: timeoutMs);
     }
 
-    public void WaitForMountPointReady(string mountPath, int timeoutMs = 5000)
+    public void WaitForMountPointReady(string mountPath, int timeoutMs = 5000, string? expectedVolumeGuid = null) =>
+        WaitForMountPointReadyCore(
+            mountPath,
+            probeMountPoint: normalized =>
+            {
+                var guidBuf = new char[128];
+                string? observedGuid = null;
+                if (Kernel32Native.GetVolumeNameForVolumeMountPointW(normalized, guidBuf, (uint)guidBuf.Length))
+                {
+                    var gIdx = Array.IndexOf(guidBuf, '\0');
+                    observedGuid = gIdx > 0 ? new string(guidBuf, 0, gIdx) : null;
+                }
+
+                var labelBuf = new char[260];
+                var fsBuf = new char[64];
+                if (!Kernel32Native.GetVolumeInformationW(
+                        normalized,
+                        labelBuf,
+                        (uint)labelBuf.Length,
+                        out _,
+                        out _,
+                        out _,
+                        fsBuf,
+                        (uint)fsBuf.Length))
+                {
+                    return (false, observedGuid, null, Marshal.GetLastWin32Error());
+                }
+
+                var fsIdx = Array.IndexOf(fsBuf, '\0');
+                var fsName = fsIdx > 0 ? new string(fsBuf, 0, fsIdx) : string.Empty;
+                return (!string.IsNullOrEmpty(fsName), observedGuid, fsName, 0);
+            },
+            expectedVolumeGuid: expectedVolumeGuid,
+            timeoutMs: timeoutMs);
+
+    public bool TryWaitForMountPointReady(string mountPath, int timeoutMs = 5000, string? expectedVolumeGuid = null)
     {
-        var normalized = mountPath.EndsWith('\\') ? mountPath : mountPath + "\\";
-        var labelBuf = new char[260];
-        var fsBuf = new char[64];
-        WaitUntil(() =>
-            Kernel32Native.GetVolumeInformationW(
-                normalized,
-                labelBuf,
-                (uint)labelBuf.Length,
-                out _,
-                out _,
-                out _,
-                fsBuf,
-                (uint)fsBuf.Length)
-            && fsBuf[0] != '\0',
-            timeoutMs,
-            pollIntervalMs: 25);
+        try
+        {
+            WaitForMountPointReady(mountPath, timeoutMs, expectedVolumeGuid);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    internal static void WaitForMountPointReadyCore(
+        string mountPath,
+        Func<string, (bool Ready, string? ObservedVolumeGuid, string? ObservedFileSystem, int Win32Error)> probeMountPoint,
+        string? expectedVolumeGuid = null,
+        int timeoutMs = 5000,
+        int pollIntervalMs = 25)
+    {
+        var normalized = NormalizeTrailingSlash(mountPath);
+        var normalizedExpected = string.IsNullOrWhiteSpace(expectedVolumeGuid)
+            ? null
+            : NormalizeTrailingSlash(expectedVolumeGuid);
+
+        string? lastObservedGuid = null;
+        string? lastObservedFs = null;
+        var lastWin32Err = 0;
+
+        var ready = WaitUntil(() =>
+        {
+            var (ok, obsGuid, obsFs, err) = probeMountPoint(normalized);
+            lastObservedGuid = obsGuid;
+            lastObservedFs = obsFs;
+            lastWin32Err = err;
+            if (!ok || string.IsNullOrEmpty(obsFs))
+            {
+                return false;
+            }
+            if (normalizedExpected is not null
+                && (string.IsNullOrWhiteSpace(obsGuid)
+                    || !string.Equals(NormalizeTrailingSlash(obsGuid), normalizedExpected, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+            return true;
+        }, timeoutMs, pollIntervalMs: pollIntervalMs);
+
+        if (!ready)
+        {
+            throw new TimeoutException(
+                $"Timed out after {timeoutMs} ms waiting for mount point '{normalized}' to become ready " +
+                $"(expectedVolumeGuid='{normalizedExpected ?? "any"}', observedVolumeGuid='{lastObservedGuid ?? "none"}', " +
+                $"observedFileSystem='{lastObservedFs ?? "none"}', lastWin32Error={lastWin32Err}).");
+        }
     }
 
     public void AddMountPointAndWait(string mountPath, string volumeGuidPath, int timeoutMs = 5000)
     {
-        var normalized = mountPath.EndsWith('\\') ? mountPath : mountPath + "\\";
+        var normalized = NormalizeTrailingSlash(mountPath);
         Directory.CreateDirectory(normalized);
         VolumeService.AddMountPoint(normalized, volumeGuidPath);
         if (!_trackedMountPoints.Contains(normalized, StringComparer.OrdinalIgnoreCase))
         {
             _trackedMountPoints.Add(normalized);
         }
-        WaitForMountPointReady(normalized, timeoutMs);
+        WaitForMountPointReady(normalized, timeoutMs, expectedVolumeGuid: volumeGuidPath);
     }
 
-    public void DetachAndWait(string vhdxPath, int timeoutMs = 5000)
+    public void DetachAndWait(string vhdxPath, int timeoutMs = 5000) =>
+        DetachAndWaitCore(
+            vhdxPath,
+            getAttachStatus: VhdxService.GetAttachStatus,
+            detach: VhdxService.Detach,
+            canOpenDetachedFile: path =>
+            {
+                if (!File.Exists(path))
+                {
+                    return (true, null);
+                }
+                try
+                {
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    return (true, null);
+                }
+                catch (Exception ex)
+                {
+                    return (false, ex);
+                }
+            },
+            timeoutMs: timeoutMs);
+
+    public bool TryDetachAndWait(string vhdxPath, int timeoutMs = 5000)
     {
-        Exception? lastEx = null;
+        try
+        {
+            DetachAndWait(vhdxPath, timeoutMs);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    internal static void DetachAndWaitCore(
+        string vhdxPath,
+        Func<string, VirtualDiskAttachStatus> getAttachStatus,
+        Action<string> detach,
+        Func<string, (bool CanOpen, Exception? Error)> canOpenDetachedFile,
+        int timeoutMs = 5000,
+        int pollIntervalMs = 25)
+    {
+        Exception? lastDetachEx = null;
+        var lastAttachStatus = new VirtualDiskAttachStatus(VirtualDiskAttachQueryState.QueryFailed, null);
+
         var detachedCallOk = WaitUntil(() =>
         {
             try
             {
-                if (VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+                lastAttachStatus = getAttachStatus(vhdxPath);
+                if (lastAttachStatus.IsConfirmedDetached)
                 {
                     return true;
                 }
-                VhdxService.Detach(vhdxPath);
+                detach(vhdxPath);
                 return true;
             }
             catch (Exception ex)
             {
-                lastEx = ex;
+                lastDetachEx = ex;
                 return false;
             }
-        }, timeoutMs: Math.Min(timeoutMs, 2500), pollIntervalMs: 30);
+        }, timeoutMs: Math.Min(timeoutMs, 2500), pollIntervalMs: Math.Max(pollIntervalMs, 30));
 
-        if (!detachedCallOk && lastEx is not null && !VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+        if (!detachedCallOk)
         {
-            throw lastEx;
+            lastAttachStatus = getAttachStatus(vhdxPath);
+            if (!lastAttachStatus.IsConfirmedDetached)
+            {
+                if (lastDetachEx is not null)
+                {
+                    throw new TimeoutException(
+                        $"Timed out waiting to invoke Detach on VHDX '{vhdxPath}' (lastAttachState={lastAttachStatus.State}, physicalPath='{lastAttachStatus.PhysicalPath ?? "none"}', lastError='{lastDetachEx.Message}').",
+                        lastDetachEx);
+                }
+                throw new TimeoutException(
+                    $"Timed out waiting to invoke Detach on VHDX '{vhdxPath}' (lastAttachState={lastAttachStatus.State}, physicalPath='{lastAttachStatus.PhysicalPath ?? "none"}', diagnostic='{lastAttachStatus.Diagnostic ?? "none"}').");
+            }
         }
 
-        WaitUntil(() =>
+        Exception? lastFileOpenEx = null;
+        var confirmedDetachedAndReleased = WaitUntil(() =>
         {
-            if (!VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+            lastAttachStatus = getAttachStatus(vhdxPath);
+            if (!lastAttachStatus.IsConfirmedDetached)
             {
                 return false;
             }
-            if (!File.Exists(vhdxPath))
-            {
-                return true;
-            }
-            try
-            {
-                using var fs = new FileStream(vhdxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }, timeoutMs, pollIntervalMs: 25);
+            var (canOpen, openErr) = canOpenDetachedFile(vhdxPath);
+            lastFileOpenEx = openErr;
+            return canOpen;
+        }, timeoutMs, pollIntervalMs: pollIntervalMs);
+
+        if (!confirmedDetachedAndReleased)
+        {
+            throw new TimeoutException(
+                $"Timed out after {timeoutMs} ms waiting for VHDX '{vhdxPath}' to confirm detached and release backing file handle " +
+                $"(lastAttachState={lastAttachStatus.State}, physicalPath='{lastAttachStatus.PhysicalPath ?? "none"}', " +
+                $"win32Error={lastAttachStatus.Win32ErrorCode?.ToString() ?? "none"}, diagnostic='{lastAttachStatus.Diagnostic ?? "none"}', " +
+                $"fileOpenError='{lastFileOpenEx?.Message ?? "none"}').",
+                lastFileOpenEx);
+        }
     }
 
     public static ulong QueryVolumeFreeBytes(string volumeRoot)
     {
-        var normalized = volumeRoot.EndsWith('\\') ? volumeRoot : volumeRoot + "\\";
+        var normalized = NormalizeTrailingSlash(volumeRoot);
         return Kernel32Native.GetDiskFreeSpaceExW(normalized, out _, out _, out var freeBytes)
             ? freeBytes
             : 0UL;
     }
 
     /// <summary>
-    /// Waits for ReFS asynchronous extent deallocation to reflect freed space instead of sleeping blindly.
+    /// Non-strict polling helper for ReFS asynchronous extent deallocation (R3-06).
+    /// Returns <c>true</c> if free space reached the expected reclaimed threshold within <paramref name="timeoutMs"/>;
+    /// otherwise returns <c>false</c> along with the latest <paramref name="observedFreeBytes"/>.
+    /// </summary>
+    public static bool TryWaitForReFsFreeSpaceCommit(
+        string volumeRoot,
+        ulong freeBytesBeforeDelete,
+        ulong expectedReclaimedBytes,
+        out ulong observedFreeBytes,
+        int timeoutMs = 3000) =>
+        TryWaitForReFsFreeSpaceCommitCore(
+            volumeRoot,
+            freeBytesBeforeDelete,
+            expectedReclaimedBytes,
+            QueryVolumeFreeBytes,
+            out observedFreeBytes,
+            timeoutMs);
+
+    internal static bool TryWaitForReFsFreeSpaceCommitCore(
+        string volumeRoot,
+        ulong freeBytesBeforeDelete,
+        ulong expectedReclaimedBytes,
+        Func<string, ulong> queryFreeBytes,
+        out ulong observedFreeBytes,
+        int timeoutMs = 3000,
+        int pollIntervalMs = 25)
+    {
+        var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
+        ulong latestObserved = 0;
+        var reached = WaitUntil(() =>
+        {
+            latestObserved = queryFreeBytes(volumeRoot);
+            return latestObserved >= targetFreeBytes;
+        }, timeoutMs, pollIntervalMs: pollIntervalMs);
+        observedFreeBytes = latestObserved;
+        return reached;
+    }
+
+    /// <summary>
+    /// Strictly waits for ReFS asynchronous extent deallocation to reflect freed space; throws
+    /// <see cref="TimeoutException"/> with expected vs observed byte diagnostics on timeout (R3-06).
+    /// Use <see cref="TryWaitForReFsFreeSpaceCommit"/> for best-effort/non-strict metric waits.
     /// </summary>
     public static void WaitForReFsFreeSpaceCommit(
         string volumeRoot,
         ulong freeBytesBeforeDelete,
         ulong expectedReclaimedBytes,
-        int timeoutMs = 3000)
+        int timeoutMs = 3000) =>
+        WaitForReFsFreeSpaceCommitCore(
+            volumeRoot,
+            freeBytesBeforeDelete,
+            expectedReclaimedBytes,
+            QueryVolumeFreeBytes,
+            timeoutMs);
+
+    internal static void WaitForReFsFreeSpaceCommitCore(
+        string volumeRoot,
+        ulong freeBytesBeforeDelete,
+        ulong expectedReclaimedBytes,
+        Func<string, ulong> queryFreeBytes,
+        int timeoutMs = 3000,
+        int pollIntervalMs = 25)
     {
-        var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
-        WaitUntil(() => QueryVolumeFreeBytes(volumeRoot) >= targetFreeBytes, timeoutMs, pollIntervalMs: 25);
+        if (!TryWaitForReFsFreeSpaceCommitCore(
+                volumeRoot,
+                freeBytesBeforeDelete,
+                expectedReclaimedBytes,
+                queryFreeBytes,
+                out var observedFreeBytes,
+                timeoutMs,
+                pollIntervalMs))
+        {
+            var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
+            throw new TimeoutException(
+                $"Timed out after {timeoutMs} ms waiting for ReFS free space commit on '{volumeRoot}' " +
+                $"(freeBefore={freeBytesBeforeDelete:N0} B, expectedTarget>={targetFreeBytes:N0} B, observedFree={observedFreeBytes:N0} B).");
+        }
+    }
+
+    private static string NormalizeTrailingSlash(string path)
+    {
+        var trimmed = path.Trim();
+        return trimmed.EndsWith('\\') ? trimmed : trimmed + "\\";
     }
 
     public string GetVhdxPath(string fileName)

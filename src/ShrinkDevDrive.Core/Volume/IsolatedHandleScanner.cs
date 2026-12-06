@@ -7,8 +7,9 @@ using ShrinkDevDrive.Core.Native;
 namespace ShrinkDevDrive.Core.Volume;
 
 /// <summary>
-/// Thread-safe shared budget coordinating wall-clock limit, cancellation, and abandoned-worker cap
-/// across bounded parallel handle-scanning partitions (SR-16).
+/// Thread-safe shared budget coordinating wall-clock limit, cancellation, and HARD atomic
+/// abandoned-worker cap across bounded parallel handle-scanning partitions (SR-16 &amp; R3-05).
+/// Invariant: <c>inFlightReserved + abandonedWorkers &lt;= maxAbandonedWorkers</c> at all times via atomic CAS.
 /// </summary>
 internal sealed class SharedHandleQueryBudget
 {
@@ -16,9 +17,12 @@ internal sealed class SharedHandleQueryBudget
     private readonly int _maxAbandonedWorkers;
     private readonly CancellationToken _cancellationToken;
     private readonly Stopwatch _budgetWatch = Stopwatch.StartNew();
+    private readonly object _slotSync = new();
 
+    private int _reservedOrAbandonedSlots;
     private int _abandonedWorkers;
     private int _spawnedWorkers;
+    private int _waitingThreads;
 
     public SharedHandleQueryBudget(
         int totalBudgetMs,
@@ -31,7 +35,10 @@ internal sealed class SharedHandleQueryBudget
     }
 
     public int AbandonedWorkers => Volatile.Read(ref _abandonedWorkers);
+    public int ReservedOrAbandonedSlots => Volatile.Read(ref _reservedOrAbandonedSlots);
+    public int InFlightReservations => Math.Max(0, Volatile.Read(ref _reservedOrAbandonedSlots) - Volatile.Read(ref _abandonedWorkers));
     public int SpawnedWorkers => Volatile.Read(ref _spawnedWorkers);
+    public int MaxAbandonedWorkers => _maxAbandonedWorkers;
     public int RemainingBudgetMs => (int)Math.Max(0, _totalBudgetMs - _budgetWatch.ElapsedMilliseconds);
 
     public bool IsExhausted =>
@@ -49,7 +56,141 @@ internal sealed class SharedHandleQueryBudget
                     : null;
 
     public void RecordSpawnedWorker() => Interlocked.Increment(ref _spawnedWorkers);
-    public void RecordAbandonedWorker() => Interlocked.Increment(ref _abandonedWorkers);
+
+    /// <summary>
+    /// Atomically reserves one abandoned-worker capacity slot via CAS before entering a potentially
+    /// blocking native query (R3-05). If all slots are currently held by sibling in-flight queries,
+    /// waits until a slot is released or the budget/cap is exhausted.
+    /// </summary>
+    public bool TryReserveQuerySlot(out bool budgetExhausted)
+    {
+        // Fast lock-free CAS path when capacity is available.
+        while (true)
+        {
+            if (IsExhausted)
+            {
+                budgetExhausted = true;
+                return false;
+            }
+
+            var current = Volatile.Read(ref _reservedOrAbandonedSlots);
+            if (current < _maxAbandonedWorkers)
+            {
+                if (Interlocked.CompareExchange(ref _reservedOrAbandonedSlots, current + 1, current) == current)
+                {
+                    if (IsExhausted)
+                    {
+                        ReleaseReservedSlot();
+                        budgetExhausted = true;
+                        return false;
+                    }
+                    budgetExhausted = false;
+                    return true;
+                }
+                continue;
+            }
+
+            // All slots are currently reserved by in-flight or abandoned workers.
+            break;
+        }
+
+        // Slow path: wait for a sibling in-flight reservation to be released OR cap/timeout/cancel exhaustion.
+        using var cancelReg = _cancellationToken.CanBeCanceled
+            ? _cancellationToken.Register(() =>
+            {
+                lock (_slotSync)
+                {
+                    Monitor.PulseAll(_slotSync);
+                }
+            })
+            : default;
+
+        Interlocked.Increment(ref _waitingThreads);
+        try
+        {
+            while (true)
+            {
+                if (IsExhausted)
+                {
+                    budgetExhausted = true;
+                    return false;
+                }
+
+                var current = Volatile.Read(ref _reservedOrAbandonedSlots);
+                if (current < _maxAbandonedWorkers)
+                {
+                    if (Interlocked.CompareExchange(ref _reservedOrAbandonedSlots, current + 1, current) == current)
+                    {
+                        if (IsExhausted)
+                        {
+                            ReleaseReservedSlot();
+                            budgetExhausted = true;
+                            return false;
+                        }
+                        budgetExhausted = false;
+                        return true;
+                    }
+                    continue;
+                }
+
+                var remaining = RemainingBudgetMs;
+                if (remaining <= 0)
+                {
+                    budgetExhausted = true;
+                    return false;
+                }
+
+                lock (_slotSync)
+                {
+                    if (IsExhausted)
+                    {
+                        budgetExhausted = true;
+                        return false;
+                    }
+                    if (Volatile.Read(ref _reservedOrAbandonedSlots) < _maxAbandonedWorkers)
+                    {
+                        continue;
+                    }
+                    Monitor.Wait(_slotSync, Math.Min(remaining, 25));
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _waitingThreads);
+        }
+    }
+
+    /// <summary>
+    /// Returns a previously reserved slot upon normal (non-timed-out) query completion (R3-05).
+    /// </summary>
+    public void ReleaseReservedSlot()
+    {
+        Interlocked.Decrement(ref _reservedOrAbandonedSlots);
+        if (Volatile.Read(ref _waitingThreads) > 0)
+        {
+            lock (_slotSync)
+            {
+                Monitor.Pulse(_slotSync);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Permanently consumes the caller's already-reserved slot upon query timeout/abandonment (R3-05).
+    /// Never releases <c>_reservedOrAbandonedSlots</c>, guaranteeing abandoned threads &lt;= maxAbandonedWorkers.
+    /// </summary>
+    public void CommitAbandonedReservation()
+    {
+        var abandoned = Interlocked.Increment(ref _abandonedWorkers);
+        if (abandoned >= _maxAbandonedWorkers && Volatile.Read(ref _waitingThreads) > 0)
+        {
+            lock (_slotSync)
+            {
+                Monitor.PulseAll(_slotSync);
+            }
+        }
+    }
 }
 
 /// <summary>
@@ -82,13 +223,16 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
     private readonly string? _normalizedTargetDevicePrefix;
     private readonly SharedHandleQueryBudget _budget;
     private readonly Action<long>? _onWorkerBeforeSignalResponse;
+    private readonly Action? _onWorkerBeforeExitFinally;
     private readonly int _responseDrainTimeoutMs;
+    private int _disposedWaitHandleSlotCount;
 
     private WorkerSlot? _activeSlot;
     private bool _disposed;
 
     public int AbandonedWorkers => _budget.AbandonedWorkers;
     public int SpawnedWorkers => _budget.SpawnedWorkers;
+    public int DisposedWaitHandleSlotCount => Volatile.Read(ref _disposedWaitHandleSlotCount);
     public bool IsBudgetExhausted => _budget.IsExhausted;
     public string? BudgetExhaustedReason => _budget.ExhaustedReason;
 
@@ -102,7 +246,8 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         string? targetNtDevicePrefix = null,
         SharedHandleQueryBudget? sharedBudget = null,
         Action<long>? onWorkerBeforeSignalResponse = null,
-        int responseDrainTimeoutMs = 500)
+        int responseDrainTimeoutMs = 500,
+        Action? onWorkerBeforeExitFinally = null)
     {
         _perHandleTimeoutMs = Math.Max(5, perHandleTimeoutMs);
         _cancellationToken = cancellationToken;
@@ -112,6 +257,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         _normalizedTargetDevicePrefix = string.IsNullOrEmpty(trimmedPrefix) ? null : trimmedPrefix;
         _budget = sharedBudget ?? new SharedHandleQueryBudget(totalBudgetMs, maxAbandonedWorkers, cancellationToken);
         _onWorkerBeforeSignalResponse = onWorkerBeforeSignalResponse;
+        _onWorkerBeforeExitFinally = onWorkerBeforeExitFinally;
         _responseDrainTimeoutMs = Math.Max(10, responseDrainTimeoutMs);
     }
 
@@ -124,41 +270,62 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (_budget.IsExhausted)
+        // R3-05: Atomically reserve an abandoned-worker slot via CAS BEFORE spawning or entering a
+        // potentially blocking query so parallel partitions can NEVER exceed maxAbandonedWorkers!
+        if (!_budget.TryReserveQuerySlot(out _))
         {
             return new HandleQueryOutcome(false, null, null, TimedOut: false, BudgetExhausted: true);
         }
 
-        var remainingMs = Math.Max(1, _budget.RemainingBudgetMs);
-        var effectiveTimeoutMs = Math.Min(_perHandleTimeoutMs, remainingMs);
-
-        if (_activeSlot is null || !_activeSlot.IsReusable)
+        var reservationCommittedOrReleased = false;
+        try
         {
-            _activeSlot?.RetireAfterCompletion();
-            _activeSlot = new WorkerSlot(
-                _customQuery,
-                _customHandleCloser,
-                _normalizedTargetDevicePrefix,
-                _onWorkerBeforeSignalResponse,
-                _responseDrainTimeoutMs);
-            _budget.RecordSpawnedWorker();
-        }
+            var remainingMs = Math.Max(1, _budget.RemainingBudgetMs);
+            var effectiveTimeoutMs = Math.Min(_perHandleTimeoutMs, remainingMs);
 
-        var result = _activeSlot.Execute(handle, effectiveTimeoutMs, _cancellationToken);
-        if (result.TimedOut)
-        {
-            _budget.RecordAbandonedWorker();
-            _activeSlot = null; // Worker owns its own resources & handle and will self-clean on exit.
-        }
-        else if (!_activeSlot.IsReusable)
-        {
-            // R2-08: If previous response event could not be confirmed drained within the drain window,
-            // retire this slot immediately rather than risking a stale wakeup on the next query.
-            _activeSlot.RetireAfterCompletion();
-            _activeSlot = null;
-        }
+            if (_activeSlot is null || !_activeSlot.IsReusable)
+            {
+                _activeSlot?.RetireAfterCompletion();
+                _activeSlot = new WorkerSlot(
+                    _customQuery,
+                    _customHandleCloser,
+                    _normalizedTargetDevicePrefix,
+                    _onWorkerBeforeSignalResponse,
+                    _onWorkerBeforeExitFinally,
+                    _responseDrainTimeoutMs,
+                    () => Interlocked.Increment(ref _disposedWaitHandleSlotCount));
+                _budget.RecordSpawnedWorker();
+            }
 
-        return result with { BudgetExhausted = _budget.IsExhausted };
+            var result = _activeSlot.Execute(handle, effectiveTimeoutMs, _cancellationToken);
+            if (result.TimedOut)
+            {
+                _budget.CommitAbandonedReservation();
+                reservationCommittedOrReleased = true;
+                _activeSlot = null; // Worker owns its own resources & handle and will self-clean on exit.
+            }
+            else
+            {
+                _budget.ReleaseReservedSlot();
+                reservationCommittedOrReleased = true;
+                if (!_activeSlot.IsReusable)
+                {
+                    // R2-08: If previous response event could not be confirmed drained within the drain window,
+                    // retire this slot immediately rather than risking a stale wakeup on the next query.
+                    _activeSlot.RetireAfterCompletion();
+                    _activeSlot = null;
+                }
+            }
+
+            return result with { BudgetExhausted = _budget.IsExhausted };
+        }
+        finally
+        {
+            if (!reservationCommittedOrReleased)
+            {
+                _budget.ReleaseReservedSlot();
+            }
+        }
     }
 
     public void Dispose()
@@ -177,11 +344,20 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         private const int StateCompleted = 2;
         private const int StateAbandoned = 3;
 
+        // R3-05: 2-bit atomic lifecycle bitmask for wait-handle disposal ownership.
+        // Whichever side transitions _lifecycleFlags to (FlagWorkerExited | FlagCallerReleased) == 3
+        // is the UNIQUE owner responsible for calling DisposeWaitHandlesOnce() — zero Join timeout leak!
+        private const int FlagWorkerExited = 1;
+        private const int FlagCallerReleased = 2;
+        private const int FlagBothReleased = FlagWorkerExited | FlagCallerReleased;
+
         private readonly CustomQueryDelegate? _customQuery;
         private readonly Action<nint>? _customHandleCloser;
         private readonly string? _normalizedTargetDevicePrefix;
         private readonly Action<long>? _onWorkerBeforeSignalResponse;
+        private readonly Action? _onWorkerBeforeExitFinally;
         private readonly int _responseDrainTimeoutMs;
+        private readonly Action? _onWaitHandlesDisposed;
         private readonly AutoResetEvent _requestReady = new(false);
         private readonly AutoResetEvent _responseReady = new(false);
         private readonly Thread _thread;
@@ -195,7 +371,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         private bool? _lastIsDir;
         private volatile bool _stop;
         private volatile bool _retired;
-        private volatile bool _workerOwnsWaitHandlesOnExit;
+        private int _lifecycleFlags;
         private int _handlesDisposed;
 
         public bool IsReusable => !_retired;
@@ -205,13 +381,17 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             Action<nint>? customHandleCloser,
             string? normalizedTargetDevicePrefix,
             Action<long>? onWorkerBeforeSignalResponse,
-            int responseDrainTimeoutMs)
+            Action? onWorkerBeforeExitFinally,
+            int responseDrainTimeoutMs,
+            Action? onWaitHandlesDisposed)
         {
             _customQuery = customQuery;
             _customHandleCloser = customHandleCloser;
             _normalizedTargetDevicePrefix = normalizedTargetDevicePrefix;
             _onWorkerBeforeSignalResponse = onWorkerBeforeSignalResponse;
+            _onWorkerBeforeExitFinally = onWorkerBeforeExitFinally;
             _responseDrainTimeoutMs = responseDrainTimeoutMs;
+            _onWaitHandlesDisposed = onWaitHandlesDisposed;
             _thread = new Thread(Loop)
             {
                 IsBackground = true,
@@ -283,17 +463,37 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                 return new HandleQueryOutcome(ok, name, isDir, TimedOut: false, BudgetExhausted: false);
             }
 
-            // Worker saw or will see StateAbandoned and is now sole owner of `handle`, `_requestReady`, `_responseReady`.
+            // Worker saw or will see StateAbandoned and is now sole owner of `handle`.
+            // Release caller wait-handle ownership atomically so whichever side finishes last disposes once (R3-05).
             _retired = true;
+            ReleaseCallerWaitHandleOwnership();
             return new HandleQueryOutcome(false, null, null, TimedOut: true, BudgetExhausted: false);
         }
 
         public void RetireAfterCompletion()
         {
             _retired = true;
-            _workerOwnsWaitHandlesOnExit = true;
             _stop = true;
-            try { _requestReady.Set(); } catch { }
+            try { _requestReady.Set(); } catch (ObjectDisposedException) { }
+            ReleaseCallerWaitHandleOwnership();
+        }
+
+        private void ReleaseCallerWaitHandleOwnership()
+        {
+            var prior = Interlocked.Or(ref _lifecycleFlags, FlagCallerReleased);
+            if ((prior | FlagCallerReleased) == FlagBothReleased)
+            {
+                DisposeWaitHandlesOnce();
+            }
+        }
+
+        private void ReleaseWorkerWaitHandleOwnership()
+        {
+            var prior = Interlocked.Or(ref _lifecycleFlags, FlagWorkerExited);
+            if ((prior | FlagWorkerExited) == FlagBothReleased)
+            {
+                DisposeWaitHandlesOnce();
+            }
         }
 
         private static bool WaitHandleOrCancel(WaitHandle waitHandle, int timeoutMs, CancellationToken ct)
@@ -331,7 +531,6 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             var bufferSize = InitialBufferBytes;
             var buffer = Marshal.AllocHGlobal(bufferSize);
             var pathScratch = new char[1024];
-            var abandonedSelfOwned = false;
             try
             {
                 while (true)
@@ -377,11 +576,10 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                     Volatile.Write(ref _completedGeneration, generation);
 
                     // Single atomic handoff: only transition Running -> Completed!
-                    // If caller already transitioned Running -> Abandoned, WE own `h` and wait handles and MUST exit immediately!
+                    // If caller already transitioned Running -> Abandoned, WE own `h` and MUST close it and exit immediately!
                     var prev = Interlocked.CompareExchange(ref _requestState, StateCompleted, StateRunning);
                     if (prev != StateRunning)
                     {
-                        abandonedSelfOwned = true;
                         CloseOwnedHandle(h);
                         return;
                     }
@@ -396,10 +594,9 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                 {
                     Marshal.FreeHGlobal(buffer);
                 }
-                if (abandonedSelfOwned || _workerOwnsWaitHandlesOnExit)
-                {
-                    DisposeWaitHandlesOnce();
-                }
+                _onWorkerBeforeExitFinally?.Invoke();
+                // R3-05: Atomically signal worker exit; if caller already released ownership, worker disposes once.
+                ReleaseWorkerWaitHandleOwnership();
             }
         }
 
@@ -409,6 +606,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             {
                 try { _requestReady.Dispose(); } catch { }
                 try { _responseReady.Dispose(); } catch { }
+                _onWaitHandlesDisposed?.Invoke();
             }
         }
 
@@ -468,27 +666,24 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
 
             string? objectName = null;
             var gotValidNtName = false;
-            if (status == NtDllNative.StatusSuccess)
+            if (status == NtDllNative.StatusSuccess
+                // SR-29: Validate requiredLen >= sizeof(UNICODE_STRING) && requiredLen <= bufferSize BEFORE dereferencing buffer!
+                && VolumeLockInspector.TryReadValidatedNtUnicodeString(
+                    buffer,
+                    (uint)bufferSize,
+                    requiredLen,
+                    out var ustr,
+                    out var charCount))
             {
-                var ustr = *(NtDllNative.UnicodeString*)buffer;
-                // SR-29: Validate UNICODE_STRING strictly inside the actual returned byte range (requiredLen).
-                if (VolumeLockInspector.TryValidateNtUnicodeStringBuffer(
-                        buffer,
-                        (uint)bufferSize,
-                        requiredLen,
-                        ustr,
-                        out var charCount))
+                gotValidNtName = true;
+                var nameSpan = new ReadOnlySpan<char>((void*)ustr.Buffer, charCount);
+                if (normalizedTargetDevicePrefix is not null
+                    && !MatchesNtDevicePrefix(nameSpan, normalizedTargetDevicePrefix))
                 {
-                    gotValidNtName = true;
-                    var nameSpan = new ReadOnlySpan<char>((void*)ustr.Buffer, charCount);
-                    if (normalizedTargetDevicePrefix is not null
-                        && !MatchesNtDevicePrefix(nameSpan, normalizedTargetDevicePrefix))
-                    {
-                        // Early exit before string allocation or FileStandardInfo IRP for handles on other volumes.
-                        return (false, null, null);
-                    }
-                    objectName = new string(nameSpan);
+                    // Early exit before string allocation or FileStandardInfo IRP for handles on other volumes.
+                    return (false, null, null);
                 }
+                objectName = new string(nameSpan);
             }
 
             if (!gotValidNtName)
@@ -529,15 +724,11 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         public void Dispose()
         {
             _stop = true;
-            try { _requestReady.Set(); } catch { }
-            if (_thread.Join(150))
-            {
-                DisposeWaitHandlesOnce();
-            }
-            else
-            {
-                _workerOwnsWaitHandlesOnExit = true;
-            }
+            try { _requestReady.Set(); } catch (ObjectDisposedException) { }
+            // R3-05: Establish unique wait-handle disposal ownership atomically BEFORE Join so a worker
+            // exiting near the Join timeout boundary can NEVER fall into a double-unowned leak gap!
+            ReleaseCallerWaitHandleOwnership();
+            _thread.Join(150);
         }
     }
 }
@@ -565,7 +756,8 @@ public sealed record IsolatedHandleMatchedProcess(
 public sealed record IsolatedMatchedPathEntry(
     string Path,
     VolumeHandleKind Kind,
-    bool IncrementCount);
+    bool IncrementCount,
+    string? Source = null);
 
 public sealed record IsolatedHandleScanResult(
     IReadOnlyList<IsolatedHandleMatchedProcess> MatchedProcesses,
@@ -691,37 +883,17 @@ public static class IsolatedHandleScannerClient
             }
             catch (OperationCanceledException)
             {
-                // Startup timed out / cancelled before CreateProcess returned. Do NOT dispose `proc` while
-                // startTask still holds it; attach cleanup so if Start() completes later, it kills & disposes cleanly.
                 disposeProcOnReturn = false;
-                _ = startTask.ContinueWith(
-                    t =>
-                    {
-                        try
-                        {
-                            if (t.Status == TaskStatus.RanToCompletion && t.Result)
-                            {
-                                _ = TerminateProcessTreeAndConfirmExit(proc, effectiveTermWaitMs);
-                            }
-                        }
-                        finally
-                        {
-                            try { proc.Dispose(); } catch { }
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-
                 var trigger = cancellationToken.IsCancellationRequested
                     ? "was cancelled during startup"
                     : $"exceeded unified hard deadline ({hardWaitMs} ms) during startup";
-                return new IsolatedHandleScanResult(
-                    [],
-                    [],
-                    IsIncomplete: true,
-                    IncompleteReason: $"Isolated kernel handle scan helper {trigger}; helper creation/termination could NOT be confirmed (HelperTerminationUnconfirmed).",
-                    HelperTerminationUnconfirmed: true);
+                return HandleStartupTimeoutCore(
+                    startTask,
+                    getHelperPid: () => TryGetProcessId(proc),
+                    terminateAndConfirmExit: waitMs => TerminateProcessTreeAndConfirmExit(proc, waitMs),
+                    disposeProcess: () => { try { proc.Dispose(); } catch { } },
+                    triggerDescription: trigger,
+                    terminationWaitMs: effectiveTermWaitMs);
             }
 
             if (!started)
@@ -928,6 +1100,146 @@ public static class IsolatedHandleScannerClient
             waitExitMs: waitExitMs);
     }
 
+    internal static IsolatedHandleScanResult HandleStartupTimeoutCore(
+        Task<bool> startTask,
+        Func<int?> getHelperPid,
+        Func<int, (bool ConfirmedExited, string? FailureDetail)> terminateAndConfirmExit,
+        Action disposeProcess,
+        string triggerDescription,
+        int terminationWaitMs,
+        Action<int?, bool, string?>? onDeferredLateCleanupCompleted = null)
+    {
+        var boundedCleanupWaitMs = Math.Max(10, terminationWaitMs);
+        var sw = Stopwatch.StartNew();
+
+        // SR-16: Give the late startup a bounded confirmation window so if CreateProcess finishes shortly
+        // after deadline, we synchronously terminate the helper tree AND verify WaitForExit instead of
+        // discarding the exit check!
+        bool settled;
+        try
+        {
+            settled = startTask.Wait(boundedCleanupWaitMs);
+        }
+        catch (AggregateException)
+        {
+            settled = true;
+        }
+
+        if (settled)
+        {
+            try
+            {
+                if (startTask.Status == TaskStatus.RanToCompletion && startTask.Result)
+                {
+                    var pid = getHelperPid();
+                    var remainingExitWaitMs = Math.Max(50, boundedCleanupWaitMs - (int)sw.ElapsedMilliseconds);
+                    var (confirmedExited, termError) = terminateAndConfirmExit(remainingExitWaitMs);
+                    if (confirmedExited)
+                    {
+                        return new IsolatedHandleScanResult(
+                            [],
+                            [],
+                            IsIncomplete: true,
+                            IncompleteReason: $"Isolated kernel handle scan helper {triggerDescription}; late-started helper (PID {pid?.ToString() ?? "unknown"}) was confirmed terminated.",
+                            HelperProcessId: pid,
+                            HelperTerminationUnconfirmed: false);
+                    }
+
+                    return new IsolatedHandleScanResult(
+                        [],
+                        [],
+                        IsIncomplete: true,
+                        IncompleteReason: $"Isolated kernel handle scan helper {triggerDescription}; late-started helper (PID {pid?.ToString() ?? "unknown"}) termination could NOT be confirmed (HelperTerminationUnconfirmed): {termError}",
+                        HelperProcessId: pid,
+                        HelperTerminationUnconfirmed: true);
+                }
+
+                // Startup faulted or returned false -> no child process was launched.
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: $"Isolated kernel handle scan helper {triggerDescription} and did not start a child process.",
+                    HelperTerminationUnconfirmed: false,
+                    HelperUnavailable: true);
+            }
+            finally
+            {
+                disposeProcess();
+            }
+        }
+
+        // Startup is STILL wedged beyond boundedCleanupWaitMs: propagate HelperTerminationUnconfirmed=true +
+        // IsIncomplete=true immediately, AND observe the deferred cleanup outcome rather than discarding it!
+        _ = startTask.ContinueWith(
+            t =>
+            {
+                int? latePid = null;
+                var lateConfirmed = true;
+                string? lateDetail = null;
+                try
+                {
+                    if (t.Status == TaskStatus.RanToCompletion && t.Result)
+                    {
+                        latePid = getHelperPid();
+                        (lateConfirmed, lateDetail) = terminateAndConfirmExit(boundedCleanupWaitMs);
+                        if (!lateConfirmed)
+                        {
+                            RecordDeferredUnconfirmedTermination(latePid, lateDetail);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lateConfirmed = false;
+                    lateDetail = ex.Message;
+                    RecordDeferredUnconfirmedTermination(latePid, lateDetail);
+                }
+                finally
+                {
+                    disposeProcess();
+                    onDeferredLateCleanupCompleted?.Invoke(latePid, lateConfirmed, lateDetail);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        return new IsolatedHandleScanResult(
+            [],
+            [],
+            IsIncomplete: true,
+            IncompleteReason: $"Isolated kernel handle scan helper {triggerDescription} and did not settle within {boundedCleanupWaitMs} ms cleanup window; helper termination could NOT be confirmed (HelperTerminationUnconfirmed).",
+            HelperTerminationUnconfirmed: true);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<string> DeferredUnconfirmedTerminations = new();
+
+    private static void RecordDeferredUnconfirmedTermination(int? pid, string? detail)
+    {
+        while (DeferredUnconfirmedTerminations.Count >= 32)
+        {
+            DeferredUnconfirmedTerminations.TryDequeue(out _);
+        }
+        DeferredUnconfirmedTerminations.Enqueue(
+            $"PID={pid?.ToString() ?? "unknown"}: {detail ?? "WaitForExit unconfirmed"}");
+    }
+
+    internal static IReadOnlyList<string> GetDeferredUnconfirmedTerminationsSnapshot() =>
+        DeferredUnconfirmedTerminations.ToArray();
+
+    private static int? TryGetProcessId(Process proc)
+    {
+        try
+        {
+            return proc.Id;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal static (bool ConfirmedExited, string? FailureDetail) EvaluateProcessTerminationOutcome(
         bool hasExitedBeforeKill,
         Exception? killException,
@@ -936,12 +1248,8 @@ public static class IsolatedHandleScannerClient
         bool hasExitedAfterWait,
         int waitExitMs)
     {
-        if (hasExitedBeforeKill || (waitForExitReturnedTrue && hasExitedAfterWait))
-        {
-            return (true, null);
-        }
-
-        if (hasExitedAfterWait && waitException is null)
+        // SR-16: Strictly require WaitForExit to confirm exit (do NOT treat a timed-out WaitForExit as confirmed!).
+        if (hasExitedBeforeKill || (waitForExitReturnedTrue && hasExitedAfterWait && waitException is null))
         {
             return (true, null);
         }

@@ -26,6 +26,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
     private readonly ReFsInPlaceShrinker _reFsInPlaceShrinker;
     private readonly Func<string, ulong> _freeSpaceProvider;
     private readonly Func<bool> _isAdministratorProvider;
+    private readonly Func<(string? OwnerSid, int? SessionId)>? _requestorIdentityProvider;
 
     public ShrinkOrchestrator(
         IVirtualDiskService? vhdx = null,
@@ -36,7 +37,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         TransactionalSwapManager? swapManager = null,
         Func<string, ulong>? freeSpaceProvider = null,
         Func<bool>? isAdministratorProvider = null,
-        ReFsInPlaceShrinker? reFsInPlaceShrinker = null)
+        ReFsInPlaceShrinker? reFsInPlaceShrinker = null,
+        Func<(string? OwnerSid, int? SessionId)>? requestorIdentityProvider = null)
     {
         _vhdx = vhdx ?? new VirtualDiskService();
         _volume = volume ?? new VolumeService();
@@ -47,6 +49,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         _reFsInPlaceShrinker = reFsInPlaceShrinker ?? new ReFsInPlaceShrinker();
         _freeSpaceProvider = freeSpaceProvider ?? GetHostDirectoryFreeBytes;
         _isAdministratorProvider = isAdministratorProvider ?? PrivilegeManager.IsAdministrator;
+        _requestorIdentityProvider = requestorIdentityProvider;
     }
 
     public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false)
@@ -318,10 +321,53 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             volumeEnumerationFailed: volumeEnumFailed);
     }
 
+    private (string? OwnerSid, int? SessionId) ResolveExplicitRequestorIdentity(
+        TerminateProcessTarget target,
+        string? explicitOwnerSid = null,
+        int? explicitSessionId = null)
+    {
+        var providerId = _requestorIdentityProvider?.Invoke();
+        var ambientId = ProcessSafetyGuard.CurrentRequestorIdentity;
+
+        var ownerSid = !string.IsNullOrWhiteSpace(explicitOwnerSid)
+            ? explicitOwnerSid.Trim()
+            : !string.IsNullOrWhiteSpace(target.RequestorOwnerSid)
+                ? target.RequestorOwnerSid.Trim()
+                : !string.IsNullOrWhiteSpace(providerId?.OwnerSid)
+                    ? providerId.Value.OwnerSid!.Trim()
+                    : !string.IsNullOrWhiteSpace(ambientId?.OwnerSid)
+                        ? ambientId.Value.OwnerSid!.Trim()
+                        : null;
+
+        var sessionId = explicitSessionId
+            ?? target.RequestorSessionId
+            ?? providerId?.SessionId
+            ?? ambientId?.SessionId;
+
+        return (ownerSid, sessionId);
+    }
+
     public TerminatedProcessOutcome TerminateOccupyingProcess(
         string vhdxOrVolumePath,
         TerminateProcessTarget target,
         string? stagingDirectory = null,
+        CancellationToken cancellationToken = default) =>
+        TerminateOccupyingProcess(
+            vhdxOrVolumePath,
+            target,
+            stagingDirectory,
+            boundVolumeGuidPaths: null,
+            requestorOwnerSid: null,
+            requestorSessionId: null,
+            cancellationToken: cancellationToken);
+
+    public TerminatedProcessOutcome TerminateOccupyingProcess(
+        string vhdxOrVolumePath,
+        TerminateProcessTarget target,
+        string? stagingDirectory,
+        IReadOnlyCollection<string>? boundVolumeGuidPaths,
+        string? requestorOwnerSid,
+        int? requestorSessionId,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxOrVolumePath);
@@ -330,7 +376,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
 
         // SR-15: Re-inspect target volume right now and intersect approved (PID, CreationTimeFileTime)
-        // with currently occupying processes on that target volume; never allow bare-PID kill!
+        // with currently occupying processes on verified bound volumes; require explicit caller SID/session!
         var liveReport = InspectLocks(vhdxOrVolumePath, stagingDirectory, probeActiveVolumeLock: false);
         if (!liveReport.IsAttached)
         {
@@ -338,17 +384,51 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 $"Refused: target '{vhdxOrVolumePath}' is not attached.");
         }
 
-        var liveOccupiers = liveReport.OccupyingProcesses
+        var liveVolumeGuidSet = liveReport.Volumes
+            .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath))
+            .Select(v => NormalizeVolumeGuidKey(v.VolumeGuidPath!))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (liveVolumeGuidSet.Count == 0)
+        {
+            return new TerminatedProcessOutcome(target.ProcessId, target.ExpectedProcessName ?? $"PID {target.ProcessId}", false,
+                $"Refused (fail-closed): target '{vhdxOrVolumePath}' has no verified live volume GUIDs to bind process termination (SR-15).");
+        }
+
+        var requestedBoundSet = (boundVolumeGuidPaths ?? target.BoundVolumeGuidPaths ?? Array.Empty<string>())
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(NormalizeVolumeGuidKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (requestedBoundSet.Count > 0 && !requestedBoundSet.IsSubsetOf(liveVolumeGuidSet))
+        {
+            return new TerminatedProcessOutcome(target.ProcessId, target.ExpectedProcessName ?? $"PID {target.ProcessId}", false,
+                $"Refused (fail-closed): approved bound volume GUID(s) do not match live volumes on target '{vhdxOrVolumePath}' (BOUND_VOLUME_MISMATCH, SR-15).");
+        }
+
+        var effectiveBoundSet = requestedBoundSet.Count > 0 ? requestedBoundSet : liveVolumeGuidSet;
+        var liveOccupiers = liveReport.Volumes
+            .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
+                && effectiveBoundSet.Contains(NormalizeVolumeGuidKey(v.VolumeGuidPath!)))
+            .SelectMany(v => v.OccupyingProcesses)
             .GroupBy(p => p.ProcessId)
             .ToDictionary(g => g.Key, g => g.First());
+
         var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
         var scmResult = ProcessSafetyGuard.QueryActiveServiceProcessMapChecked();
+        var (resolvedOwnerSid, resolvedSessionId) = ResolveExplicitRequestorIdentity(
+            target,
+            requestorOwnerSid,
+            requestorSessionId);
 
         return ProcessSafetyGuard.TryTerminateVerifiedProcess(
             target,
             liveOccupiers,
             protectedAncestors,
-            scmResult);
+            scmResult,
+            callerOwnerSid: resolvedOwnerSid,
+            callerSessionId: resolvedSessionId,
+            requireExplicitCallerIdentity: true);
     }
 
     public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default)
@@ -368,14 +448,11 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
         var notes = new List<string>();
 
-        // SR-14: Distinguish confirmed Detached vs QueryFailed (never mistake query failure for detached!)
-        var attachStatus = _vhdx.GetAttachStatus(fullPath);
-        if (attachStatus.State == VirtualDiskAttachQueryState.QueryFailed)
-        {
-            throw new InvalidOperationException(
-                $"Cannot determine attach state for '{fullPath}': {attachStatus.Diagnostic ?? $"Win32 error {attachStatus.Win32ErrorCode}"}");
-        }
-        if (attachStatus.IsConfirmedDetached || string.IsNullOrEmpty(attachStatus.PhysicalPath))
+        // SR-14 & SR-17: Pin the verified attached virtual disk handle BEFORE guardrails, process termination,
+        // and volume dismount, holding the SAME kernel virtual disk object through DetachVirtualDisk!
+        // OpenVerifiedAttachedHandle throws on QueryFailed and returns null only when confirmed Detached.
+        using var verifiedDisk = _vhdx.OpenVerifiedAttachedHandle(fullPath);
+        if (verifiedDisk is null)
         {
             notes.Add("VHDX is already detached.");
             return new DetachWorkflowResult(
@@ -390,7 +467,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 VolumeStates: Array.Empty<VolumeDismountState>());
         }
 
-        var physicalPath = attachStatus.PhysicalPath!;
+        var physicalPath = verifiedDisk.PhysicalPath;
         var lockReport = InspectLocks(fullPath, options.StagingDirectory, probeActiveVolumeLock: !options.ForceDismount);
 
         // SR-15 & SR-17: Enforce ForceDismount safety guardrails BEFORE ANY process termination side effects!
@@ -408,8 +485,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var terminatedOutcomes = new List<TerminatedProcessOutcome>();
 
         // 1. SR-15: Verified termination STRICTLY bound to explicit preview/caller-provided
-        //    (ProcessId, CreationTimeFileTime) instances and bound volumes — NEVER dynamically expand
-        //    the kill set from execution-time lock inspection!
+        //    (ProcessId, CreationTimeFileTime) instances, non-empty verified BoundVolumeGuidPaths,
+        //    and explicit requestor Owner SID / Session ID — NEVER skip volume binding when empty and
+        //    NEVER dynamically expand the kill set or silently fall back to executing process SID!
         if (options.TerminateUserProcesses && (options.ProcessTargetsToTerminate is null || options.ProcessTargetsToTerminate.Count == 0))
         {
             throw new ArgumentException(
@@ -430,33 +508,90 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
         }
 
+        var diskNum = _volume.ParseDiskNumber(physicalPath);
         if (verifiedTargets.Count > 0)
         {
-            var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
-            var scmResult = ProcessSafetyGuard.QueryActiveServiceProcessMapChecked();
+            var liveVolumesForKill = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: false);
+            var liveVolumeGuidSet = liveVolumesForKill
+                .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath))
+                .Select(v => NormalizeVolumeGuidKey(v.VolumeGuidPath))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var reportVolumeGuidSet = lockReport.Volumes
+                .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath))
+                .Select(v => NormalizeVolumeGuidKey(v.VolumeGuidPath!))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            // Intersect live occupiers strictly with bound volumes when BoundVolumeGuidPaths is specified!
-            IEnumerable<VolumeOccupancyReport> eligibleVolumeReports = lockReport.Volumes;
-            if (options.BoundVolumeGuidPaths is { Count: > 0 })
+            if (liveVolumeGuidSet.Count == 0 || reportVolumeGuidSet.Count == 0 || !liveVolumeGuidSet.SetEquals(reportVolumeGuidSet))
             {
-                var boundSet = options.BoundVolumeGuidPaths
-                    .Where(v => !string.IsNullOrWhiteSpace(v))
-                    .Select(NormalizeVolumeGuidKey)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                eligibleVolumeReports = lockReport.Volumes.Where(v =>
-                    !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
-                    && boundSet.Contains(NormalizeVolumeGuidKey(v.VolumeGuidPath)));
+                throw new InvalidOperationException(
+                    $"BOUND_VOLUME_MISMATCH: Refusing to terminate processes for '{fullPath}' because live target disk {diskNum} volumes ({liveVolumeGuidSet.Count}) could not be verified consistent with inspected volumes ({reportVolumeGuidSet.Count}) (SR-15).");
             }
 
-            var liveOccupiers = eligibleVolumeReports
-                .SelectMany(v => v.OccupyingProcesses)
-                .GroupBy(p => p.ProcessId)
-                .ToDictionary(g => g.Key, g => g.First());
+            var optionsBoundSet = (options.BoundVolumeGuidPaths ?? Array.Empty<string>())
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(NormalizeVolumeGuidKey)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
+            var scmResult = ProcessSafetyGuard.QueryActiveServiceProcessMapChecked();
 
             foreach (var target in verifiedTargets.OrderBy(t => t.ProcessId))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var outcome = ProcessSafetyGuard.TryTerminateVerifiedProcess(target, liveOccupiers, protectedAncestors, scmResult);
+
+                var targetBoundSet = (target.BoundVolumeGuidPaths ?? Array.Empty<string>())
+                    .Where(v => !string.IsNullOrWhiteSpace(v))
+                    .Select(NormalizeVolumeGuidKey)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                HashSet<string> effectiveBoundSet;
+                if (optionsBoundSet.Count > 0 && targetBoundSet.Count > 0)
+                {
+                    effectiveBoundSet = new HashSet<string>(optionsBoundSet.Intersect(targetBoundSet, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+                    if (effectiveBoundSet.Count == 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"BOUND_VOLUME_MISMATCH: Approved BoundVolumeGuidPaths on DetachWorkflowOptions and target PID {target.ProcessId} have empty intersection (SR-15).");
+                    }
+                }
+                else if (optionsBoundSet.Count > 0)
+                {
+                    effectiveBoundSet = optionsBoundSet;
+                }
+                else if (targetBoundSet.Count > 0)
+                {
+                    effectiveBoundSet = targetBoundSet;
+                }
+                else
+                {
+                    throw new ArgumentException(
+                        "BOUND_VOLUME_GUIDS_REQUIRED: Process termination during DetachVhdx requires non-empty BoundVolumeGuidPaths bound to the approved target volume(s); empty volume bindings cannot skip verification (SR-15).",
+                        nameof(options));
+                }
+
+                if (!effectiveBoundSet.IsSubsetOf(liveVolumeGuidSet))
+                {
+                    var unknownGuids = string.Join(", ", effectiveBoundSet.Except(liveVolumeGuidSet, StringComparer.OrdinalIgnoreCase));
+                    throw new InvalidOperationException(
+                        $"BOUND_VOLUME_MISMATCH: Approved BoundVolumeGuidPaths [{unknownGuids}] do not match live volumes on target VHDX disk {diskNum} (SR-15).");
+                }
+
+                var liveOccupiers = lockReport.Volumes
+                    .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
+                        && effectiveBoundSet.Contains(NormalizeVolumeGuidKey(v.VolumeGuidPath!)))
+                    .SelectMany(v => v.OccupyingProcesses)
+                    .GroupBy(p => p.ProcessId)
+                    .ToDictionary(g => g.Key, g => g.First());
+
+                var (resolvedOwnerSid, resolvedSessionId) = ResolveExplicitRequestorIdentity(target);
+                var outcome = ProcessSafetyGuard.TryTerminateVerifiedProcess(
+                    target,
+                    liveOccupiers,
+                    protectedAncestors,
+                    scmResult,
+                    callerOwnerSid: resolvedOwnerSid,
+                    callerSessionId: resolvedSessionId,
+                    requireExplicitCallerIdentity: true);
                 terminatedOutcomes.Add(outcome);
                 notes.Add(outcome.StatusMessage);
             }
@@ -468,7 +603,6 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
         }
 
-        var diskNum = _volume.ParseDiskNumber(physicalPath);
         var volumes = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: false);
         if (options.ForceDismount && volumes.Count == 0)
         {
@@ -485,7 +619,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 volumeReports: lockReport.Volumes);
         }
 
-        // 2 & 3. Tracked Dismount + OFFLINE + Detach with full per-volume ONLINE compensation on failure/cancellation (SR-14)
+        // 2 & 3. Tracked Dismount + OFFLINE + Detach on the ALREADY-PINNED verifiedDisk handle
+        //        with full per-volume ONLINE + mount-point verification compensation on failure/cancellation (SR-14 & SR-17)
         var safetyContext = options.ForceDismount
             ? BuildForceDismountSafetyContext(options.StagingDirectory, expectedDiskNumber: diskNum)
             : new ForceDismountSafetyContext(StagingDirectory: options.StagingDirectory, ExpectedDiskNumber: diskNum);
@@ -499,7 +634,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             forceDismount: options.ForceDismount,
             safetyContext: safetyContext,
             notes: notes,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            verifiedDisk: verifiedDisk);
 
         var dismountedVolumes = volumes.Select(v => v.PrimaryDriveLetter ?? v.VolumeGuidPath).ToList();
         notes.Add(options.ForceDismount
@@ -577,18 +713,20 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
     private void EnsureDiskVolumesOnlineVerified(
         uint diskNumber,
         IReadOnlyCollection<string>? expectedVolumeGuids = null,
-        bool requireAtLeastOneVolume = true)
+        bool requireAtLeastOneVolume = true,
+        IReadOnlyCollection<string>? expectedMountPaths = null)
     {
         var outcomes = _volume.EnsureDiskVolumesOnlineChecked(
             diskNumber,
             expectedVolumeGuids is { Count: > 0 } ? expectedVolumeGuids : null,
-            requireAtLeastOneVolume);
+            requireAtLeastOneVolume,
+            expectedMountPaths is { Count: > 0 } ? expectedMountPaths : null);
         var failed = outcomes.Where(o => !o.OnlineSucceeded).ToList();
         if (failed.Count > 0)
         {
             var details = string.Join("; ", failed.Select(f => $"{f.VolumeGuidPath}: {f.Diagnostic ?? $"Win32 error {f.Win32ErrorCode}"}"));
             throw new InvalidOperationException(
-                $"Failed to verify {failed.Count} volume(s) online on disk {diskNumber}: {details}");
+                $"Failed to verify {failed.Count} volume(s)/mount(s) online on disk {diskNumber}: {details}");
         }
     }
 
@@ -744,8 +882,28 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         bool forceDismount,
         ForceDismountSafetyContext safetyContext,
         List<string> notes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IVerifiedVirtualDiskHandle? verifiedDisk = null)
     {
+        // SR-17: Hold a pinned verified virtual disk handle across all volume dismounts through DetachVirtualDisk
+        // so the virtual disk object being detached is guaranteed identical to the verified attached disk!
+        using var ownedVerifiedDisk = verifiedDisk is null
+            ? _vhdx.OpenVerifiedAttachedHandle(fullPath)
+            : null;
+        var activeVerifiedDisk = verifiedDisk ?? ownedVerifiedDisk;
+
+        var effectiveExpectedDisk = safetyContext.ExpectedDiskNumber;
+        if (activeVerifiedDisk is not null)
+        {
+            var pinnedDiskNum = _volume.ParseDiskNumber(activeVerifiedDisk.PhysicalPath);
+            if (effectiveExpectedDisk.HasValue && effectiveExpectedDisk.Value != pinnedDiskNum)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to dismount/detach '{fullPath}': pinned virtual disk number ({pinnedDiskNum}) does not match expected disk number ({effectiveExpectedDisk.Value}) (SR-17).");
+            }
+            effectiveExpectedDisk = pinnedDiskNum;
+        }
+
         var states = new List<VolumeDismountState>(volumes.Count);
         var offlined = new List<VolumeDismountState>();
         try
@@ -753,7 +911,17 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             foreach (var vol in volumes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var st = _volume.FlushAndDismountVolumeTracked(vol.VolumeGuidPath, forceDismount, safetyContext);
+                var perVolSafetyCtx = safetyContext with
+                {
+                    ExpectedDiskNumber = effectiveExpectedDisk,
+                    ExpectedExtentStartOffsetBytes = vol.DiskExtentStartOffsetBytes,
+                    ExpectedExtentLengthBytes = vol.DiskExtentLengthBytes
+                };
+                var st = _volume.FlushAndDismountVolumeTracked(vol.VolumeGuidPath, forceDismount, perVolSafetyCtx);
+                if ((st.OriginalMountPaths is null || st.OriginalMountPaths.Count == 0) && vol.MountPaths.Count > 0)
+                {
+                    st = st with { OriginalMountPaths = vol.MountPaths };
+                }
                 states.Add(st);
                 if (st.Offlined)
                 {
@@ -762,13 +930,22 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            _vhdx.Detach(fullPath);
+            if (activeVerifiedDisk is not null)
+            {
+                activeVerifiedDisk.Detach();
+            }
+            else
+            {
+                _vhdx.Detach(fullPath);
+            }
 
             var detachedConfirmed = false;
             VirtualDiskAttachStatus lastStatus = new(VirtualDiskAttachQueryState.QueryFailed, null);
             for (var attempt = 0; attempt < 10; attempt++)
             {
-                lastStatus = _vhdx.GetAttachStatus(fullPath);
+                lastStatus = activeVerifiedDisk is not null
+                    ? activeVerifiedDisk.GetAttachStatus()
+                    : _vhdx.GetAttachStatus(fullPath);
                 if (lastStatus.IsConfirmedDetached)
                 {
                     detachedConfirmed = true;
@@ -818,9 +995,31 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             try
             {
                 var online = _volume.SetVolumeOnline(st.VolumeGuidPath);
-                var msg = online.OnlineSucceeded
+                if (!online.OnlineSucceeded)
+                {
+                    var failMsg = $"{st.VolumeGuidPath}: ONLINE FAILED ({online.Diagnostic ?? $"Win32 error {online.Win32ErrorCode}"})";
+                    outcomes.Add(failMsg);
+                    notes.Add($"Compensation for previously offlined volume -> {failMsg}");
+                    continue;
+                }
+
+                // SR-14: Verify any previously recorded mount points genuinely recovered accessibility after ONLINE!
+                var mountFailures = new List<string>();
+                if (st.OriginalMountPaths is { Count: > 0 })
+                {
+                    foreach (var mp in st.OriginalMountPaths.Where(m => !string.IsNullOrWhiteSpace(m)))
+                    {
+                        var (accessible, mountDiag) = _volume.VerifyVolumeMountPointAccessible(mp, st.VolumeGuidPath);
+                        if (!accessible)
+                        {
+                            mountFailures.Add($"{mp} ({mountDiag ?? "not accessible"})");
+                        }
+                    }
+                }
+
+                var msg = mountFailures.Count == 0
                     ? $"{st.VolumeGuidPath}: ONLINE restored"
-                    : $"{st.VolumeGuidPath}: ONLINE FAILED ({online.Diagnostic ?? $"Win32 error {online.Win32ErrorCode}"})";
+                    : $"{st.VolumeGuidPath}: ONLINE restored, but mount point verification failed: {string.Join(", ", mountFailures)}";
                 outcomes.Add(msg);
                 notes.Add($"Compensation for previously offlined volume -> {msg}");
             }
@@ -1081,10 +1280,16 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 {
                     Thread.Sleep(400);
                     var expectedVolGuids = existingVolumes.Select(v => v.VolumeGuidPath).ToList();
+                    var expectedMounts = existingVolumes
+                        .SelectMany(v => v.MountPaths)
+                        .Where(m => !string.IsNullOrWhiteSpace(m))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
                     EnsureDiskVolumesOnlineVerified(
                         _volume.ParseDiskNumber(reattachedPhys),
                         expectedVolGuids,
-                        requireAtLeastOneVolume: expectedVolGuids.Count > 0);
+                        requireAtLeastOneVolume: expectedVolGuids.Count > 0,
+                        expectedMountPaths: expectedMounts);
                 }
                 notes.Add("Re-attached VHDX after compaction.");
             }
@@ -2488,8 +2693,16 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
         }
 
-        var physicalPath = _vhdx.TryGetPhysicalPath(fullPath);
-        if (string.IsNullOrEmpty(physicalPath))
+        // SR-25: Use tri-state GetAttachStatus (never conflate QueryFailed with Detached!)
+        var initialAttachStatus = _vhdx.GetAttachStatus(fullPath);
+        if (initialAttachStatus.State == VirtualDiskAttachQueryState.QueryFailed)
+        {
+            throw new InvalidOperationException(
+                $"Cannot determine attach state for NTFS VHDX '{fullPath}' before ResizePartition: {initialAttachStatus.Diagnostic ?? $"Win32 error {initialAttachStatus.Win32ErrorCode}"}");
+        }
+
+        var physicalPath = initialAttachStatus.PhysicalPath;
+        if (!initialAttachStatus.IsConfirmedAttached || string.IsNullOrEmpty(physicalPath))
         {
             physicalPath = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
                 ReadOnly: false,
@@ -2521,10 +2734,17 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // SR-25: Record mutation intent BEFORE invoking ResizePartition!
+        // SR-25: Capture stable disk, partition, and VHDX identities BEFORE invoking ResizePartition!
         // Once ResizePartition is initiated, the Storage provider may have already committed even if the call
         // cancels, returns non-zero, or throws. NEVER fall back automatically to RebuildAndMigrate past this
-        // boundary — always read back actual live partition & VHDX sizes and report honest state!
+        // boundary — always verify live attach state via tri-state GetAttachStatus and stable disk/partition
+        // identity, and report RecoveryRequired whenever state is mutated or unconfirmed!
+        var expectedDiskId = layout.DiskId;
+        var expectedDiskStyle = layout.Style;
+        var expectedPartitionNumber = dataPartition.PartitionNumber;
+        var expectedPartitionId = dataPartition.PartitionId;
+        var expectedPartitionStartOffsetBytes = dataPartition.StartingOffsetBytes;
+        var expectedVhdxId = beforeDisk.VirtualDiskId != Guid.Empty ? beforeDisk.VirtualDiskId : beforeDisk.Identifier;
         var originalPartitionBytes = (ulong)Math.Max(0L, dataPartition.LengthBytes);
         var originalVhdxVirtualBytes = beforeDisk.VirtualSizeBytes;
         var resizePartitionIntentRecorded = true;
@@ -2554,6 +2774,11 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
 
             var expectedNtfsVolGuids = volumes.Select(v => v.VolumeGuidPath).Where(g => !string.IsNullOrWhiteSpace(g)).ToList();
+            var expectedNtfsMountPaths = volumes
+                .SelectMany(v => v.MountPaths)
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
             var safetyCtx = options.ForceDismount
                 ? BuildForceDismountSafetyContext(options.StagingDirectory, expectedDiskNumber: diskNum)
                 : new ForceDismountSafetyContext(StagingDirectory: options.StagingDirectory, ExpectedDiskNumber: diskNum);
@@ -2581,7 +2806,11 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 var reattachedDisk = _volume.ParseDiskNumber(reattachedPhys);
                 if (options.ForceDismount)
                 {
-                    EnsureDiskVolumesOnlineVerified(reattachedDisk, expectedNtfsVolGuids, requireAtLeastOneVolume: expectedNtfsVolGuids.Count > 0);
+                    EnsureDiskVolumesOnlineVerified(
+                        reattachedDisk,
+                        expectedNtfsVolGuids,
+                        requireAtLeastOneVolume: expectedNtfsVolGuids.Count > 0,
+                        expectedMountPaths: expectedNtfsMountPaths);
                 }
                 var verifiedVols = _volume.EnumerateVolumesForDisk(reattachedDisk, queryDevDrive: false);
                 if (verifiedVols.Count == 0)
@@ -2592,58 +2821,138 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         }
         catch (Exception ex) when (resizePartitionIntentRecorded)
         {
-            // SR-25: Read back actual live partition and VHDX sizes to report honest post-interruption state
-            // and strictly prevent automatic fallback to RebuildAndMigrate!
+            // SR-25: Re-verify live state via tri-state GetAttachStatus (NEVER misreport QueryFailed as Detached!)
+            // AND verify stable disk/partition/VHDX identities before trusting any live read-back size.
             ulong? observedPartitionBytes = null;
             ulong? observedVhdxVirtualBytes = null;
-            bool? observedAttached = null;
+            string? vhdxIdentityMismatchNote = null;
+            string? partitionIdentityNote = null;
+            VirtualDiskAttachStatus liveAttachStatus;
 
             try
             {
                 var liveVhdxInfo = _vhdx.GetInfo(fullPath);
-                observedVhdxVirtualBytes = liveVhdxInfo.VirtualSizeBytes;
+                var liveVhdxId = liveVhdxInfo.VirtualDiskId != Guid.Empty ? liveVhdxInfo.VirtualDiskId : liveVhdxInfo.Identifier;
+                if (expectedVhdxId != Guid.Empty && liveVhdxId != Guid.Empty && liveVhdxId != expectedVhdxId)
+                {
+                    vhdxIdentityMismatchNote = $"VHDX identity mismatch (expected {expectedVhdxId}, observed {liveVhdxId})";
+                }
+                else
+                {
+                    observedVhdxVirtualBytes = liveVhdxInfo.VirtualSizeBytes;
+                }
             }
-            catch
+            catch (Exception infoEx)
             {
-                // Best-effort read-back; unknown state reported honestly below
+                vhdxIdentityMismatchNote = $"VHDX info read-back failed ({infoEx.Message})";
             }
 
             try
             {
-                var livePhys = _vhdx.TryGetPhysicalPath(fullPath);
-                observedAttached = !string.IsNullOrEmpty(livePhys);
-                if (!string.IsNullOrEmpty(livePhys))
+                liveAttachStatus = _vhdx.GetAttachStatus(fullPath);
+            }
+            catch (Exception statusEx)
+            {
+                liveAttachStatus = new VirtualDiskAttachStatus(
+                    VirtualDiskAttachQueryState.QueryFailed,
+                    null,
+                    null,
+                    statusEx.Message);
+            }
+
+            string attachStateSummary = liveAttachStatus.State switch
+            {
+                VirtualDiskAttachQueryState.Attached when !string.IsNullOrEmpty(liveAttachStatus.PhysicalPath)
+                    => $"Attached ({liveAttachStatus.PhysicalPath})",
+                VirtualDiskAttachQueryState.Detached
+                    => "Detached",
+                _ => $"QueryFailed ({liveAttachStatus.Diagnostic ?? $"Win32 error {liveAttachStatus.Win32ErrorCode?.ToString() ?? "unknown"}"})"
+            };
+
+            if (liveAttachStatus.IsConfirmedAttached)
+            {
+                try
                 {
-                    var liveDiskNum = _volume.ParseDiskNumber(livePhys);
+                    var liveDiskNum = _volume.ParseDiskNumber(liveAttachStatus.PhysicalPath!);
                     var liveLayout = _volume.GetDiskLayout(liveDiskNum);
-                    var livePart = liveLayout.Partitions.FirstOrDefault(p => p.PartitionNumber == dataPartition.PartitionNumber);
-                    if (livePart is not null)
+
+                    var diskIdentityMatches = liveLayout.Style == expectedDiskStyle
+                        && (expectedDiskId == Guid.Empty || liveLayout.DiskId == expectedDiskId);
+
+                    if (!diskIdentityMatches)
                     {
-                        observedPartitionBytes = (ulong)Math.Max(0L, livePart.LengthBytes);
+                        partitionIdentityNote =
+                            $"disk identity mismatch on disk {liveDiskNum} (expected style={expectedDiskStyle}, diskId={expectedDiskId}; observed style={liveLayout.Style}, diskId={liveLayout.DiskId}) — refused to trust foreign disk";
+                    }
+                    else
+                    {
+                        PartitionInfo? livePart;
+                        if (expectedPartitionId != Guid.Empty)
+                        {
+                            livePart = liveLayout.Partitions.FirstOrDefault(p =>
+                                p.PartitionId == expectedPartitionId
+                                && p.Style == expectedDiskStyle
+                                && p.StartingOffsetBytes == expectedPartitionStartOffsetBytes);
+                            if (livePart is null)
+                            {
+                                partitionIdentityNote =
+                                    $"stable partition identity mismatch on disk {liveDiskNum} (expected partitionId={expectedPartitionId}, offset={expectedPartitionStartOffsetBytes} not found)";
+                            }
+                        }
+                        else
+                        {
+                            livePart = liveLayout.Partitions.FirstOrDefault(p =>
+                                p.PartitionNumber == expectedPartitionNumber
+                                && p.Style == expectedDiskStyle
+                                && p.StartingOffsetBytes == expectedPartitionStartOffsetBytes);
+                            if (livePart is null)
+                            {
+                                partitionIdentityNote =
+                                    $"stable MBR partition identity mismatch on disk {liveDiskNum} (expected #{expectedPartitionNumber} at offset={expectedPartitionStartOffsetBytes} not found)";
+                            }
+                        }
+
+                        if (livePart is not null)
+                        {
+                            observedPartitionBytes = (ulong)Math.Max(0L, livePart.LengthBytes);
+                        }
                     }
                 }
+                catch (Exception layoutEx)
+                {
+                    partitionIdentityNote = $"live disk layout read-back failed ({layoutEx.Message})";
+                }
             }
-            catch
+            else if (liveAttachStatus.State == VirtualDiskAttachQueryState.QueryFailed)
             {
-                // Best-effort read-back; unknown state reported honestly below
+                partitionIdentityNote = "attach status QueryFailed — cannot determine whether disk is attached or mutated";
             }
 
             var partitionOutcome = observedPartitionBytes.HasValue
                 ? (observedPartitionBytes.Value < originalPartitionBytes
                     ? $"committed ({FormatBytes(originalPartitionBytes)} -> {FormatBytes(observedPartitionBytes.Value)})"
                     : $"unchanged at {FormatBytes(observedPartitionBytes.Value)}")
-                : (resizePartitionReturned ? $"returned for target {FormatBytes(desiredPartitionBytes)} (live read-back unavailable)" : "unknown (interrupted during ResizePartition; live read-back unavailable)");
+                : partitionIdentityNote is not null
+                    ? $"unknown ({partitionIdentityNote})"
+                    : (resizePartitionReturned
+                        ? $"returned for target {FormatBytes(desiredPartitionBytes)} (live read-back unavailable)"
+                        : "unknown (interrupted during ResizePartition; live read-back unavailable)");
 
             var vhdxOutcome = observedVhdxVirtualBytes.HasValue
                 ? (observedVhdxVirtualBytes.Value < originalVhdxVirtualBytes
                     ? $"committed ({FormatBytes(originalVhdxVirtualBytes)} -> {FormatBytes(observedVhdxVirtualBytes.Value)})"
                     : $"unchanged at {FormatBytes(observedVhdxVirtualBytes.Value)}")
-                : (vhdxResizeReturned ? "returned (live read-back unavailable)" : (vhdxResizeIntentRecorded ? "unknown (interrupted during ResizeVirtualDisk)" : "not started"));
+                : vhdxIdentityMismatchNote is not null
+                    ? $"unknown ({vhdxIdentityMismatchNote})"
+                    : (vhdxResizeReturned
+                        ? "returned (live read-back unavailable)"
+                        : (vhdxResizeIntentRecorded ? "unknown (interrupted during ResizeVirtualDisk)" : "not started"));
 
             var stateSummary =
-                $"NTFS in-place shrink was interrupted after ResizePartition mutation intent was recorded " +
-                $"(partition #{dataPartition.PartitionNumber}: {partitionOutcome}; VHDX capacity: {vhdxOutcome}; attached={observedAttached?.ToString() ?? "unknown"}). " +
-                "Refusing automatic RebuildAndMigrate fallback on a potentially mutated disk. Re-inspect the disk before taking recovery action.";
+                $"RecoveryRequired: NTFS in-place shrink was interrupted AFTER ResizePartition mutation intent was recorded " +
+                $"(partition #{expectedPartitionNumber} [diskId={expectedDiskId}, partitionId={expectedPartitionId}]: {partitionOutcome}; " +
+                $"VHDX capacity: {vhdxOutcome}; attachStatus={attachStateSummary}). " +
+                "Refusing automatic RebuildAndMigrate fallback on a potentially mutated or unverified disk. Re-inspect the disk before taking recovery action.";
 
             if (ex is OperationCanceledException)
             {
@@ -3142,6 +3451,14 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
                 _volume.AddMountPoint(normalizedMp, mountedVol.VolumeGuidPath);
                 notes.Add($"Restored mount point '{normalizedMp}'.");
+            }
+
+            // SR-14: Verify restored/existing mount point genuinely resolves and is accessible on the target volume!
+            var (accessible, mountDiag) = _volume.VerifyVolumeMountPointAccessible(normalizedMp, mountedVol.VolumeGuidPath);
+            if (!accessible)
+            {
+                throw new InvalidOperationException(
+                    $"Mount point '{normalizedMp}' failed accessibility verification for volume '{mountedVol.VolumeGuidPath}': {mountDiag}");
             }
         }
     }

@@ -157,6 +157,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     private readonly Func<IsolatedHandleScanRequest, CancellationToken, IsolatedHandleScanResult?>? _isolatedScanProvider;
     private readonly Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? _rootPagefileExclusiveProber;
     private readonly Func<string, bool, bool, (VolumeLockProbeStatus Status, string? Diagnostic)>? _volumeLockProber;
+    private readonly Func<IReadOnlyList<string>, ModuleScanResult>? _moduleScanProvider;
+    private readonly Func<IReadOnlyList<string>, IReadOnlyList<OccupyingProcessInfo>>? _restartManagerProvider;
 
     public VolumeLockInspector(
         Func<IReadOnlyList<MountedVirtualDiskRecord>>? mountedVirtualDisksProvider = null,
@@ -167,6 +169,31 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         Func<IsolatedHandleScanRequest, CancellationToken, IsolatedHandleScanResult?>? isolatedScanProvider = null,
         Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? rootPagefileExclusiveProber = null,
         Func<string, bool, bool, (VolumeLockProbeStatus Status, string? Diagnostic)>? volumeLockProber = null)
+        : this(
+            mountedVirtualDisksProvider,
+            activePagefilePathsProvider,
+            activeServicesProvider,
+            isAdministratorProvider,
+            useIsolatedHelperProcess,
+            isolatedScanProvider,
+            rootPagefileExclusiveProber,
+            volumeLockProber,
+            moduleScanProvider: null,
+            restartManagerProvider: null)
+    {
+    }
+
+    internal VolumeLockInspector(
+        Func<IReadOnlyList<MountedVirtualDiskRecord>>? mountedVirtualDisksProvider,
+        Func<IReadOnlyList<string>>? activePagefilePathsProvider,
+        Func<IReadOnlyDictionary<int, IReadOnlyList<string>>>? activeServicesProvider,
+        Func<bool>? isAdministratorProvider,
+        bool useIsolatedHelperProcess,
+        Func<IsolatedHandleScanRequest, CancellationToken, IsolatedHandleScanResult?>? isolatedScanProvider,
+        Func<IReadOnlyList<string>, string, IReadOnlyList<string>>? rootPagefileExclusiveProber,
+        Func<string, bool, bool, (VolumeLockProbeStatus Status, string? Diagnostic)>? volumeLockProber,
+        Func<IReadOnlyList<string>, ModuleScanResult>? moduleScanProvider,
+        Func<IReadOnlyList<string>, IReadOnlyList<OccupyingProcessInfo>>? restartManagerProvider)
     {
         _mountedVirtualDisksProvider = mountedVirtualDisksProvider;
         _activePagefilePathsProvider = activePagefilePathsProvider;
@@ -176,6 +203,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         _isolatedScanProvider = isolatedScanProvider;
         _rootPagefileExclusiveProber = rootPagefileExclusiveProber;
         _volumeLockProber = volumeLockProber;
+        _moduleScanProvider = moduleScanProvider;
+        _restartManagerProvider = restartManagerProvider;
     }
 
     public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume) =>
@@ -230,13 +259,19 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             })
             : null;
 
-        Task<IReadOnlyList<ModuleProcessHit>>? moduleScanTask = normalizedMountPrefixes.Count > 0
-            ? Task.Run(() => CollectModuleHitsUnderMounts(normalizedMountPrefixes))
+        Task<ModuleScanResult>? moduleScanTask = normalizedMountPrefixes.Count > 0 || _moduleScanProvider is not null
+            ? Task.Run(() => _moduleScanProvider is not null
+                ? _moduleScanProvider(normalizedMountPrefixes)
+                : CollectModuleHitsUnderMounts(normalizedMountPrefixes))
             : null;
 
-        Task<IReadOnlyList<OccupyingProcessInfo>>? restartManagerTask = volume.MountPaths.Count > 0
+        Task<IReadOnlyList<OccupyingProcessInfo>>? restartManagerTask = volume.MountPaths.Count > 0 || _restartManagerProvider is not null
             ? Task.Run<IReadOnlyList<OccupyingProcessInfo>>(() =>
             {
+                if (_restartManagerProvider is not null)
+                {
+                    return _restartManagerProvider(volume.MountPaths);
+                }
                 var sampleFiles = CollectSampleFilesForRestartManager(volume.MountPaths[0], maxFiles: 64);
                 return sampleFiles.Count > 0
                     ? GetFileLockingProcesses(sampleFiles)
@@ -307,13 +342,20 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                             Title: "隔离句柄扫描子进程退出未确认",
                             Message: termMsg,
                             Severity: VolumeOccupancyReasonSeverity.Warning));
+                        if (!incompleteReasons.Contains(termMsg, StringComparer.Ordinal))
+                        {
+                            incompleteReasons.Add(termMsg);
+                        }
                     }
                     if (isolatedResult.IsIncomplete)
                     {
-                        incompleteReasons.Add(
-                            !string.IsNullOrWhiteSpace(isolatedResult.IncompleteReason)
-                                ? isolatedResult.IncompleteReason
-                                : "Isolated kernel handle scan did not complete fully.");
+                        var incMsg = !string.IsNullOrWhiteSpace(isolatedResult.IncompleteReason)
+                            ? isolatedResult.IncompleteReason
+                            : "Isolated kernel handle scan did not complete fully.";
+                        if (!incompleteReasons.Contains(incMsg, StringComparer.Ordinal))
+                        {
+                            incompleteReasons.Add(incMsg);
+                        }
                     }
                 }
                 else
@@ -328,10 +370,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             incompleteReasons.Add("Unable to resolve NT device path for target volume; kernel handle scan skipped.");
         }
 
-        // 2. Merge running processes for executables and loaded DLLs/modules on this volume
+        // 2. Merge running processes for executables and loaded DLLs/modules on this volume (R3-08)
         if (moduleScanTask is not null)
         {
-            foreach (var hit in moduleScanTask.Result)
+            var moduleScanResult = moduleScanTask.Result;
+            foreach (var hit in moduleScanResult.Hits)
             {
                 if (transientHelperPid.HasValue && hit.ProcessId == transientHelperPid.Value)
                 {
@@ -346,8 +389,22 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     hit.ExecutablePath,
                     activeServices,
                     protectedAncestors);
-                acc.AddSource(hit.Source);
-                acc.AddMatchedPath(hit.MatchedPath, hit.Kind, incrementCount: true);
+                acc.AddIndependentEvidence(hit.Source, hit.MatchedPath, hit.Kind, incrementCount: true);
+            }
+
+            if (moduleScanResult.IsIncomplete)
+            {
+                var detailSuffix = moduleScanResult.Diagnostics.Count > 0
+                    ? $" Details: {string.Join("; ", moduleScanResult.Diagnostics.Take(5))}"
+                    : string.Empty;
+                var moduleIncompleteMsg =
+                    $"Parallel loaded-module scan was incomplete (failedProcesses={moduleScanResult.FailedProcessCount}, truncatedProcesses={moduleScanResult.TruncatedProcessCount}).{detailSuffix}";
+                incompleteReasons.Add(moduleIncompleteMsg);
+                reasons.Add(new VolumeOccupancyReason(
+                    Code: "MODULE_SCAN_INCOMPLETE",
+                    Title: "进程加载模块扫描存在失败或截断",
+                    Message: moduleIncompleteMsg,
+                    Severity: VolumeOccupancyReasonSeverity.Warning));
             }
         }
 
@@ -371,16 +428,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     protectedAncestors,
                     proc.CreationTimeFileTime,
                     proc.OwnerSid);
-                acc.AddSource("RestartManager");
-                acc.AddHandleKind(VolumeHandleKind.OpenFile);
-                if (acc.TotalMatchedHandles == 0)
-                {
-                    acc.IncrementMatchedHandle();
-                }
+                acc.AddIndependentEvidence("RestartManager", path: null, VolumeHandleKind.OpenFile, incrementCount: acc.TotalMatchedHandles == 0);
             }
         }
 
-        // 4. Passive vs explicit active FSCTL_LOCK_VOLUME + exclusive pagefile probe (SR-27):
+        // 4. Passive vs explicit active FSCTL_LOCK_VOLUME + exclusive pagefile probe (SR-27 & R3-04):
         //    Default read-only inspection is strictly passive (never flushes, locks the volume, or opens
         //    pagefile.sys/swapfile.sys with FileShare.None).
         VolumeLockProbeStatus probeStatus;
@@ -396,13 +448,125 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     isAdmin,
                     retryOnTransientDenial: retryTransient);
 
-            // When active FSCTL_LOCK_VOLUME succeeds (VolumeLockProbeStatus.Free), the Windows kernel
-            // authoritatively guarantees zero open handles exist on the volume right now; any handles
-            // seen in the earlier snapshot (e.g., ShellHWDetection briefly probing a freshly mounted volume)
-            // have already closed and must not leave a stale IsInUse=true contradiction.
+            // R3-04: NEVER unconditionally call accumulators.Clear() when active FSCTL_LOCK_VOLUME succeeds!
+            // Only when system-transient short retry was active AND a secondary same-source kernel handle scan
+            // confirms specific prior KernelHandleTable records have genuinely vanished may those vanished
+            // handle entries be removed. Independent evidence (PebCwd, ProcessExecutable, LoadedModule,
+            // RestartManager) and any unrefuted handle records are ALWAYS preserved!
             if (probeStatus == VolumeLockProbeStatus.Free && accumulators.Count > 0)
             {
-                accumulators.Clear();
+                var hasSystemKernelCandidates = retryTransient
+                    && accumulators.Values.Any(a => a.IsSystemOrCritical && a.HasKernelHandleEvidence);
+
+                if (hasSystemKernelCandidates
+                    && !string.IsNullOrEmpty(ntDevicePath)
+                    && (_isolatedScanProvider is not null || _useIsolatedHelperProcess))
+                {
+                    var reverifyReq = new IsolatedHandleScanRequest(
+                        NtDevicePath: ntDevicePath,
+                        DisplayRoot: displayRoot,
+                        MountPaths: volume.MountPaths,
+                        PerHandleTimeoutMs: ObjectNameQueryTimeoutMs,
+                        TotalBudgetMs: TotalScanTimeBudgetMs,
+                        MaxAbandonedWorkers: MaxAbandonedQueryWorkers);
+                    var reverifyResult = _isolatedScanProvider is not null
+                        ? _isolatedScanProvider(reverifyReq, cancellationToken)
+                        : IsolatedHandleScannerClient.TryRunInIsolatedHelper(reverifyReq, cancellationToken: cancellationToken);
+
+                    if (reverifyResult is null || reverifyResult.IsIncomplete || reverifyResult.HelperTerminationUnconfirmed)
+                    {
+                        var reverifyErr = reverifyResult?.IncompleteReason
+                            ?? "Secondary same-source kernel handle verification did not complete.";
+                        if (!incompleteReasons.Contains(reverifyErr, StringComparer.Ordinal))
+                        {
+                            incompleteReasons.Add(reverifyErr);
+                        }
+                        if (reverifyResult?.HelperTerminationUnconfirmed == true)
+                        {
+                            reasons.Add(new VolumeOccupancyReason(
+                                Code: "HELPER_TERMINATION_UNCONFIRMED",
+                                Title: "二次同源句柄核验子进程退出未确认",
+                                Message: reverifyErr,
+                                Severity: VolumeOccupancyReasonSeverity.Warning));
+                        }
+                        reasons.Add(new VolumeOccupancyReason(
+                            Code: "ACTIVE_LOCK_PROBE_FREE_WITH_RETAINED_EVIDENCE",
+                            Title: "主动锁探针成功但保留已有占用证据",
+                            Message: $"主动 FSCTL_LOCK_VOLUME 探针返回 Free，但二次同源内核句柄核验未完整完成（{reverifyErr}），因此完整保留全部已采集占用证据。",
+                            Severity: VolumeOccupancyReasonSeverity.Warning));
+                        diagnostic = $"Active FSCTL_LOCK_VOLUME probe succeeded (Free), but secondary same-source handle verification was incomplete ({reverifyErr}); all captured evidence was retained.";
+                    }
+                    else
+                    {
+                        var survivingKernelHandlesByPid = CollectKernelHandlePathsByPid(reverifyResult);
+                        var removedHandleEntries = 0;
+                        var removedPids = 0;
+
+                        foreach (var (pid, acc) in accumulators.ToList())
+                        {
+                            if (!acc.IsSystemOrCritical || !acc.HasKernelHandleEvidence)
+                            {
+                                continue;
+                            }
+
+                            survivingKernelHandlesByPid.TryGetValue(pid, out var survivingPaths);
+                            var (removedCount, hasRemainingEvidence) = acc.ReconcileVanishedKernelHandles(survivingPaths);
+                            removedHandleEntries += removedCount;
+                            if (!hasRemainingEvidence)
+                            {
+                                accumulators.Remove(pid);
+                                removedPids++;
+                            }
+                        }
+
+                        if (removedHandleEntries > 0 && accumulators.Count == 0)
+                        {
+                            var clearedMsg =
+                                $"主动 FSCTL_LOCK_VOLUME 探针返回 Free，且二次同源内核句柄核验证实此前 {removedHandleEntries} 条瞬态系统句柄记录（{removedPids} 个进程）已消失，且无其他独立占用证据。";
+                            reasons.Add(new VolumeOccupancyReason(
+                                Code: "TRANSIENT_SYSTEM_HANDLES_CLEARED",
+                                Title: "瞬态系统句柄已通过二次同源核验证实消失",
+                                Message: clearedMsg,
+                                Severity: VolumeOccupancyReasonSeverity.Info));
+                            diagnostic = $"Active FSCTL_LOCK_VOLUME probe succeeded (Free); secondary same-source kernel handle verification confirmed {removedHandleEntries} transient system handle(s) vanished with no remaining independent evidence.";
+                        }
+                        else
+                        {
+                            var retainedSources = accumulators.Values
+                                .SelectMany(a => a.GetAllSources())
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                                .ToList();
+                            var retainedSummary = string.Join(", ", retainedSources);
+                            var msg = removedHandleEntries > 0
+                                ? $"主动 FSCTL_LOCK_VOLUME 探针返回 Free，二次同源核验移除了 {removedHandleEntries} 条已消失的瞬态系统句柄记录，但仍保留 {accumulators.Count} 个进程的独立/持续占用证据（来源：{retainedSummary}）。"
+                                : $"主动 FSCTL_LOCK_VOLUME 探针返回 Free，但二次同源内核句柄核验未证实先前记录已消失，完整保留 {accumulators.Count} 个进程的占用证据（来源：{retainedSummary}）。";
+                            reasons.Add(new VolumeOccupancyReason(
+                                Code: "ACTIVE_LOCK_PROBE_FREE_WITH_RETAINED_EVIDENCE",
+                                Title: "主动锁探针成功但保留独立或持续占用证据",
+                                Message: msg,
+                                Severity: VolumeOccupancyReasonSeverity.Warning));
+                            diagnostic = removedHandleEntries > 0
+                                ? $"Active FSCTL_LOCK_VOLUME probe succeeded (Free); secondary verification removed {removedHandleEntries} vanished transient handle(s), while preserving independent/remaining evidence from [{retainedSummary}]."
+                                : $"Active FSCTL_LOCK_VOLUME probe succeeded (Free), but secondary same-source verification did not refute prior evidence; preserved evidence from [{retainedSummary}].";
+                        }
+                    }
+                }
+                else
+                {
+                    var retainedSources = accumulators.Values
+                        .SelectMany(a => a.GetAllSources())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    var retainedSummary = string.Join(", ", retainedSources);
+                    reasons.Add(new VolumeOccupancyReason(
+                        Code: "ACTIVE_LOCK_PROBE_FREE_WITH_RETAINED_EVIDENCE",
+                        Title: "主动锁探针成功但保留独立或非系统占用证据",
+                        Message: $"主动 FSCTL_LOCK_VOLUME 探针返回 Free，但已采集的独立或非系统占用证据未被清除（来源：{retainedSummary}）。",
+                        Severity: VolumeOccupancyReasonSeverity.Warning));
+                    diagnostic = $"Active FSCTL_LOCK_VOLUME probe succeeded (Free), while independent/non-system occupancy evidence from [{retainedSummary}] was preserved.";
+                }
             }
         }
         else
@@ -633,13 +797,48 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 mp.CreationTimeFileTime,
                 mp.OwnerSid);
             acc.SetCommandLineIfMissing(mp.CommandLine);
+
+            var hasKernelSource = false;
+            var hasIndependentSource = false;
+            string? firstKernelSource = null;
+            string? firstIndependentSource = null;
             foreach (var src in mp.Sources)
             {
-                acc.AddSource(src);
+                if (IsKernelHandleSource(src))
+                {
+                    hasKernelSource = true;
+                    firstKernelSource ??= src;
+                    acc.AddKernelSourceName(src);
+                }
+                else if (!string.IsNullOrWhiteSpace(src))
+                {
+                    hasIndependentSource = true;
+                    firstIndependentSource ??= src;
+                    acc.AddIndependentSourceName(src);
+                }
             }
+
             foreach (var entry in mp.MatchedPaths)
             {
-                acc.AddMatchedPath(entry.Path, entry.Kind, entry.IncrementCount);
+                if (!string.IsNullOrWhiteSpace(entry.Source))
+                {
+                    if (IsKernelHandleSource(entry.Source))
+                    {
+                        acc.AddKernelHandleEvidence(entry.Source, entry.Path, entry.Kind, entry.IncrementCount);
+                    }
+                    else
+                    {
+                        acc.AddIndependentEvidence(entry.Source, entry.Path, entry.Kind, entry.IncrementCount);
+                    }
+                }
+                else if (hasIndependentSource && (!hasKernelSource || (entry.Kind == VolumeHandleKind.CurrentWorkingDirectory && !entry.IncrementCount)))
+                {
+                    acc.AddIndependentEvidence(firstIndependentSource!, entry.Path, entry.Kind, entry.IncrementCount);
+                }
+                else
+                {
+                    acc.AddKernelHandleEvidence(firstKernelSource ?? "KernelHandleTable", entry.Path, entry.Kind, entry.IncrementCount);
+                }
             }
         }
 
@@ -655,6 +854,57 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 uninspectableOutput.Add(u);
             }
         }
+    }
+
+    private static bool IsKernelHandleSource(string? source) =>
+        !string.IsNullOrWhiteSpace(source)
+        && (source.Equals("KernelHandleTable", StringComparison.OrdinalIgnoreCase)
+            || source.Equals("KernelHandle", StringComparison.OrdinalIgnoreCase));
+
+    private static Dictionary<int, HashSet<string>> CollectKernelHandlePathsByPid(IsolatedHandleScanResult scanResult)
+    {
+        var byPid = new Dictionary<int, HashSet<string>>();
+        foreach (var mp in scanResult.MatchedProcesses)
+        {
+            var processHasKernelSource = mp.Sources.Any(IsKernelHandleSource);
+            var processHasIndependentSource = mp.Sources.Any(s => !string.IsNullOrWhiteSpace(s) && !IsKernelHandleSource(s));
+
+            HashSet<string>? paths = null;
+            foreach (var entry in mp.MatchedPaths)
+            {
+                bool isKernelEntry;
+                if (!string.IsNullOrWhiteSpace(entry.Source))
+                {
+                    isKernelEntry = IsKernelHandleSource(entry.Source);
+                }
+                else
+                {
+                    isKernelEntry = processHasKernelSource
+                        && !(processHasIndependentSource && entry.Kind == VolumeHandleKind.CurrentWorkingDirectory && !entry.IncrementCount);
+                }
+
+                if (!isKernelEntry)
+                {
+                    continue;
+                }
+
+                paths ??= byPid.TryGetValue(mp.ProcessId, out var existing)
+                    ? existing
+                    : byPid[mp.ProcessId] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                if (!string.IsNullOrWhiteSpace(entry.Path))
+                {
+                    paths.Add(entry.Path);
+                }
+            }
+
+            if (paths is null && processHasKernelSource && mp.MatchedPaths.Count == 0)
+            {
+                byPid.TryAdd(mp.ProcessId, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            }
+        }
+
+        return byPid;
     }
 
     public IReadOnlyList<OccupyingProcessInfo> GetFileLockingProcesses(IReadOnlyList<string> filePaths)
@@ -1303,8 +1553,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                                     procCreationTime,
                                     procOwnerSid);
                                 acc.SetCommandLineIfMissing(pebInfo.CommandLine);
-                                acc.AddSource("PebCwd");
-                                acc.AddMatchedPath(pebInfo.CurrentDirectory.TrimEnd('\\'), VolumeHandleKind.CurrentWorkingDirectory, incrementCount: false);
+                                acc.AddIndependentEvidence("PebCwd", pebInfo.CurrentDirectory.TrimEnd('\\'), VolumeHandleKind.CurrentWorkingDirectory, incrementCount: false);
                             }
                         }
 
@@ -1395,8 +1644,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                                         procCreationTime,
                                         procOwnerSid);
                                     acc.SetCommandLineIfMissing(pebInfo.CommandLine);
-                                    acc.AddSource("KernelHandleTable");
-                                    acc.AddMatchedPath(translatedPath, kind, incrementCount: true);
+                                    acc.AddKernelHandleEvidence("KernelHandleTable", translatedPath, kind, incrementCount: true);
                                 }
                             }
                             finally
@@ -1468,11 +1716,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         int? excludedProcessId)
     {
         var handlesByPid = new Dictionary<int, List<nuint>>(512);
+        if (snapshotBuffer == nint.Zero || handleCount == 0 || headerSize <= 0 || entrySize <= 0)
+        {
+            return handlesByPid;
+        }
+
         var basePtr = (byte*)snapshotBuffer + headerSize;
 
         for (ulong i = 0; i < handleCount; i++)
         {
-            var entry = *(NtDllNative.SystemHandleTableEntryInfoEx*)(basePtr + (long)i * entrySize);
+            var entry = *(NtDllNative.SystemHandleTableEntryInfoEx*)(basePtr + checked((long)i * entrySize));
             if (entry.ObjectTypeIndex != targetTypeIndex)
             {
                 continue;
@@ -1610,6 +1863,87 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return true;
     }
 
+    /// <summary>
+    /// Validates that <paramref name="returnLength"/> covers at least <paramref name="requiredHeaderBytes"/>
+    /// and does not exceed <paramref name="allocatedBufferSize"/> BEFORE dereferencing any kernel-returned
+    /// structure header (SR-29).
+    /// </summary>
+    internal static bool TryValidateReturnedHeaderLength(
+        uint allocatedBufferSize,
+        uint returnLength,
+        uint requiredHeaderBytes,
+        out string? errorMessage)
+    {
+        errorMessage = null;
+        if (requiredHeaderBytes == 0)
+        {
+            errorMessage = "Invalid required header size (0 bytes).";
+            return false;
+        }
+
+        if (returnLength == 0)
+        {
+            errorMessage = "Kernel query succeeded with returnLength == 0; refusing to dereference unvalidated buffer header (SR-29).";
+            return false;
+        }
+
+        if (returnLength > allocatedBufferSize)
+        {
+            errorMessage = $"Kernel query returnLength ({returnLength:N0} B) exceeded allocated buffer capacity ({allocatedBufferSize:N0} B) (SR-29).";
+            return false;
+        }
+
+        if (returnLength < requiredHeaderBytes)
+        {
+            errorMessage = $"Kernel query returnLength ({returnLength:N0} B) is smaller than required header size ({requiredHeaderBytes:N0} B) (SR-29).";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Strictly validates <paramref name="returnLength"/> covers the snapshot header BEFORE reading
+    /// <c>NumberOfHandles</c> from <paramref name="snapshotBuffer"/>, then validates full entry bounds (SR-29).
+    /// </summary>
+    internal static bool TryReadValidatedHandleSnapshotCount(
+        nint snapshotBuffer,
+        uint allocatedBufferSize,
+        uint returnLength,
+        int headerSize,
+        int entrySize,
+        out ulong safeHandleCount,
+        out string? errorMessage)
+    {
+        safeHandleCount = 0;
+        if (snapshotBuffer == nint.Zero)
+        {
+            errorMessage = "Handle snapshot buffer pointer is null (SR-29).";
+            return false;
+        }
+
+        if (headerSize <= 0 || entrySize <= 0)
+        {
+            errorMessage = $"Invalid handle snapshot structure sizes (header={headerSize}, entry={entrySize}).";
+            return false;
+        }
+
+        if (!TryValidateReturnedHeaderLength(allocatedBufferSize, returnLength, (uint)headerSize, out errorMessage))
+        {
+            return false;
+        }
+
+        var reportedCount = unchecked((ulong)Marshal.ReadIntPtr(snapshotBuffer, 0));
+        return TryValidateHandleSnapshotBounds(
+            allocatedBufferSize,
+            returnLength,
+            headerSize,
+            entrySize,
+            reportedCount,
+            out safeHandleCount,
+            out errorMessage);
+    }
+
     private static nint QueryExtendedHandleSnapshotValidated(out ulong handleCount, out string? incompleteReason)
     {
         handleCount = 0;
@@ -1630,8 +1964,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
             if (status == NtDllNative.StatusSuccess)
             {
-                var reportedCount = unchecked((ulong)Marshal.ReadIntPtr(buffer, 0));
-                if (!TryValidateHandleSnapshotBounds(bufferSize, returnLength, headerSize, entrySize, reportedCount, out handleCount, out var boundsErr))
+                // SR-29: Verify returnLength >= headerSize && returnLength <= bufferSize BEFORE reading handleCount!
+                if (!TryReadValidatedHandleSnapshotCount(buffer, bufferSize, returnLength, headerSize, entrySize, out handleCount, out var boundsErr))
                 {
                     incompleteReason = boundsErr;
                 }
@@ -1764,6 +2098,31 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return true;
     }
 
+    /// <summary>
+    /// Validates <paramref name="returnLength"/> covers at least <c>sizeof(UNICODE_STRING)</c> and does not
+    /// exceed <paramref name="allocatedBytes"/> BEFORE dereferencing <paramref name="baseBuffer"/>, then validates
+    /// that the string payload lies strictly inside <c>[baseBuffer + sizeof(UNICODE_STRING), baseBuffer + returnLength)</c> (SR-29).
+    /// </summary>
+    internal static unsafe bool TryReadValidatedNtUnicodeString(
+        nint baseBuffer,
+        uint allocatedBytes,
+        uint returnLength,
+        out NtDllNative.UnicodeString ustr,
+        out int charCount)
+    {
+        ustr = default;
+        charCount = 0;
+        var minHeaderBytes = (uint)Marshal.SizeOf<NtDllNative.UnicodeString>();
+        if (baseBuffer == nint.Zero
+            || !TryValidateReturnedHeaderLength(allocatedBytes, returnLength, minHeaderBytes, out _))
+        {
+            return false;
+        }
+
+        ustr = *(NtDllNative.UnicodeString*)baseBuffer;
+        return TryValidateNtUnicodeStringBuffer(baseBuffer, allocatedBytes, returnLength, ustr, out charCount);
+    }
+
     private static string? QueryObjectTypeName(nint handle)
     {
         const uint bufSize = 1024;
@@ -1776,8 +2135,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 return null;
             }
 
-            var ustr = Marshal.PtrToStructure<NtDllNative.UnicodeString>(buffer);
-            if (!TryValidateNtUnicodeStringBuffer(buffer, bufSize, returnLength, ustr, out var charCount))
+            // SR-29: Validate returnLength >= sizeof(UNICODE_STRING) && returnLength <= bufSize BEFORE dereferencing!
+            if (!TryReadValidatedNtUnicodeString(buffer, bufSize, returnLength, out var ustr, out var charCount))
             {
                 return null;
             }
@@ -1975,7 +2334,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return (VolumeLockProbeStatus.InUse, "Volume currently has open file or directory handles held by one or more processes (FSCTL_LOCK_VOLUME denied).");
     }
 
-    private readonly record struct ModuleProcessHit(
+    internal readonly record struct ModuleProcessHit(
         int ProcessId,
         string ProcessName,
         string? DisplayName,
@@ -1984,31 +2343,131 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         VolumeHandleKind Kind,
         string Source);
 
+    internal sealed record ModuleScanResult(
+        IReadOnlyList<ModuleProcessHit> Hits,
+        int FailedProcessCount,
+        int TruncatedProcessCount,
+        IReadOnlyList<string> Diagnostics,
+        int InspectedProcessCount = 0)
+    {
+        public bool IsIncomplete => FailedProcessCount > 0 || TruncatedProcessCount > 0;
+    }
+
+    internal readonly record struct ModuleEnumCallResult(
+        bool Succeeded,
+        uint NeededBytes,
+        int Win32ErrorCode,
+        nint[]? Handles = null);
+
     private sealed class ModuleScanThreadScratch
     {
         public nint[] ModuleHandles = new nint[512];
         public readonly char[] PathBuffer = new char[1024];
     }
 
-    private static IReadOnlyList<ModuleProcessHit> CollectModuleHitsUnderMounts(
+    private const int MaxModulesPerProcessCap = 16384;
+    private const int MaxModuleScanDiagnostics = 10;
+
+    internal static (int CountToInspect, bool Failed, bool Truncated, string? Diagnostic) EvaluateProcessModuleBuffer(
+        int pid,
+        int initialCapacity,
+        int maxModulesCap,
+        Func<int, ModuleEnumCallResult> enumModules,
+        Func<bool> isProcessExited,
+        out nint[]? capturedHandles)
+    {
+        capturedHandles = null;
+        var first = enumModules(initialCapacity);
+        if (!first.Succeeded)
+        {
+            if (isProcessExited())
+            {
+                return (0, Failed: false, Truncated: false, null);
+            }
+            return (0, Failed: true, Truncated: false, $"PID {pid}: K32EnumProcessModulesEx failed (Win32 error {first.Win32ErrorCode})");
+        }
+
+        var reportedCount = (int)(first.NeededBytes / (uint)nint.Size);
+        if (reportedCount <= initialCapacity)
+        {
+            capturedHandles = first.Handles;
+            return (reportedCount, Failed: false, Truncated: false, null);
+        }
+
+        if (reportedCount > maxModulesCap)
+        {
+            capturedHandles = first.Handles;
+            return (
+                initialCapacity,
+                Failed: false,
+                Truncated: true,
+                $"PID {pid}: loaded-module count ({reportedCount}) exceeded cap ({maxModulesCap}); inspected {initialCapacity} module(s)");
+        }
+
+        var second = enumModules(reportedCount);
+        if (!second.Succeeded)
+        {
+            if (isProcessExited())
+            {
+                return (0, Failed: false, Truncated: false, null);
+            }
+            return (0, Failed: true, Truncated: false, $"PID {pid}: K32EnumProcessModulesEx retry failed (Win32 error {second.Win32ErrorCode})");
+        }
+
+        var secondReportedCount = (int)(second.NeededBytes / (uint)nint.Size);
+        if (secondReportedCount > reportedCount)
+        {
+            capturedHandles = second.Handles;
+            return (
+                reportedCount,
+                Failed: false,
+                Truncated: true,
+                $"PID {pid}: loaded-module list grew past second buffer ({secondReportedCount} > {reportedCount} modules; truncated)");
+        }
+
+        capturedHandles = second.Handles;
+        return (secondReportedCount, Failed: false, Truncated: false, null);
+    }
+
+    private static bool IsProcessHandleExited(nint procHandle) =>
+        Kernel32Native.WaitForSingleObject(procHandle, 0) == Kernel32Native.WaitObject0;
+
+    private static ModuleScanResult CollectModuleHitsUnderMounts(
         IReadOnlyList<string> normalizedMountPrefixes)
     {
         var pids = EnumerateAllProcessIdsNative();
         if (pids.Count == 0)
         {
-            return Array.Empty<ModuleProcessHit>();
+            return new ModuleScanResult(
+                Hits: Array.Empty<ModuleProcessHit>(),
+                FailedProcessCount: 1,
+                TruncatedProcessCount: 0,
+                Diagnostics: ["Failed to enumerate process IDs for loaded-module scan."],
+                InspectedProcessCount: 0);
         }
 
         var windowTitles = BuildWindowTitleMap();
         var hits = new ConcurrentBag<ModuleProcessHit>();
+        var diagnostics = new ConcurrentQueue<string>();
+        var failedProcessCount = 0;
+        var truncatedProcessCount = 0;
+        var inspectedProcessCount = 0;
         var currentPid = Environment.ProcessId;
         var maxDop = Math.Clamp(Environment.ProcessorCount, 2, 16);
+
+        void AddDiagnostic(string diag)
+        {
+            if (diagnostics.Count < MaxModuleScanDiagnostics)
+            {
+                diagnostics.Enqueue(diag);
+            }
+        }
 
         Parallel.ForEach(
             pids,
             new ParallelOptions { MaxDegreeOfParallelism = maxDop },
             () => new ModuleScanThreadScratch(),
-            (pid, _, scratch) =>
+            (pid, loopState, scratch) =>
             {
                 if (pid <= 4 || pid == currentPid)
                 {
@@ -2036,6 +2495,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                 try
                 {
+                    Interlocked.Increment(ref inspectedProcessCount);
                     var exeLen = (uint)scratch.PathBuffer.Length;
                     string? exePath = null;
                     string? procName = null;
@@ -2064,34 +2524,39 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     }
 
                     const uint listModulesAll = 0x03;
-                    if (!FastScanNative.K32EnumProcessModulesEx(
-                            procHandle,
-                            scratch.ModuleHandles,
-                            (uint)(scratch.ModuleHandles.Length * nint.Size),
-                            out var neededBytes,
-                            listModulesAll))
+                    var (moduleCount, failed, truncated, diag) = EvaluateProcessModuleBuffer(
+                        pid: pid,
+                        initialCapacity: scratch.ModuleHandles.Length,
+                        maxModulesCap: MaxModulesPerProcessCap,
+                        enumModules: requestedCap =>
+                        {
+                            if (scratch.ModuleHandles.Length < requestedCap)
+                            {
+                                scratch.ModuleHandles = new nint[requestedCap];
+                            }
+                            var ok = FastScanNative.K32EnumProcessModulesEx(
+                                procHandle,
+                                scratch.ModuleHandles,
+                                (uint)(requestedCap * nint.Size),
+                                out var neededBytes,
+                                listModulesAll);
+                            var err = ok ? 0 : Marshal.GetLastWin32Error();
+                            return new ModuleEnumCallResult(ok, neededBytes, err, scratch.ModuleHandles);
+                        },
+                        isProcessExited: () => IsProcessHandleExited(procHandle),
+                        out _);
+
+                    if (failed)
                     {
+                        Interlocked.Increment(ref failedProcessCount);
+                        if (!string.IsNullOrWhiteSpace(diag)) AddDiagnostic(diag);
                         return scratch;
                     }
 
-                    var moduleCount = (int)(neededBytes / (uint)nint.Size);
-                    if (moduleCount > scratch.ModuleHandles.Length && moduleCount <= 16384)
+                    if (truncated)
                     {
-                        scratch.ModuleHandles = new nint[moduleCount];
-                        if (!FastScanNative.K32EnumProcessModulesEx(
-                                procHandle,
-                                scratch.ModuleHandles,
-                                (uint)(scratch.ModuleHandles.Length * nint.Size),
-                                out neededBytes,
-                                listModulesAll))
-                        {
-                            return scratch;
-                        }
-                        moduleCount = Math.Min(scratch.ModuleHandles.Length, (int)(neededBytes / (uint)nint.Size));
-                    }
-                    else if (moduleCount > scratch.ModuleHandles.Length)
-                    {
-                        moduleCount = scratch.ModuleHandles.Length;
+                        Interlocked.Increment(ref truncatedProcessCount);
+                        if (!string.IsNullOrWhiteSpace(diag)) AddDiagnostic(diag);
                     }
 
                     for (var i = 0; i < moduleCount; i++)
@@ -2145,7 +2610,12 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             },
             _ => { });
 
-        return hits.ToList();
+        return new ModuleScanResult(
+            Hits: hits.ToList(),
+            FailedProcessCount: Volatile.Read(ref failedProcessCount),
+            TruncatedProcessCount: Volatile.Read(ref truncatedProcessCount),
+            Diagnostics: diagnostics.ToList(),
+            InspectedProcessCount: Volatile.Read(ref inspectedProcessCount));
     }
 
     internal static CheckedProbeResult<string> QueryActivePagefilePathsChecked()
@@ -2476,7 +2946,12 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             var uninspectableSuffix = !isAdmin && uninspectableCount > 0
                 ? $" (另有 {uninspectableCount} 个系统/提权进程需管理员权限扫描)"
                 : string.Empty;
-            return $"Volume '{target}' is occupied by {occupyingProcesses.Count} process(es) holding {totalHandles} matched handle(s){uninspectableSuffix}.";
+            var baseMsg = $"Volume '{target}' is occupied by {occupyingProcesses.Count} process(es) holding {totalHandles} matched handle(s){uninspectableSuffix}.";
+            if (probeStatus == VolumeLockProbeStatus.Free && !string.IsNullOrWhiteSpace(rawProbeDiagnostic))
+            {
+                return $"{baseMsg} {rawProbeDiagnostic}";
+            }
+            return baseMsg;
         }
 
         if (probeStatus == VolumeLockProbeStatus.InUse && uninspectableCount > 0)
@@ -3139,13 +3614,19 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         private readonly IReadOnlyList<string>? _serviceNames;
         private long? _creationTimeFileTime;
         private string? _ownerSid;
-        private readonly HashSet<string> _sources = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<VolumeHandleKind> _kinds = [];
-        private readonly Dictionary<string, VolumeHandleKind> _paths = new(StringComparer.OrdinalIgnoreCase);
-        private int _matchedHandles;
+        private readonly HashSet<string> _kernelSources = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, VolumeHandleKind> _kernelPaths = new(StringComparer.OrdinalIgnoreCase);
+        private int _kernelMatchedHandles;
+        private readonly HashSet<string> _independentSources = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<VolumeHandleKind> _independentKinds = [];
+        private readonly Dictionary<string, VolumeHandleKind> _independentPaths = new(StringComparer.OrdinalIgnoreCase);
+        private int _independentMatchedHandles;
 
-        public int TotalMatchedHandles => _matchedHandles;
+        public int TotalMatchedHandles => _kernelMatchedHandles + _independentMatchedHandles;
         public bool IsSystemOrCritical => _isSystemOrCritical;
+        public bool HasKernelHandleEvidence => _kernelSources.Count > 0 || _kernelPaths.Count > 0 || _kernelMatchedHandles > 0;
+        public bool HasIndependentEvidence =>
+            _independentSources.Count > 0 || _independentPaths.Count > 0 || _independentKinds.Count > 0 || _independentMatchedHandles > 0;
 
         public ProcessOccupancyAccumulator(
             int pid,
@@ -3201,61 +3682,186 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             }
         }
 
-        public void AddSource(string source) => _sources.Add(source);
-
-        public void AddHandleKind(VolumeHandleKind kind) => _kinds.Add(kind);
-
-        public void IncrementMatchedHandle() => _matchedHandles++;
-
-        public void AddMatchedPath(string path, VolumeHandleKind kind, bool incrementCount)
+        public void AddKernelSourceName(string source)
         {
-            _kinds.Add(kind);
+            if (!string.IsNullOrWhiteSpace(source))
+            {
+                _kernelSources.Add(source);
+            }
+        }
+
+        public void AddIndependentSourceName(string source)
+        {
+            if (!string.IsNullOrWhiteSpace(source))
+            {
+                _independentSources.Add(source);
+            }
+        }
+
+        public void AddKernelHandleEvidence(string source, string? path, VolumeHandleKind kind, bool incrementCount)
+        {
+            _kernelSources.Add(string.IsNullOrWhiteSpace(source) ? "KernelHandleTable" : source);
             if (incrementCount)
             {
-                _matchedHandles++;
+                _kernelMatchedHandles++;
             }
 
             if (!string.IsNullOrWhiteSpace(path))
             {
-                if (_paths.TryGetValue(path, out var existing))
-                {
-                    if (GetKindPriority(kind) < GetKindPriority(existing))
-                    {
-                        _paths[path] = kind;
-                    }
-                }
-                else
-                {
-                    _paths[path] = kind;
-                }
+                AddPathWithPriority(_kernelPaths, path, kind);
             }
         }
 
-        public IsolatedHandleMatchedProcess ToIsolatedDto() => new(
-            ProcessId: _pid,
-            ProcessName: _processName,
-            DisplayName: _displayName,
-            ExecutablePath: _executablePath,
-            CommandLine: _commandLine,
-            CreationTimeFileTime: _creationTimeFileTime,
-            OwnerSid: _ownerSid,
-            Sources: _sources.ToList(),
-            MatchedPaths: _paths.Select(kv => new IsolatedMatchedPathEntry(kv.Key, kv.Value, true)).ToList());
+        public void AddIndependentEvidence(string source, string? path, VolumeHandleKind kind, bool incrementCount)
+        {
+            if (!string.IsNullOrWhiteSpace(source))
+            {
+                _independentSources.Add(source);
+            }
+            _independentKinds.Add(kind);
+            if (incrementCount)
+            {
+                _independentMatchedHandles++;
+            }
+
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                AddPathWithPriority(_independentPaths, path, kind);
+            }
+        }
+
+        public IReadOnlyList<string> GetAllSources() =>
+            _kernelSources
+                .Concat(_independentSources)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        /// <summary>
+        /// Removes ONLY kernel-handle evidence entries that are confirmed absent in a secondary same-source
+        /// kernel handle scan, while preserving 100% of independent sources (PebCwd, ProcessExecutable,
+        /// LoadedModule, RestartManager) untouched (R3-04).
+        /// </summary>
+        public (int RemovedKernelEntries, bool HasAnyRemainingEvidence) ReconcileVanishedKernelHandles(
+            HashSet<string>? survivingKernelPaths)
+        {
+            if (!HasKernelHandleEvidence)
+            {
+                return (0, HasIndependentEvidence);
+            }
+
+            int removed;
+            if (survivingKernelPaths is null)
+            {
+                removed = Math.Max(_kernelPaths.Count, Math.Max(_kernelMatchedHandles, _kernelSources.Count > 0 ? 1 : 0));
+                _kernelPaths.Clear();
+                _kernelSources.Clear();
+                _kernelMatchedHandles = 0;
+            }
+            else
+            {
+                var toRemove = _kernelPaths.Keys
+                    .Where(p => !survivingKernelPaths.Contains(p))
+                    .ToList();
+                removed = toRemove.Count;
+                foreach (var p in toRemove)
+                {
+                    _kernelPaths.Remove(p);
+                }
+
+                if (_kernelPaths.Count == 0 && survivingKernelPaths.Count == 0 && _kernelMatchedHandles > 0)
+                {
+                    if (removed == 0)
+                    {
+                        removed = _kernelMatchedHandles;
+                    }
+                    _kernelSources.Clear();
+                    _kernelMatchedHandles = 0;
+                }
+                else if (removed > 0)
+                {
+                    _kernelMatchedHandles = Math.Max(_kernelPaths.Count, _kernelMatchedHandles - removed);
+                    if (_kernelPaths.Count == 0 && _kernelMatchedHandles == 0)
+                    {
+                        _kernelSources.Clear();
+                    }
+                }
+            }
+
+            return (removed, HasKernelHandleEvidence || HasIndependentEvidence);
+        }
+
+        private static void AddPathWithPriority(Dictionary<string, VolumeHandleKind> target, string path, VolumeHandleKind kind)
+        {
+            if (target.TryGetValue(path, out var existing))
+            {
+                if (GetKindPriority(kind) < GetKindPriority(existing))
+                {
+                    target[path] = kind;
+                }
+            }
+            else
+            {
+                target[path] = kind;
+            }
+        }
+
+        public IsolatedHandleMatchedProcess ToIsolatedDto()
+        {
+            var entries = new List<IsolatedMatchedPathEntry>(_kernelPaths.Count + _independentPaths.Count);
+            var kernelSource = _kernelSources.FirstOrDefault() ?? "KernelHandleTable";
+            foreach (var kv in _kernelPaths)
+            {
+                entries.Add(new IsolatedMatchedPathEntry(kv.Key, kv.Value, true, Source: kernelSource));
+            }
+            var indepSource = _independentSources.FirstOrDefault() ?? "PebCwd";
+            foreach (var kv in _independentPaths)
+            {
+                entries.Add(new IsolatedMatchedPathEntry(kv.Key, kv.Value, false, Source: indepSource));
+            }
+
+            return new IsolatedHandleMatchedProcess(
+                ProcessId: _pid,
+                ProcessName: _processName,
+                DisplayName: _displayName,
+                ExecutablePath: _executablePath,
+                CommandLine: _commandLine,
+                CreationTimeFileTime: _creationTimeFileTime,
+                OwnerSid: _ownerSid,
+                Sources: GetAllSources(),
+                MatchedPaths: entries);
+        }
 
         public OccupyingProcessInfo Build()
         {
-            var orderedPaths = _paths
+            var mergedPaths = new Dictionary<string, VolumeHandleKind>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in _kernelPaths)
+            {
+                AddPathWithPriority(mergedPaths, kv.Key, kv.Value);
+            }
+            foreach (var kv in _independentPaths)
+            {
+                AddPathWithPriority(mergedPaths, kv.Key, kv.Value);
+            }
+
+            var orderedPaths = mergedPaths
                 .OrderBy(kv => GetKindPriority(kv.Value))
                 .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(kv => kv.Key)
                 .Take(MaxRepresentativePathsPerProcess)
                 .ToList();
 
-            var orderedKinds = _kinds
+            var mergedKinds = new HashSet<VolumeHandleKind>(_independentKinds);
+            foreach (var kind in _kernelPaths.Values)
+            {
+                mergedKinds.Add(kind);
+            }
+            var orderedKinds = mergedKinds
                 .OrderBy(GetKindPriority)
                 .ToList();
 
-            var effectiveHandles = Math.Max(_matchedHandles, Math.Max(orderedPaths.Count, 1));
+            var allSources = GetAllSources();
+            var effectiveHandles = Math.Max(TotalMatchedHandles, Math.Max(orderedPaths.Count, 1));
             var displayName = _displayName;
             if (string.IsNullOrWhiteSpace(displayName) && _serviceNames is { Count: > 0 })
             {
@@ -3267,7 +3873,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 ProcessName: _processName,
                 DisplayName: displayName,
                 ExecutablePath: _executablePath,
-                DetectionSource: _sources.Count > 0 ? string.Join(",", _sources.OrderBy(s => s, StringComparer.OrdinalIgnoreCase)) : "KernelHandleTable",
+                DetectionSource: allSources.Count > 0 ? string.Join(",", allSources) : "KernelHandleTable",
                 CommandLine: _commandLine,
                 SessionId: _sessionId,
                 IsSystemOrCritical: _isSystemOrCritical,

@@ -8,7 +8,10 @@ namespace ShrinkDevDrive.Core.Volume;
 public sealed record TerminateProcessTarget(
     int ProcessId,
     long CreationTimeFileTime,
-    string? ExpectedProcessName = null);
+    string? ExpectedProcessName = null,
+    string? RequestorOwnerSid = null,
+    int? RequestorSessionId = null,
+    IReadOnlyCollection<string>? BoundVolumeGuidPaths = null);
 
 public sealed record ServiceProcessMapResult(
     bool Succeeded,
@@ -29,6 +32,29 @@ public sealed record TerminatedProcessOutcome(
 /// </summary>
 public static class ProcessSafetyGuard
 {
+    private static readonly AsyncLocal<(string? OwnerSid, int? SessionId)?> AmbientRequestorIdentity = new();
+
+    public static (string? OwnerSid, int? SessionId)? CurrentRequestorIdentity => AmbientRequestorIdentity.Value;
+
+    public static IDisposable BeginRequestorIdentityScope(string ownerSid, int sessionId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ownerSid);
+        var prior = AmbientRequestorIdentity.Value;
+        AmbientRequestorIdentity.Value = (ownerSid.Trim(), sessionId);
+        return new RequestorIdentityScope(prior);
+    }
+
+    private sealed class RequestorIdentityScope((string? OwnerSid, int? SessionId)? prior) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            AmbientRequestorIdentity.Value = prior;
+        }
+    }
+
     private static readonly HashSet<string> ProtectedSystemSids = new(StringComparer.OrdinalIgnoreCase)
     {
         "S-1-5-18", // NT AUTHORITY\SYSTEM
@@ -491,7 +517,11 @@ public static class ProcessSafetyGuard
     ///   (1) a live volume occupancy confirmation on the target volume,
     ///   (2) exact (ProcessId, CreationTimeFileTime) instance identity verified on the SAME OS handle used to terminate,
     ///   (3) fail-closed SCM service attribution, Windows IsProcessCritical check, and same-user owner SID +
-    ///       same interactive session boundary verification defaulting to the current user's real SID/session (SR-15).
+    ///       same interactive session boundary verification (SR-15).
+    /// When <paramref name="requireExplicitCallerIdentity"/> is true, explicit requesting user Owner SID and
+    /// Session ID MUST be provided via <paramref name="callerOwnerSid"/>/<paramref name="callerSessionId"/> or
+    /// <see cref="TerminateProcessTarget.RequestorOwnerSid"/>/<see cref="TerminateProcessTarget.RequestorSessionId"/>;
+    /// silent fallback to the executing process's SID/session is forbidden.
     /// </summary>
     public static TerminatedProcessOutcome TryTerminateVerifiedProcess(
         TerminateProcessTarget target,
@@ -499,7 +529,8 @@ public static class ProcessSafetyGuard
         IReadOnlySet<int>? protectedAncestors = null,
         ServiceProcessMapResult? serviceMapResult = null,
         string? callerOwnerSid = null,
-        int? callerSessionId = null)
+        int? callerSessionId = null,
+        bool requireExplicitCallerIdentity = false)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(liveVolumeOccupiers);
@@ -607,14 +638,43 @@ public static class ProcessSafetyGuard
                     actualCreation.Value);
             }
 
-            // SR-15: Enforce same-user owner SID & same interactive session boundary by default
-            // (resolving current logged-in / elevated interactive user's real SID & session when not overridden).
+            // SR-15: Enforce explicit requestor owner SID & interactive session binding!
+            // Reconcile callerOwnerSid/callerSessionId with target.RequestorOwnerSid/RequestorSessionId first;
+            // if requireExplicitCallerIdentity is true, NEVER silently fall back to the executing process SID/session!
             var sessionId = TryGetProcessSessionId(pid);
             var ownerSid = TryGetProcessOwnerSid(procHandle);
-            var effectiveCallerOwnerSid = !string.IsNullOrWhiteSpace(callerOwnerSid)
-                ? callerOwnerSid.Trim()
-                : TryGetCurrentUserOwnerSid();
-            var effectiveCallerSessionId = callerSessionId ?? TryGetCurrentProcessSessionId();
+
+            var argSid = string.IsNullOrWhiteSpace(callerOwnerSid) ? null : callerOwnerSid.Trim();
+            var targetSid = string.IsNullOrWhiteSpace(target.RequestorOwnerSid) ? null : target.RequestorOwnerSid.Trim();
+            if (argSid is not null && targetSid is not null
+                && !string.Equals(argSid, targetSid, StringComparison.OrdinalIgnoreCase))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: conflicting requesting user SIDs ('{argSid}' vs approved target '{targetSid}') for '{procName}' (PID {pid}).",
+                    actualCreation.Value);
+            }
+
+            if (callerSessionId.HasValue && target.RequestorSessionId.HasValue
+                && callerSessionId.Value != target.RequestorSessionId.Value)
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: conflicting requesting session IDs ({callerSessionId.Value} vs approved target {target.RequestorSessionId.Value}) for '{procName}' (PID {pid}).",
+                    actualCreation.Value);
+            }
+
+            var explicitOwnerSid = argSid ?? targetSid;
+            var explicitSessionId = callerSessionId ?? target.RequestorSessionId;
+
+            if (requireExplicitCallerIdentity
+                && (string.IsNullOrWhiteSpace(explicitOwnerSid) || !explicitSessionId.HasValue))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused (fail-closed): explicit requesting user Owner SID and interactive Session ID are required for verified termination of '{procName}' (PID {pid}); implicit fallback to executing process identity is disabled (SR-15).",
+                    actualCreation.Value);
+            }
+
+            var effectiveCallerOwnerSid = explicitOwnerSid ?? TryGetCurrentUserOwnerSid();
+            var effectiveCallerSessionId = explicitSessionId ?? TryGetCurrentProcessSessionId();
 
             var (boundaryOk, boundaryRefusal) = EvaluateOwnerAndSessionBoundary(
                 procName,

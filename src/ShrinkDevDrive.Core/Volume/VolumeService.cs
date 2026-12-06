@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.Volume;
@@ -553,6 +554,164 @@ public sealed partial class VolumeService : IVolumeService
     public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) =>
         _ = FlushAndDismountVolumeTracked(volumeGuidPath, forceDismount, safetyContext: null);
 
+    internal static void ValidateVolumeExtentsForExpectedDiskOrThrow(
+        string volumeGuidPath,
+        VolumeExtentQueryOutcome extentOutcome,
+        ForceDismountSafetyContext? safetyContext)
+    {
+        if (safetyContext?.ExpectedDiskNumber is not { } expectedDisk)
+        {
+            return;
+        }
+
+        if (!extentOutcome.Succeeded || extentOutcome.Extents.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to dismount '{volumeGuidPath}': failed to verify disk extents on the open volume handle against expected virtual disk {expectedDisk} ({extentOutcome.Diagnostic ?? $"Win32 error {extentOutcome.Win32ErrorCode}"}).");
+        }
+
+        var foreignExtents = extentOutcome.Extents
+            .Where(ext => ext.DiskNumber != expectedDisk)
+            .ToList();
+        if (foreignExtents.Count > 0)
+        {
+            var observedDisks = string.Join(", ", extentOutcome.Extents.Select(e => e.DiskNumber).Distinct());
+            throw new InvalidOperationException(
+                $"Refusing to dismount '{volumeGuidPath}': open volume handle disk extent(s) [{observedDisks}] do not exclusively belong to expected virtual disk {expectedDisk}.");
+        }
+
+        var primary = extentOutcome.Extents[0];
+        if (safetyContext.ExpectedExtentStartOffsetBytes is { } expectedOffset
+            && primary.StartingOffset != expectedOffset)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to dismount '{volumeGuidPath}': open volume handle extent start offset ({primary.StartingOffset}) does not match expected offset ({expectedOffset}) on disk {expectedDisk}.");
+        }
+
+        if (safetyContext.ExpectedExtentLengthBytes is { } expectedLen
+            && primary.ExtentLength != expectedLen)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to dismount '{volumeGuidPath}': open volume handle extent length ({primary.ExtentLength}) does not match expected length ({expectedLen}) on disk {expectedDisk}.");
+        }
+    }
+
+    internal static VolumeDismountState ExecuteVerifiedDismountOnOpenHandleCore<THandle>(
+        string volumeGuidPath,
+        bool forceDismount,
+        ForceDismountSafetyContext? safetyContext,
+        Func<THandle> openHandle,
+        Func<THandle, VolumeExtentQueryOutcome> queryExtentsOnHandle,
+        Action<THandle, VolumeExtentQueryOutcome>? runForceDismountGuardrails,
+        Action<THandle> flushOnHandle,
+        Func<THandle, (bool Locked, int LastError)> lockOnHandle,
+        Action<THandle> unlockOnHandle,
+        Action<THandle> dismountOnHandle,
+        Action<THandle> offlineOnHandle,
+        IReadOnlyList<string>? originalMountPaths = null)
+        where THandle : IDisposable
+    {
+        using var handle = openHandle();
+
+        // SR-17: Query & verify disk extents DIRECTLY on the SAME open volume handle that will receive
+        // FlushFileBuffers, FSCTL_LOCK_VOLUME, FSCTL_DISMOUNT_VOLUME, and IOCTL_VOLUME_OFFLINE!
+        var extentOutcome = queryExtentsOnHandle(handle);
+        ValidateVolumeExtentsForExpectedDiskOrThrow(volumeGuidPath, extentOutcome, safetyContext);
+
+        if (forceDismount)
+        {
+            runForceDismountGuardrails?.Invoke(handle, extentOutcome);
+        }
+
+        flushOnHandle(handle);
+        var flushed = true;
+
+        var (locked, lastLockErr) = lockOnHandle(handle);
+        if (!locked && !forceDismount)
+        {
+            throw new VolumeInUseException(
+                $"Cannot cleanly lock volume '{volumeGuidPath}' (FSCTL_LOCK_VOLUME failed with Win32 error {lastLockErr}). Close occupying processes or enable ForceDismount.",
+                Array.Empty<OccupyingProcessInfo>());
+        }
+
+        // Re-verify disk extent ownership on this exact handle right before FSCTL_DISMOUNT_VOLUME / IOCTL_VOLUME_OFFLINE
+        // when ExpectedDiskNumber is bound, closing any race during guardrails or lock backoff (SR-17).
+        if (safetyContext?.ExpectedDiskNumber is not null)
+        {
+            var preDismountExtents = queryExtentsOnHandle(handle);
+            try
+            {
+                ValidateVolumeExtentsForExpectedDiskOrThrow(volumeGuidPath, preDismountExtents, safetyContext);
+                extentOutcome = preDismountExtents;
+            }
+            catch
+            {
+                if (locked)
+                {
+                    unlockOnHandle(handle);
+                }
+                throw;
+            }
+        }
+
+        try
+        {
+            dismountOnHandle(handle);
+        }
+        catch
+        {
+            if (locked)
+            {
+                unlockOnHandle(handle);
+            }
+            throw;
+        }
+        var dismounted = true;
+
+        var verifiedDiskNum = extentOutcome.Succeeded && extentOutcome.Extents.Count > 0
+            ? extentOutcome.Extents[0].DiskNumber
+            : safetyContext?.ExpectedDiskNumber;
+
+        if (forceDismount)
+        {
+            try
+            {
+                offlineOnHandle(handle);
+            }
+            catch
+            {
+                if (locked)
+                {
+                    unlockOnHandle(handle);
+                }
+                throw;
+            }
+
+            return new VolumeDismountState(
+                VolumeGuidPath: volumeGuidPath,
+                Flushed: flushed,
+                Locked: locked,
+                Dismounted: dismounted,
+                Offlined: true,
+                DiskNumber: verifiedDiskNum,
+                OriginalMountPaths: originalMountPaths);
+        }
+
+        if (locked)
+        {
+            unlockOnHandle(handle);
+        }
+
+        return new VolumeDismountState(
+            VolumeGuidPath: volumeGuidPath,
+            Flushed: flushed,
+            Locked: locked,
+            Dismounted: dismounted,
+            Offlined: false,
+            DiskNumber: verifiedDiskNum,
+            OriginalMountPaths: originalMountPaths);
+    }
+
     public VolumeDismountState FlushAndDismountVolumeTracked(
         string volumeGuidPath,
         bool forceDismount = false,
@@ -565,198 +724,176 @@ public sealed partial class VolumeService : IVolumeService
             devicePath = @"\\.\" + devicePath;
         }
 
-        var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
+        var normalizedGuidRoot = volumeGuidPath.EndsWith('\\') ? volumeGuidPath : volumeGuidPath + "\\";
+        var originalMountPaths = GetVolumeMountPaths(normalizedGuidRoot);
 
-        if (forceDismount)
-        {
-            // SR-17: Verify target volume still belongs to the expected virtual disk before force-dismounting!
-            if (safetyContext?.ExpectedDiskNumber is { } expectedDisk)
+        return ExecuteVerifiedDismountOnOpenHandleCore(
+            volumeGuidPath: volumeGuidPath,
+            forceDismount: forceDismount,
+            safetyContext: safetyContext,
+            openHandle: () =>
             {
-                if (extent is null || extent.Value.DiskNumber != expectedDisk)
+                var h = Kernel32Native.CreateFileW(
+                    devicePath,
+                    Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+                    Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+                    nint.Zero,
+                    Kernel32Native.OpenExisting,
+                    0,
+                    nint.Zero);
+                if (h.IsInvalid)
+                {
+                    h.Dispose();
+                    Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(FlushAndDismountVolume)", devicePath);
+                }
+                return h;
+            },
+            queryExtentsOnHandle: h => QueryVolumeDiskExtentsFromHandle(h, devicePath),
+            runForceDismountGuardrails: (h, _) =>
+            {
+                var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
+                var mountPaths = volInfo?.MountPaths ?? originalMountPaths;
+                var ntDevice = volInfo is not null ? VolumeLockInspector.TryResolveNtDevicePath(volInfo) : null;
+
+                // Never drop active pagefile or nested VHDX probes at the low-level pre-execution strong gate (SR-17 & SR-27)!
+                var pagefileProbe = safetyContext?.ActivePagefilePaths is not null
+                    ? new CheckedProbeResult<string>(!safetyContext.ActivePagefilesProbeFailed, safetyContext.ActivePagefilePaths)
+                    : VolumeLockInspector.QueryActivePagefilePathsChecked();
+                var rootActivePagefiles = VolumeLockInspector.ProbeRootActivePagefiles(mountPaths, volInfo?.VolumeGuidPath ?? volumeGuidPath);
+                var combinedPagefiles = rootActivePagefiles.Count > 0
+                    ? pagefileProbe.Items.Concat(rootActivePagefiles).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                    : pagefileProbe.Items;
+                var nestedProbe = safetyContext?.NestedMountedVhdxPaths is not null
+                    ? new CheckedProbeResult<string>(!safetyContext.NestedVhdxProbeFailed, safetyContext.NestedMountedVhdxPaths)
+                    : VolumeLockInspector.FindNestedMountedVhdxPathsChecked(volInfo, provider: null);
+
+                var (canForce, blockers, _) = VolumeLockInspector.EvaluateForceDismountSafety(
+                    volumeGuidPath: volInfo?.VolumeGuidPath ?? volumeGuidPath,
+                    mountPaths: mountPaths,
+                    ntDevicePath: ntDevice,
+                    systemRootPath: Environment.SystemDirectory,
+                    currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
+                    stagingDirectory: safetyContext?.StagingDirectory,
+                    activePagefilePaths: combinedPagefiles,
+                    nestedMountedVhdxPaths: nestedProbe.Items,
+                    resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath,
+                    activePagefilesProbeFailed: !pagefileProbe.Succeeded,
+                    nestedVhdxProbeFailed: !nestedProbe.Succeeded,
+                    targetVolumeIdentityUnknown: string.IsNullOrWhiteSpace(volInfo?.VolumeGuidPath ?? volumeGuidPath) && string.IsNullOrWhiteSpace(ntDevice));
+
+                if (!canForce)
                 {
                     throw new InvalidOperationException(
-                        $"Refusing to force-dismount '{volumeGuidPath}': volume disk extent ({extent?.DiskNumber.ToString() ?? "unknown"}) does not match expected virtual disk {expectedDisk}.");
+                        $"Refusing to force-dismount protected volume '{volumeGuidPath}': {string.Join("; ", blockers)}");
                 }
-            }
-
-            var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
-            var mountPaths = volInfo?.MountPaths ?? GetVolumeMountPaths(
-                volumeGuidPath.EndsWith('\\') ? volumeGuidPath : volumeGuidPath + "\\");
-            var ntDevice = volInfo is not null ? VolumeLockInspector.TryResolveNtDevicePath(volInfo) : null;
-
-            // Never drop active pagefile or nested VHDX probes at the low-level pre-execution strong gate (SR-17 & SR-27)!
-            var pagefileProbe = safetyContext?.ActivePagefilePaths is not null
-                ? new CheckedProbeResult<string>(!safetyContext.ActivePagefilesProbeFailed, safetyContext.ActivePagefilePaths)
-                : VolumeLockInspector.QueryActivePagefilePathsChecked();
-            var rootActivePagefiles = VolumeLockInspector.ProbeRootActivePagefiles(mountPaths, volInfo?.VolumeGuidPath ?? volumeGuidPath);
-            var combinedPagefiles = rootActivePagefiles.Count > 0
-                ? pagefileProbe.Items.Concat(rootActivePagefiles).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
-                : pagefileProbe.Items;
-            var nestedProbe = safetyContext?.NestedMountedVhdxPaths is not null
-                ? new CheckedProbeResult<string>(!safetyContext.NestedVhdxProbeFailed, safetyContext.NestedMountedVhdxPaths)
-                : VolumeLockInspector.FindNestedMountedVhdxPathsChecked(volInfo, provider: null);
-
-            var (canForce, blockers, _) = VolumeLockInspector.EvaluateForceDismountSafety(
-                volumeGuidPath: volInfo?.VolumeGuidPath ?? volumeGuidPath,
-                mountPaths: mountPaths,
-                ntDevicePath: ntDevice,
-                systemRootPath: Environment.SystemDirectory,
-                currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
-                stagingDirectory: safetyContext?.StagingDirectory,
-                activePagefilePaths: combinedPagefiles,
-                nestedMountedVhdxPaths: nestedProbe.Items,
-                resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath,
-                activePagefilesProbeFailed: !pagefileProbe.Succeeded,
-                nestedVhdxProbeFailed: !nestedProbe.Succeeded,
-                targetVolumeIdentityUnknown: string.IsNullOrWhiteSpace(volInfo?.VolumeGuidPath ?? volumeGuidPath) && string.IsNullOrWhiteSpace(ntDevice));
-
-            if (!canForce)
+            },
+            flushOnHandle: h =>
             {
-                throw new InvalidOperationException(
-                    $"Refusing to force-dismount protected volume '{volumeGuidPath}': {string.Join("; ", blockers)}");
-            }
-        }
-
-        using var handle = Kernel32Native.CreateFileW(
-            devicePath,
-            Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
-            Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
-            nint.Zero,
-            Kernel32Native.OpenExisting,
-            0,
-            nint.Zero);
-
-        if (handle.IsInvalid)
-        {
-            Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(FlushAndDismountVolume)", devicePath);
-        }
-
-        if (!Kernel32Native.FlushFileBuffers(handle))
-        {
-            Win32ExceptionHelper.ThrowLastWin32Error(nameof(Kernel32Native.FlushFileBuffers), devicePath);
-        }
-        var flushed = true;
-
-        ReadOnlySpan<int> backoffMs = forceDismount
-            ? [50]
-            : [50, 100, 200, 350, 500];
-        var locked = false;
-        var lastLockErr = 0;
-        for (var attempt = 0; attempt <= backoffMs.Length; attempt++)
-        {
-            if (Kernel32Native.DeviceIoControl(
-                    handle,
-                    Kernel32Native.FsctlLockVolume,
-                    nint.Zero,
-                    0,
-                    nint.Zero,
-                    0,
-                    out _,
-                    nint.Zero))
-            {
-                locked = true;
-                break;
-            }
-
-            lastLockErr = Marshal.GetLastWin32Error();
-            if (attempt < backoffMs.Length)
-            {
-                Thread.Sleep(backoffMs[attempt]);
-            }
-        }
-
-        if (!locked && !forceDismount)
-        {
-            var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
-            if (volInfo is not null)
-            {
-                var inspector = new VolumeLockInspector();
-                var occ = inspector.InspectVolumeOccupancy(volInfo, safetyContext?.StagingDirectory, probeActiveVolumeLock: false);
-                var procSummary = occ.OccupyingProcesses.Count > 0
-                    ? string.Join(", ", occ.OccupyingProcesses.Take(5).Select(p => $"{p.ProcessName} (PID {p.ProcessId})"))
-                    : $"Win32 error {lastLockErr}";
-                throw new VolumeInUseException(
-                    $"Cannot cleanly lock volume '{volInfo.PrimaryDriveLetter ?? volumeGuidPath}' (FSCTL_LOCK_VOLUME denied: {procSummary}). Close occupying processes or enable ForceDismount.",
-                    occ.OccupyingProcesses,
-                    volumeReports: [occ]);
-            }
-
-            throw new VolumeInUseException(
-                $"Cannot cleanly lock volume '{volumeGuidPath}' (FSCTL_LOCK_VOLUME failed with Win32 error {lastLockErr}). Close occupying processes or enable ForceDismount.",
-                Array.Empty<OccupyingProcessInfo>());
-        }
-
-        if (!Kernel32Native.DeviceIoControl(
-                handle,
-                Kernel32Native.FsctlDismountVolume,
-                nint.Zero,
-                0,
-                nint.Zero,
-                0,
-                out _,
-                nint.Zero))
-        {
-            if (locked)
-            {
-                _ = Kernel32Native.DeviceIoControl(handle, Kernel32Native.FsctlUnlockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero);
-            }
-            Win32ExceptionHelper.ThrowLastWin32Error("FSCTL_DISMOUNT_VOLUME", devicePath);
-        }
-        var dismounted = true;
-
-        if (forceDismount)
-        {
-            // SR-14: STRICTLY verify IOCTL_VOLUME_OFFLINE return value! Never ignore failure or continue with a remount race!
-            if (!Kernel32Native.DeviceIoControl(
-                    handle,
-                    Kernel32Native.IoctlVolumeOffline,
-                    nint.Zero,
-                    0,
-                    nint.Zero,
-                    0,
-                    out _,
-                    nint.Zero))
-            {
-                var offlineErr = Marshal.GetLastWin32Error();
-                if (locked)
+                if (!Kernel32Native.FlushFileBuffers(h))
                 {
-                    _ = Kernel32Native.DeviceIoControl(handle, Kernel32Native.FsctlUnlockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero);
+                    Win32ExceptionHelper.ThrowLastWin32Error(nameof(Kernel32Native.FlushFileBuffers), devicePath);
                 }
-                Win32ExceptionHelper.ThrowIfFailed((uint)offlineErr, "IOCTL_VOLUME_OFFLINE", devicePath);
-            }
+            },
+            lockOnHandle: h =>
+            {
+                ReadOnlySpan<int> backoffMs = forceDismount
+                    ? [50]
+                    : [50, 100, 200, 350, 500];
+                var locked = false;
+                var lastLockErr = 0;
+                for (var attempt = 0; attempt <= backoffMs.Length; attempt++)
+                {
+                    if (Kernel32Native.DeviceIoControl(
+                            h,
+                            Kernel32Native.FsctlLockVolume,
+                            nint.Zero,
+                            0,
+                            nint.Zero,
+                            0,
+                            out _,
+                            nint.Zero))
+                    {
+                        locked = true;
+                        break;
+                    }
 
-            return new VolumeDismountState(
-                VolumeGuidPath: volumeGuidPath,
-                Flushed: flushed,
-                Locked: locked,
-                Dismounted: dismounted,
-                Offlined: true,
-                DiskNumber: extent?.DiskNumber);
-        }
+                    lastLockErr = Marshal.GetLastWin32Error();
+                    if (attempt < backoffMs.Length)
+                    {
+                        Thread.Sleep(backoffMs[attempt]);
+                    }
+                }
 
-        if (locked)
-        {
-            _ = Kernel32Native.DeviceIoControl(
-                handle,
-                Kernel32Native.FsctlUnlockVolume,
-                nint.Zero,
-                0,
-                nint.Zero,
-                0,
-                out _,
-                nint.Zero);
-        }
+                if (!locked && !forceDismount)
+                {
+                    var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
+                    if (volInfo is not null)
+                    {
+                        var inspector = new VolumeLockInspector();
+                        var occ = inspector.InspectVolumeOccupancy(volInfo, safetyContext?.StagingDirectory, probeActiveVolumeLock: false);
+                        var procSummary = occ.OccupyingProcesses.Count > 0
+                            ? string.Join(", ", occ.OccupyingProcesses.Take(5).Select(p => $"{p.ProcessName} (PID {p.ProcessId})"))
+                            : $"Win32 error {lastLockErr}";
+                        throw new VolumeInUseException(
+                            $"Cannot cleanly lock volume '{volInfo.PrimaryDriveLetter ?? volumeGuidPath}' (FSCTL_LOCK_VOLUME denied: {procSummary}). Close occupying processes or enable ForceDismount.",
+                            occ.OccupyingProcesses,
+                            volumeReports: [occ]);
+                    }
+                }
 
-        return new VolumeDismountState(
-            VolumeGuidPath: volumeGuidPath,
-            Flushed: flushed,
-            Locked: locked,
-            Dismounted: dismounted,
-            Offlined: false,
-            DiskNumber: extent?.DiskNumber);
+                return (locked, lastLockErr);
+            },
+            unlockOnHandle: h =>
+            {
+                _ = Kernel32Native.DeviceIoControl(
+                    h,
+                    Kernel32Native.FsctlUnlockVolume,
+                    nint.Zero,
+                    0,
+                    nint.Zero,
+                    0,
+                    out _,
+                    nint.Zero);
+            },
+            dismountOnHandle: h =>
+            {
+                if (!Kernel32Native.DeviceIoControl(
+                        h,
+                        Kernel32Native.FsctlDismountVolume,
+                        nint.Zero,
+                        0,
+                        nint.Zero,
+                        0,
+                        out _,
+                        nint.Zero))
+                {
+                    Win32ExceptionHelper.ThrowLastWin32Error("FSCTL_DISMOUNT_VOLUME", devicePath);
+                }
+            },
+            offlineOnHandle: h =>
+            {
+                // SR-14: STRICTLY verify IOCTL_VOLUME_OFFLINE return value! Never ignore failure or continue with a remount race!
+                if (!Kernel32Native.DeviceIoControl(
+                        h,
+                        Kernel32Native.IoctlVolumeOffline,
+                        nint.Zero,
+                        0,
+                        nint.Zero,
+                        0,
+                        out _,
+                        nint.Zero))
+                {
+                    var offlineErr = Marshal.GetLastWin32Error();
+                    Win32ExceptionHelper.ThrowIfFailed((uint)offlineErr, "IOCTL_VOLUME_OFFLINE", devicePath);
+                }
+            },
+            originalMountPaths: originalMountPaths);
     }
 
-    public VolumeOnlineOutcome SetVolumeOnline(string volumeGuidPath)
+    public VolumeOnlineOutcome SetVolumeOnline(string volumeGuidPath) =>
+        SetVolumeOnlineVerified(volumeGuidPath, expectedDiskNumber: null);
+
+    private VolumeOnlineOutcome SetVolumeOnlineVerified(string volumeGuidPath, uint? expectedDiskNumber)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(volumeGuidPath);
         var devicePath = volumeGuidPath.TrimEnd('\\');
@@ -784,6 +921,25 @@ public sealed partial class VolumeService : IVolumeService
                 Diagnostic: $"CreateFileW failed while bringing '{volumeGuidPath}' online (Win32 error {openErr}).");
         }
 
+        if (expectedDiskNumber.HasValue)
+        {
+            // SR-14 & SR-17: Re-verify disk extent ownership on the SAME open handle immediately before IOCTL_VOLUME_ONLINE!
+            var handleExtents = QueryVolumeDiskExtentsFromHandle(handle, devicePath);
+            if (!handleExtents.Succeeded
+                || handleExtents.Extents.Count == 0
+                || handleExtents.Extents.Any(ext => ext.DiskNumber != expectedDiskNumber.Value))
+            {
+                var observed = handleExtents.Succeeded
+                    ? string.Join(", ", handleExtents.Extents.Select(e => e.DiskNumber).Distinct())
+                    : (handleExtents.Diagnostic ?? $"Win32 error {handleExtents.Win32ErrorCode}");
+                return new VolumeOnlineOutcome(
+                    volumeGuidPath,
+                    OnlineSucceeded: false,
+                    Win32ErrorCode: handleExtents.Win32ErrorCode,
+                    Diagnostic: $"Refused IOCTL_VOLUME_ONLINE on '{volumeGuidPath}': same-handle disk extent verification failed for expected disk {expectedDiskNumber.Value} (observed: {observed}).");
+            }
+        }
+
         if (!Kernel32Native.DeviceIoControl(
                 handle,
                 Kernel32Native.IoctlVolumeOnline,
@@ -805,21 +961,112 @@ public sealed partial class VolumeService : IVolumeService
         return new VolumeOnlineOutcome(volumeGuidPath, OnlineSucceeded: true);
     }
 
+    public (bool Accessible, string? Diagnostic) VerifyVolumeMountPointAccessible(
+        string mountPointPath,
+        string expectedVolumeGuidPath)
+    {
+        if (string.IsNullOrWhiteSpace(mountPointPath))
+        {
+            return (false, "Mount point path is empty.");
+        }
+
+        var expectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            NormalizeVolumeGuidWithTrailingSlash(expectedVolumeGuidPath)
+        };
+        return VerifyMountPointAccessibleOnOs(mountPointPath, expectedSet, timeoutMs: 2000);
+    }
+
+    private static (bool Accessible, string? Diagnostic) VerifyMountPointAccessibleOnOs(
+        string mountPointPath,
+        IReadOnlySet<string> expectedVolumeGuids,
+        int timeoutMs = 2000)
+    {
+        var normalized = mountPointPath.Trim();
+        if (!normalized.EndsWith('\\'))
+        {
+            normalized += "\\";
+        }
+
+        var guidBuf = new char[128];
+        var labelBuf = new char[260];
+        var fsBuf = new char[64];
+        string? lastObservedGuid = null;
+        string? lastFs = null;
+        var lastErr = 0;
+
+        var deadline = Environment.TickCount64 + Math.Max(50, timeoutMs);
+        while (true)
+        {
+            var gotGuid = Kernel32Native.GetVolumeNameForVolumeMountPointW(normalized, guidBuf, (uint)guidBuf.Length);
+            if (gotGuid)
+            {
+                lastObservedGuid = NormalizeVolumeGuidWithTrailingSlash(ExtractNullTerminated(guidBuf));
+                var guidMatches = expectedVolumeGuids.Count == 0 || expectedVolumeGuids.Contains(lastObservedGuid);
+                if (guidMatches)
+                {
+                    if (Kernel32Native.GetVolumeInformationW(
+                            normalized,
+                            labelBuf,
+                            (uint)labelBuf.Length,
+                            out _,
+                            out _,
+                            out _,
+                            fsBuf,
+                            (uint)fsBuf.Length))
+                    {
+                        lastFs = ExtractNullTerminated(fsBuf);
+                        if (!string.IsNullOrEmpty(lastFs))
+                        {
+                            return (true, null);
+                        }
+                    }
+                    else
+                    {
+                        lastErr = Marshal.GetLastWin32Error();
+                    }
+                }
+            }
+            else
+            {
+                lastErr = Marshal.GetLastWin32Error();
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                var expectedList = string.Join(", ", expectedVolumeGuids);
+                return (false,
+                    $"Mount point '{normalized}' did not become accessible for expected volume set [{expectedList}] within {timeoutMs} ms (observedVolumeGuid='{lastObservedGuid ?? "none"}', observedFileSystem='{lastFs ?? "none"}', lastWin32Error={lastErr}).");
+            }
+
+            Thread.Sleep(25);
+        }
+    }
+
     public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(uint diskNumber) =>
-        EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids: null, requireAtLeastOneVolume: true);
+        EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids: null, requireAtLeastOneVolume: true, expectedMountPaths: null);
 
     public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
         uint diskNumber,
         IReadOnlyCollection<string>? expectedVolumeGuids,
-        bool requireAtLeastOneVolume = true)
+        bool requireAtLeastOneVolume = true) =>
+        EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids, requireAtLeastOneVolume, expectedMountPaths: null);
+
+    public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
+        uint diskNumber,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
+        bool requireAtLeastOneVolume,
+        IReadOnlyCollection<string>? expectedMountPaths)
     {
         return EnsureDiskVolumesOnlineCore(
             diskNumber: diskNumber,
             enumerateSystemVolumes: EnumerateAllSystemVolumeGuidsChecked,
             queryExtents: TryGetVolumeDiskExtentsChecked,
-            setVolumeOnline: SetVolumeOnline,
+            setVolumeOnline: volGuid => SetVolumeOnlineVerified(volGuid, expectedDiskNumber: diskNumber),
             expectedVolumeGuids: expectedVolumeGuids,
-            requireAtLeastOneVolume: requireAtLeastOneVolume);
+            requireAtLeastOneVolume: requireAtLeastOneVolume,
+            expectedMountPaths: expectedMountPaths,
+            verifyMountPointAccessible: (mp, verifiedVols) => VerifyMountPointAccessibleOnOs(mp, verifiedVols));
     }
 
     internal static IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineCore(
@@ -828,7 +1075,9 @@ public sealed partial class VolumeService : IVolumeService
         Func<string, VolumeExtentQueryOutcome> queryExtents,
         Func<string, VolumeOnlineOutcome> setVolumeOnline,
         IReadOnlyCollection<string>? expectedVolumeGuids = null,
-        bool requireAtLeastOneVolume = true)
+        bool requireAtLeastOneVolume = true,
+        IReadOnlyCollection<string>? expectedMountPaths = null,
+        Func<string, IReadOnlySet<string>, (bool Accessible, string? Diagnostic)>? verifyMountPointAccessible = null)
     {
         var outcomes = new List<VolumeOnlineOutcome>();
         var discoveredVolumes = enumerateSystemVolumes();
@@ -840,8 +1089,11 @@ public sealed partial class VolumeService : IVolumeService
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList()
             : new List<string>();
+        var expectedSet = new HashSet<string>(normalizedExpected, StringComparer.OrdinalIgnoreCase);
 
-        var matchedVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Phase 1 (SR-14): Enumerate & verify ALL volumes residing on diskNumber BEFORE issuing ANY IOCTL_VOLUME_ONLINE!
+        var matchedVolumesOrdered = new List<(string RawGuid, string NormalizedGuid)>();
+        var matchedVolumesSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var extentFailures = new Dictionary<string, VolumeExtentQueryOutcome>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var volumeGuidPath in discoveredVolumes)
@@ -859,8 +1111,10 @@ public sealed partial class VolumeService : IVolumeService
 
             if (extentRes.Extents.Any(ext => ext.DiskNumber == diskNumber))
             {
-                matchedVolumes.Add(normalizedGuid);
-                outcomes.Add(setVolumeOnline(volumeGuidPath));
+                if (matchedVolumesSet.Add(normalizedGuid))
+                {
+                    matchedVolumesOrdered.Add((volumeGuidPath, normalizedGuid));
+                }
             }
         }
 
@@ -870,22 +1124,63 @@ public sealed partial class VolumeService : IVolumeService
 
         if (normalizedExpected.Count > 0)
         {
-            foreach (var expectedGuid in normalizedExpected)
+            var missingExpected = normalizedExpected
+                .Where(e => !matchedVolumesSet.Contains(e))
+                .ToList();
+            var unexpectedForeign = matchedVolumesOrdered
+                .Where(m => !expectedSet.Contains(m.NormalizedGuid))
+                .ToList();
+
+            // SR-14: If the discovered volume set on diskNumber does NOT match the full expected volume GUID set
+            // (missing expected volume OR foreign volume indicating disk-number reuse), REFUSE to issue ANY
+            // IOCTL_VOLUME_ONLINE!
+            if (missingExpected.Count > 0 || unexpectedForeign.Count > 0)
             {
-                if (matchedVolumes.Contains(expectedGuid))
+                foreach (var foreign in unexpectedForeign)
                 {
-                    continue;
+                    outcomes.Add(new VolumeOnlineOutcome(
+                        VolumeGuidPath: foreign.NormalizedGuid,
+                        OnlineSucceeded: false,
+                        Win32ErrorCode: null,
+                        Diagnostic: $"Refused IOCTL_VOLUME_ONLINE on disk {diskNumber}: discovered unexpected foreign volume '{foreign.NormalizedGuid}' not in expected volume set (possible disk-number reuse).{extentSummary}"));
                 }
 
-                extentFailures.TryGetValue(expectedGuid, out var matchedExtentErr);
-                outcomes.Add(new VolumeOnlineOutcome(
-                    VolumeGuidPath: expectedGuid,
-                    OnlineSucceeded: false,
-                    Win32ErrorCode: matchedExtentErr.Win32ErrorCode,
-                    Diagnostic: $"Expected volume '{expectedGuid}' was not discovered/ready on disk {diskNumber} during online recovery.{extentSummary}"));
+                foreach (var expectedGuid in missingExpected)
+                {
+                    extentFailures.TryGetValue(expectedGuid, out var matchedExtentErr);
+                    outcomes.Add(new VolumeOnlineOutcome(
+                        VolumeGuidPath: expectedGuid,
+                        OnlineSucceeded: false,
+                        Win32ErrorCode: matchedExtentErr.Win32ErrorCode,
+                        Diagnostic: $"Expected volume '{expectedGuid}' was not discovered/ready on disk {diskNumber} during pre-ONLINE verification (no volumes were modified).{extentSummary}"));
+                }
+
+                foreach (var matched in matchedVolumesOrdered.Where(m => expectedSet.Contains(m.NormalizedGuid)))
+                {
+                    outcomes.Add(new VolumeOnlineOutcome(
+                        VolumeGuidPath: matched.NormalizedGuid,
+                        OnlineSucceeded: false,
+                        Win32ErrorCode: null,
+                        Diagnostic: $"Aborted IOCTL_VOLUME_ONLINE for '{matched.NormalizedGuid}' on disk {diskNumber} because full expected volume set verification failed (missing={missingExpected.Count}, unexpected={unexpectedForeign.Count})."));
+                }
+
+                return outcomes;
             }
         }
-        else
+
+        // Phase 2: Verified target volumes — now execute IOCTL_VOLUME_ONLINE one by one.
+        var verifiedOnlineSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rawGuid, normalizedGuid) in matchedVolumesOrdered)
+        {
+            var res = setVolumeOnline(rawGuid);
+            outcomes.Add(res);
+            if (res.OnlineSucceeded)
+            {
+                verifiedOnlineSet.Add(normalizedGuid);
+            }
+        }
+
+        if (normalizedExpected.Count == 0)
         {
             // Without an explicit expected volume list, any non-benign extent query error means we cannot prove
             // whether that unreadable volume belongs to diskNumber (SR-14).
@@ -898,13 +1193,39 @@ public sealed partial class VolumeService : IVolumeService
                     Diagnostic: $"Failed to query disk extents for volume '{unreadableGuid}' while bringing disk {diskNumber} volumes online: {err.Diagnostic ?? $"Win32 error {err.Win32ErrorCode}"}"));
             }
 
-            if (matchedVolumes.Count == 0 && requireAtLeastOneVolume)
+            if (matchedVolumesSet.Count == 0 && requireAtLeastOneVolume)
             {
                 outcomes.Add(new VolumeOnlineOutcome(
                     VolumeGuidPath: $@"\\.\PhysicalDrive{diskNumber}",
                     OnlineSucceeded: false,
                     Win32ErrorCode: null,
                     Diagnostic: $"No volumes were discovered on disk {diskNumber} during EnsureDiskVolumesOnlineChecked (zero-hit is not treated as success).{extentSummary}"));
+            }
+        }
+
+        // Phase 3 (SR-14): Verify original mount points genuinely became accessible & bound to the online volume set!
+        if (expectedMountPaths is { Count: > 0 }
+            && verifyMountPointAccessible is not null
+            && verifiedOnlineSet.Count > 0
+            && outcomes.All(o => o.OnlineSucceeded))
+        {
+            var uniqueMounts = expectedMountPaths
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Select(m => m.Trim().EndsWith('\\') ? m.Trim() : m.Trim() + "\\")
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var mountPath in uniqueMounts)
+            {
+                var (accessible, mountDiag) = verifyMountPointAccessible(mountPath, verifiedOnlineSet);
+                if (!accessible)
+                {
+                    outcomes.Add(new VolumeOnlineOutcome(
+                        VolumeGuidPath: mountPath,
+                        OnlineSucceeded: false,
+                        Win32ErrorCode: null,
+                        Diagnostic: mountDiag ?? $"Original mount point '{mountPath}' did not recover accessibility after IOCTL_VOLUME_ONLINE on disk {diskNumber}."));
+                }
             }
         }
 
@@ -1116,6 +1437,24 @@ public sealed partial class VolumeService : IVolumeService
                 IsBenignNonDiskVolume: IsBenignNonDiskVolumeError(openErr));
         }
 
+        return QueryVolumeDiskExtentsFromHandle(handle, devicePath);
+    }
+
+    /// <summary>
+    /// Queries <c>IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS</c> directly on an already-opened volume handle
+    /// and validates <c>bytesReturned</c> before reading extent headers/entries (SR-17 &amp; SR-29).
+    /// </summary>
+    internal static VolumeExtentQueryOutcome QueryVolumeDiskExtentsFromHandle(SafeFileHandle handle, string devicePath)
+    {
+        if (handle.IsInvalid)
+        {
+            return new VolumeExtentQueryOutcome(
+                Succeeded: false,
+                Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                Win32ErrorCode: null,
+                Diagnostic: $"Invalid volume handle for '{devicePath}'.");
+        }
+
         var extentSize = Marshal.SizeOf<Kernel32Native.DiskExtent>();
         var initialSize = Marshal.SizeOf<Kernel32Native.VolumeDiskExtents>();
         var buffer = Marshal.AllocHGlobal(initialSize);
@@ -1128,17 +1467,38 @@ public sealed partial class VolumeService : IVolumeService
                     0,
                     buffer,
                     (uint)initialSize,
-                    out _,
+                    out var bytesReturned,
                     nint.Zero))
             {
+                if (bytesReturned < sizeof(uint))
+                {
+                    return new VolumeExtentQueryOutcome(
+                        Succeeded: false,
+                        Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                        Win32ErrorCode: null,
+                        Diagnostic: $"IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS('{devicePath}') returned truncated header ({bytesReturned} B).");
+                }
+
                 var single = Marshal.PtrToStructure<Kernel32Native.VolumeDiskExtents>(buffer);
-                return single.NumberOfDiskExtents > 0
-                    ? new VolumeExtentQueryOutcome(true, [single.FirstExtent])
-                    : new VolumeExtentQueryOutcome(true, Array.Empty<Kernel32Native.DiskExtent>());
+                if (single.NumberOfDiskExtents == 0)
+                {
+                    return new VolumeExtentQueryOutcome(true, Array.Empty<Kernel32Native.DiskExtent>());
+                }
+
+                if (bytesReturned < (uint)initialSize)
+                {
+                    return new VolumeExtentQueryOutcome(
+                        Succeeded: false,
+                        Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                        Win32ErrorCode: null,
+                        Diagnostic: $"IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS('{devicePath}') returned {bytesReturned} B for {single.NumberOfDiskExtents} extent(s), smaller than {initialSize} B.");
+                }
+
+                return new VolumeExtentQueryOutcome(true, [single.FirstExtent]);
             }
 
             var ioctlErr = Marshal.GetLastWin32Error();
-            if (ioctlErr == Win32ExceptionHelper.ErrorMoreData)
+            if (ioctlErr == Win32ExceptionHelper.ErrorMoreData && bytesReturned >= sizeof(uint))
             {
                 var count = (uint)Marshal.ReadInt32(buffer, 0);
                 if (count is > 0 and <= 256)
@@ -1154,10 +1514,32 @@ public sealed partial class VolumeService : IVolumeService
                                 0,
                                 bigBuf,
                                 (uint)totalBytes,
-                                out _,
+                                out var bigBytesReturned,
                                 nint.Zero))
                         {
-                            var actualCount = Math.Min((uint)Marshal.ReadInt32(bigBuf, 0), count);
+                            if (bigBytesReturned < sizeof(uint))
+                            {
+                                return new VolumeExtentQueryOutcome(
+                                    Succeeded: false,
+                                    Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                                    Win32ErrorCode: null,
+                                    Diagnostic: $"IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS('{devicePath}') retry returned truncated header ({bigBytesReturned} B).");
+                            }
+
+                            var reportedCount = (uint)Marshal.ReadInt32(bigBuf, 0);
+                            var maxFitting = bigBytesReturned > 8
+                                ? (uint)((bigBytesReturned - 8) / (uint)extentSize)
+                                : 0u;
+                            var actualCount = Math.Min(reportedCount, Math.Min(count, maxFitting));
+                            if (actualCount < reportedCount)
+                            {
+                                return new VolumeExtentQueryOutcome(
+                                    Succeeded: false,
+                                    Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                                    Win32ErrorCode: null,
+                                    Diagnostic: $"IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS('{devicePath}') retry returned {bigBytesReturned} B for {reportedCount} extent(s).");
+                            }
+
                             var extents = new List<Kernel32Native.DiskExtent>((int)actualCount);
                             for (var i = 0; i < actualCount; i++)
                             {

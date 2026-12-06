@@ -362,15 +362,21 @@ public sealed class Round2TrackCFixTests : IDisposable
         Assert.Contains(extentErrOutcomes, o => o.VolumeGuidPath == vol1 && o.OnlineSucceeded);
         Assert.Contains(extentErrOutcomes, o => o.VolumeGuidPath == vol2 && !o.OnlineSucceeded && o.Win32ErrorCode == errorAccessDenied);
 
-        // 5. Missing expected volume GUID MUST be explicitly reported as failed!
+        // 5. Missing expected volume GUID MUST abort BEFORE issuing ANY IOCTL_VOLUME_ONLINE (SR-14)!
+        var missingExpectedOnlineCalls = 0;
         var missingExpectedOutcomes = VolumeService.EnsureDiskVolumesOnlineCore(
             diskNumber: 7,
             enumerateSystemVolumes: () => [vol1],
             queryExtents: _ => new VolumeService.VolumeExtentQueryOutcome(true, [new Kernel32Native.DiskExtent { DiskNumber = 7 }]),
-            setVolumeOnline: g => new VolumeOnlineOutcome(g, true),
+            setVolumeOnline: g =>
+            {
+                missingExpectedOnlineCalls++;
+                return new VolumeOnlineOutcome(g, true);
+            },
             expectedVolumeGuids: [vol1, vol2],
             requireAtLeastOneVolume: true);
-        Assert.Contains(missingExpectedOutcomes, o => o.VolumeGuidPath == vol1 && o.OnlineSucceeded);
+        Assert.Equal(0, missingExpectedOnlineCalls);
+        Assert.DoesNotContain(missingExpectedOutcomes, o => o.OnlineSucceeded);
         Assert.Contains(missingExpectedOutcomes, o => o.VolumeGuidPath == vol2 && !o.OnlineSucceeded && o.Diagnostic!.Contains("not discovered/ready", StringComparison.OrdinalIgnoreCase));
 
         // 6. RunProcess termination guard MUST throw TimeoutException when child process tree exit is unconfirmed!

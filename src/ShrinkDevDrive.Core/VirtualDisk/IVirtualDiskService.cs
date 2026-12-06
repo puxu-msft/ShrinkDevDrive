@@ -17,6 +17,52 @@ public sealed record VirtualDiskAttachStatus(
     public bool IsConfirmedDetached => State == VirtualDiskAttachQueryState.Detached;
 }
 
+/// <summary>
+/// Pinned handle to a verified attached virtual disk object so volume guardrails, dismount/offline,
+/// and <c>DetachVirtualDisk</c> operate on the exact same virtual disk instance without reopening by path (SR-17).
+/// </summary>
+public interface IVerifiedVirtualDiskHandle : IDisposable
+{
+    string VhdxPath { get; }
+    string PhysicalPath { get; }
+    Guid VirtualDiskId { get; }
+    Guid Identifier { get; }
+
+    void Detach();
+
+    VirtualDiskAttachStatus GetAttachStatus();
+}
+
+internal sealed class FallbackVerifiedVirtualDiskHandle : IVerifiedVirtualDiskHandle
+{
+    private readonly IVirtualDiskService _service;
+
+    public FallbackVerifiedVirtualDiskHandle(
+        IVirtualDiskService service,
+        string vhdxPath,
+        string physicalPath,
+        Guid virtualDiskId = default,
+        Guid identifier = default)
+    {
+        _service = service;
+        VhdxPath = vhdxPath;
+        PhysicalPath = physicalPath;
+        VirtualDiskId = virtualDiskId;
+        Identifier = identifier;
+    }
+
+    public string VhdxPath { get; }
+    public string PhysicalPath { get; }
+    public Guid VirtualDiskId { get; }
+    public Guid Identifier { get; }
+
+    public void Detach() => _service.Detach(VhdxPath);
+
+    public VirtualDiskAttachStatus GetAttachStatus() => _service.GetAttachStatus(VhdxPath);
+
+    public void Dispose() { }
+}
+
 public interface IVirtualDiskService
 {
     VirtualDiskInfo GetInfo(string vhdxPath);
@@ -43,6 +89,28 @@ public interface IVirtualDiskService
         return string.IsNullOrEmpty(phys)
             ? new VirtualDiskAttachStatus(VirtualDiskAttachQueryState.Detached, null)
             : new VirtualDiskAttachStatus(VirtualDiskAttachQueryState.Attached, phys);
+    }
+
+    /// <summary>
+    /// Opens and pins a verified virtual disk handle for an attached VHDX so callers can run volume safety
+    /// guardrails and dismount/offline while holding the SAME virtual disk object, then detach via that
+    /// handle without path-reopen TOCTOU (SR-17). Returns <c>null</c> if confirmed detached; throws on QueryFailed.
+    /// </summary>
+    IVerifiedVirtualDiskHandle? OpenVerifiedAttachedHandle(string vhdxPath)
+    {
+        var status = GetAttachStatus(vhdxPath);
+        if (status.State == VirtualDiskAttachQueryState.QueryFailed)
+        {
+            throw new InvalidOperationException(
+                $"Cannot determine attach state for '{vhdxPath}': {status.Diagnostic ?? $"Win32 error {status.Win32ErrorCode}"}");
+        }
+
+        if (status.IsConfirmedDetached || string.IsNullOrEmpty(status.PhysicalPath))
+        {
+            return null;
+        }
+
+        return new FallbackVerifiedVirtualDiskHandle(this, vhdxPath, status.PhysicalPath);
     }
 
     VirtualDiskCompactResult Compact(string vhdxPath, bool zeroScan = true);

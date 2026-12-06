@@ -154,6 +154,111 @@ public sealed class VirtualDiskService : IVirtualDiskService
         Win32ExceptionHelper.ThrowIfFailed(err, nameof(VirtDiskNative.DetachVirtualDisk), fullPath);
     }
 
+    public IVerifiedVirtualDiskHandle? OpenVerifiedAttachedHandle(string vhdxPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
+        var fullPath = Path.GetFullPath(vhdxPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"Virtual disk file not found: '{fullPath}'.", fullPath);
+        }
+
+        var handle = OpenVirtualDiskHandle(
+            fullPath,
+            VirtDiskNative.VirtualDiskAccessMask.Detach | VirtDiskNative.VirtualDiskAccessMask.GetInfo,
+            getInfoOnly: false,
+            readOnly: false);
+
+        try
+        {
+            var status = QueryAttachStatusFromHandle(handle, fullPath);
+            if (status.IsConfirmedDetached)
+            {
+                handle.Dispose();
+                return null;
+            }
+            if (status.State == VirtualDiskAttachQueryState.QueryFailed || string.IsNullOrEmpty(status.PhysicalPath))
+            {
+                handle.Dispose();
+                throw new InvalidOperationException(
+                    $"Cannot determine attach state for '{fullPath}': {status.Diagnostic ?? $"Win32 error {status.Win32ErrorCode}"}");
+            }
+
+            var vdiskId = TryQueryGuid(handle, VirtDiskNative.GetVirtualDiskInfoVersion.VirtualDiskId) ?? Guid.Empty;
+            var identifier = TryQueryGuid(handle, VirtDiskNative.GetVirtualDiskInfoVersion.Identifier) ?? Guid.Empty;
+            return new NativeVerifiedVirtualDiskHandle(fullPath, status.PhysicalPath, vdiskId, identifier, handle);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class NativeVerifiedVirtualDiskHandle : IVerifiedVirtualDiskHandle
+    {
+        private readonly SafeFileHandle _handle;
+        private bool _disposed;
+
+        public NativeVerifiedVirtualDiskHandle(
+            string vhdxPath,
+            string physicalPath,
+            Guid virtualDiskId,
+            Guid identifier,
+            SafeFileHandle handle)
+        {
+            VhdxPath = vhdxPath;
+            PhysicalPath = physicalPath;
+            VirtualDiskId = virtualDiskId;
+            Identifier = identifier;
+            _handle = handle;
+        }
+
+        public string VhdxPath { get; }
+        public string PhysicalPath { get; }
+        public Guid VirtualDiskId { get; }
+        public Guid Identifier { get; }
+
+        public void Detach()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            // SR-17: Confirm the pinned handle STILL maps to the verified physical disk before detaching
+            // directly on the SAME kernel virtual disk handle!
+            var current = QueryAttachStatusFromHandle(_handle, VhdxPath);
+            if (current.State == VirtualDiskAttachQueryState.QueryFailed)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to detach '{VhdxPath}': failed to re-verify pinned virtual disk handle ({current.Diagnostic ?? $"Win32 error {current.Win32ErrorCode}"}).");
+            }
+            if (current.IsConfirmedDetached)
+            {
+                return;
+            }
+            if (!string.Equals(current.PhysicalPath, PhysicalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to detach '{VhdxPath}': pinned virtual disk physical path drifted from '{PhysicalPath}' to '{current.PhysicalPath}'.");
+            }
+
+            var err = VirtDiskNative.DetachVirtualDisk(_handle, VirtDiskNative.DetachVirtualDiskFlag.None, 0);
+            Win32ExceptionHelper.ThrowIfFailed(err, nameof(VirtDiskNative.DetachVirtualDisk), VhdxPath);
+        }
+
+        public VirtualDiskAttachStatus GetAttachStatus()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return QueryAttachStatusFromHandle(_handle, VhdxPath);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _handle.Dispose();
+        }
+    }
+
     public string? TryGetPhysicalPath(string vhdxPath)
     {
         var status = GetAttachStatus(vhdxPath);
@@ -181,34 +286,7 @@ public sealed class VirtualDiskService : IVirtualDiskService
                 getInfoOnly: false,
                 readOnly: true);
 
-            var buffer = new char[512];
-            uint byteLen = (uint)(buffer.Length * sizeof(char));
-            var err = VirtDiskNative.GetVirtualDiskPhysicalPath(handle, ref byteLen, buffer);
-            if (err == Win32ExceptionHelper.ErrorSuccess)
-            {
-                return new VirtualDiskAttachStatus(
-                    VirtualDiskAttachQueryState.Attached,
-                    ExtractNullTerminatedString(buffer));
-            }
-
-            // Known Windows VirtDisk error codes that specifically mean "virtual disk is not attached"
-            const uint errorNotReady = 21;
-            const uint errorDevNotExist = 55;
-            const uint errorDeviceNotConnected = 1167;
-            if (err is errorNotReady or errorDevNotExist or errorDeviceNotConnected or Win32ExceptionHelper.ErrorFileNotFound)
-            {
-                return new VirtualDiskAttachStatus(
-                    VirtualDiskAttachQueryState.Detached,
-                    null,
-                    (int)err,
-                    null);
-            }
-
-            return new VirtualDiskAttachStatus(
-                VirtualDiskAttachQueryState.QueryFailed,
-                null,
-                (int)err,
-                $"GetVirtualDiskPhysicalPath failed with Win32 error {err} for '{fullPath}'.");
+            return QueryAttachStatusFromHandle(handle, fullPath);
         }
         catch (System.ComponentModel.Win32Exception wex)
         {
@@ -226,6 +304,38 @@ public sealed class VirtualDiskService : IVirtualDiskService
                 null,
                 $"Failed to query virtual disk attach status for '{fullPath}': {ex.Message}");
         }
+    }
+
+    private static VirtualDiskAttachStatus QueryAttachStatusFromHandle(SafeFileHandle handle, string fullPath)
+    {
+        var buffer = new char[512];
+        uint byteLen = (uint)(buffer.Length * sizeof(char));
+        var err = VirtDiskNative.GetVirtualDiskPhysicalPath(handle, ref byteLen, buffer);
+        if (err == Win32ExceptionHelper.ErrorSuccess)
+        {
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.Attached,
+                ExtractNullTerminatedString(buffer));
+        }
+
+        // Known Windows VirtDisk error codes that specifically mean "virtual disk is not attached"
+        const uint errorNotReady = 21;
+        const uint errorDevNotExist = 55;
+        const uint errorDeviceNotConnected = 1167;
+        if (err is errorNotReady or errorDevNotExist or errorDeviceNotConnected or Win32ExceptionHelper.ErrorFileNotFound)
+        {
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.Detached,
+                null,
+                (int)err,
+                null);
+        }
+
+        return new VirtualDiskAttachStatus(
+            VirtualDiskAttachQueryState.QueryFailed,
+            null,
+            (int)err,
+            $"GetVirtualDiskPhysicalPath failed with Win32 error {err} for '{fullPath}'.");
     }
 
     public VirtualDiskCompactResult Compact(string vhdxPath, bool zeroScan = true)
