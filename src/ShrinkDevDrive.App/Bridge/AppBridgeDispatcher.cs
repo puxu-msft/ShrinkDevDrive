@@ -28,7 +28,16 @@ public sealed class AppBridgeDispatcher : IDisposable
         ".shrink-undo"
     };
 
-    private sealed record ActiveOperationTokens(CancellationTokenSource CancelCts, CancellationTokenSource PauseCts) : IDisposable
+    private static readonly HashSet<string> MutatingActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "compact",
+        "shrink",
+        "resume",
+        "detach",
+        "recoverapply"
+    };
+
+    private sealed record ActiveOperationTokens(string Action, CancellationTokenSource CancelCts, CancellationTokenSource PauseCts) : IDisposable
     {
         public void Dispose()
         {
@@ -80,7 +89,13 @@ public sealed class AppBridgeDispatcher : IDisposable
 
     public bool HasActiveOperations => !_activeOperations.IsEmpty;
 
+    public bool HasActiveMutatingOperations => _activeOperations.Values.Any(v => MutatingActions.Contains(v.Action));
+
     public static bool ShouldElevateInspect(bool attachReadOnly) => attachReadOnly;
+
+    public static bool ShouldElevateInspectLocks(bool useElevatedWorker) => useElevatedWorker;
+
+    public static bool ShouldElevateDetach() => true;
 
     public static bool ShouldElevateCompact(bool reTrimBeforeCompact, bool isCurrentlyAttached) =>
         reTrimBeforeCompact || isCurrentlyAttached;
@@ -213,7 +228,7 @@ public sealed class AppBridgeDispatcher : IDisposable
             return;
         }
 
-        using var tokens = new ActiveOperationTokens(new CancellationTokenSource(), new CancellationTokenSource());
+        using var tokens = new ActiveOperationTokens(request.Action, new CancellationTokenSource(), new CancellationTokenSource());
         _activeOperations[request.RequestId] = tokens;
 
         try
@@ -327,6 +342,59 @@ public sealed class AppBridgeDispatcher : IDisposable
                 return;
             }
 
+            case "inspectlocks":
+            {
+                var p = IpcFrameCodec.DeserializePayload<BridgeInspectLocksPayload>(request.Payload);
+                if (ShouldElevateInspectLocks(p.UseElevatedWorker))
+                {
+                    var outcome = await ExecuteViaWorkerAsync(
+                        request.RequestId,
+                        IpcCommand.InspectLocks,
+                        new IpcInspectLocksPayload(p.VhdxOrVolumePath, p.StagingDirectory),
+                        elevated: true,
+                        ct).ConfigureAwait(false);
+                    ForwardWorkerOutcome(request.RequestId, outcome);
+                    return;
+                }
+
+                var lockReport = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory), ct).ConfigureAwait(false);
+                PostSuccess(request.RequestId, lockReport);
+                return;
+            }
+
+            case "detach":
+            {
+                var p = IpcFrameCodec.DeserializePayload<BridgeDetachPayload>(request.Payload);
+                var outcome = await ExecuteViaWorkerAsync(
+                    request.RequestId,
+                    IpcCommand.Detach,
+                    new IpcDetachPayload(p.VhdxPath, p.ForceDismount, p.TerminateUserProcesses, p.ProcessIdsToTerminate),
+                    elevated: ShouldElevateDetach(),
+                    ct).ConfigureAwait(false);
+                ForwardWorkerOutcome(request.RequestId, outcome);
+                return;
+            }
+
+            case "terminateprocess":
+            {
+                var p = IpcFrameCodec.DeserializePayload<BridgeTerminateProcessPayload>(request.Payload);
+                if (p.UseElevatedWorker)
+                {
+                    var outcome = await ExecuteViaWorkerAsync(
+                        request.RequestId,
+                        IpcCommand.TerminateProcess,
+                        new IpcTerminateProcessPayload(p.ProcessId),
+                        elevated: true,
+                        ct).ConfigureAwait(false);
+                    ForwardWorkerOutcome(request.RequestId, outcome);
+                    return;
+                }
+
+                var termOutcome = await Task.Run(() => ProcessSafetyGuard.TryTerminateUserProcess(p.ProcessId), ct).ConfigureAwait(false);
+                PostSuccess(request.RequestId, termOutcome);
+                return;
+            }
+
             case "plancompact":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeCompactPayload>(request.Payload);
@@ -335,7 +403,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                     var outcome = await ExecuteViaWorkerAsync(
                         request.RequestId,
                         IpcCommand.PlanCompact,
-                        new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan),
+                        new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount),
                         elevated: true,
                         ct).ConfigureAwait(false);
                     ForwardWorkerOutcome(request.RequestId, outcome);
@@ -343,7 +411,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 }
 
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(
-                    new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan), ct), ct).ConfigureAwait(false);
+                    new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount), ct), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, plan);
                 return;
             }
@@ -367,7 +435,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                         AllowOnlineSource: p.AllowOnlineSource,
                         StagingDirectory: p.StagingDirectory,
                         ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
-                        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
+                        ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+                        ForceDismount: p.ForceDismount);
 
                     var outcome = await ExecuteViaWorkerAsync(
                         request.RequestId,
@@ -396,7 +465,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     AllowOnlineSource: p.AllowOnlineSource,
                     StagingDirectory: p.StagingDirectory,
                     ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
-                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks);
+                    ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+                    ForceDismount: p.ForceDismount);
 
                 var localPlan = await Task.Run(() => _orchestrator.PlanShrink(opts, ct), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, new { requestedSize = parsed, plan = localPlan });
@@ -412,7 +482,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,
                     IpcCommand.Compact,
-                    new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan),
+                    new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount),
                     elevated: needElevation,
                     ct).ConfigureAwait(false);
 
@@ -440,7 +510,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     StagingDirectory: p.StagingDirectory,
                     ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
                     ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
-                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel);
+                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
+                    ForceDismount: p.ForceDismount);
 
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,

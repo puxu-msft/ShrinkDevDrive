@@ -142,7 +142,7 @@ public sealed class CliApplicationTests : IDisposable
             Assert.True(doc.RootElement.GetProperty("requestedSize").GetProperty("isDecimalUnit").GetBoolean());
         }
 
-        // 3. Locked volume -> ExitCodes.VolumeLocked (4)
+        // 3. Locked volume -> ExitCodes.VolumeLocked (4), AND non-JSON dry-run expands occupying processes & paths!
         var lockOut = new StringWriter();
         var lockApp = new CliApplication(
             orchestrator: new StubCliOrchestrator(blockerCode: "VOLUME_IN_USE"),
@@ -151,6 +151,64 @@ public sealed class CliApplicationTests : IDisposable
             isInteractiveTerminal: false);
         var lockCode = await lockApp.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--dry-run", "--json"]);
         Assert.Equal(ExitCodes.VolumeLocked, lockCode);
+
+        var lockTextOut = new StringWriter();
+        var lockTextApp = new CliApplication(
+            orchestrator: new StubCliOrchestrator(blockerCode: "VOLUME_IN_USE"),
+            stdout: lockTextOut,
+            stderr: new StringWriter(),
+            isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.VolumeLocked, await lockTextApp.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--dry-run"]));
+        var lockText = lockTextOut.ToString();
+        Assert.Contains("pwsh", lockText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("4242", lockText);
+        Assert.Contains(@"E:\repos\deep\locked.log", lockText);
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public async Task Cli_Locks_DetachForce_AndForceDismountFlags_WorkWithJsonAndTextOutput()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "locks-detach.vhdx");
+        File.WriteAllText(vhdxPath, "DUMMY");
+        var stub = new StubCliOrchestrator(attachedWithLocks: true);
+
+        // 1. locks --json
+        var locksOut = new StringWriter();
+        var appLocks = new CliApplication(orchestrator: stub, stdout: locksOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appLocks.InvokeAsync(["locks", vhdxPath, "--json"]));
+        using (var doc = JsonDocument.Parse(locksOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("anyVolumeInUse").GetBoolean());
+            Assert.Equal(4242, doc.RootElement.GetProperty("occupyingProcesses")[0].GetProperty("processId").GetInt32());
+        }
+
+        // 2. detach without --force while locked -> VolumeLocked (4)
+        var gentleOut = new StringWriter();
+        var appGentle = new CliApplication(orchestrator: stub, stdout: gentleOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.VolumeLocked, await appGentle.InvokeAsync(["detach", vhdxPath, "--yes", "--json"]));
+
+        // 3. detach --force --yes --json -> succeeds and invokes DetachVhdx(ForceDismount: true)
+        var forceDetachOut = new StringWriter();
+        var appForceDetach = new CliApplication(orchestrator: stub, stdout: forceDetachOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appForceDetach.InvokeAsync(["detach", vhdxPath, "--force", "--yes", "--json"]));
+        Assert.True(stub.LastDetachOptions?.ForceDismount);
+        using (var doc = JsonDocument.Parse(forceDetachOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("detached").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("forceDismountUsed").GetBoolean());
+        }
+
+        // 4. shrink --force-dismount & compact --force-dismount forward ForceDismount=true
+        var dryShrinkOut = new StringWriter();
+        var appForceShrink = new CliApplication(orchestrator: stub, stdout: dryShrinkOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appForceShrink.InvokeAsync(["shrink", vhdxPath, "--size", "50GiB", "--force-dismount", "--dry-run", "--json"]));
+        Assert.True(stub.LastPlanShrinkOptions?.ForceDismount);
+
+        var dryCompactOut = new StringWriter();
+        var appForceCompact = new CliApplication(orchestrator: stub, stdout: dryCompactOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+        Assert.Equal(ExitCodes.Success, await appForceCompact.InvokeAsync(["compact", vhdxPath, "--force-dismount", "--dry-run", "--json"]));
+        Assert.True(stub.LastPlanCompactOptions?.ForceDismount);
     }
 
     [Fact]
@@ -293,28 +351,76 @@ public sealed class CliApplicationTests : IDisposable
         }
     }
 
-    private sealed class StubCliOrchestrator(string? blockerCode = null, bool throwPausedOnShrink = false) : IShrinkOrchestrator
+    private sealed class StubCliOrchestrator(string? blockerCode = null, bool throwPausedOnShrink = false, bool attachedWithLocks = false) : IShrinkOrchestrator
     {
         public ShrinkWorkflowOptions? LastShrinkOptions { get; private set; }
+        public ShrinkWorkflowOptions? LastPlanShrinkOptions { get; private set; }
+        public CompactWorkflowOptions? LastPlanCompactOptions { get; private set; }
+        public DetachWorkflowOptions? LastDetachOptions { get; private set; }
+
+        private static readonly OccupyingProcessInfo SampleOccupier = new(
+            ProcessId: 4242,
+            ProcessName: "pwsh",
+            DisplayName: "PowerShell",
+            ExecutablePath: @"C:\Program Files\PowerShell\7\pwsh.exe",
+            DetectionSource: "KernelHandleTable,PebCwd",
+            CommandLine: "pwsh.exe -NoLogo",
+            SessionId: 1,
+            IsSystemOrCritical: false,
+            HandleCount: 2,
+            OccupiedPaths: [@"E:\repos\deep\locked.log", @"E:\repos\deep"],
+            TotalMatchedHandles: 2,
+            HandleKinds: [VolumeHandleKind.CurrentWorkingDirectory, VolumeHandleKind.OpenFile]);
+
         public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false) =>
             new(
                 new VirtualDiskInfo(vhdxPath, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic,
                     100UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024,
                     32 * 1024 * 1024, 512, 4096, Guid.NewGuid(), Guid.NewGuid(), true, false, 0, null),
-                false, null, null, Array.Empty<VolumeInfo>(), null);
+                attachedWithLocks, attachedWithLocks ? @"\\.\PhysicalDrive9" : null, null, Array.Empty<VolumeInfo>(), null);
 
-        public CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) =>
-            new(options.VhdxPath, Inspect(options.VhdxPath), options.ReTrimBeforeCompact, options.ZeroScan, false,
-                Array.Empty<OccupyingProcessInfo>(),
+        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null) =>
+            new(
+                vhdxOrVolumePath,
+                vhdxOrVolumePath,
+                attachedWithLocks,
+                attachedWithLocks ? @"\\.\PhysicalDrive9" : null,
+                true,
+                true,
+                [],
+                attachedWithLocks || blockerCode == "VOLUME_IN_USE" ? [SampleOccupier] : [],
+                [],
+                0,
+                [],
+                false,
+                attachedWithLocks || blockerCode == "VOLUME_IN_USE",
+                attachedWithLocks,
+                []);
+
+        public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default)
+        {
+            LastDetachOptions = options;
+            return new(options.VhdxPath, true, true, options.ForceDismount, [@"E:\"], [SampleOccupier], [], ["Detached in stub"]);
+        }
+
+        public CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default)
+        {
+            LastPlanCompactOptions = options;
+            return new(options.VhdxPath, Inspect(options.VhdxPath), options.ReTrimBeforeCompact, options.ZeroScan, false,
+                blockerCode == "VOLUME_IN_USE" ? [SampleOccupier] : Array.Empty<OccupyingProcessInfo>(),
                 blockerCode is null ? Array.Empty<PlanBlocker>() : [new PlanBlocker(blockerCode, "Blocked in stub")],
                 Array.Empty<PlanWarning>(),
-                ["Compact step"]);
+                ["Compact step"],
+                ForceDismountEnabled: options.ForceDismount);
+        }
 
         public CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) =>
             throw new NotImplementedException();
 
-        public ShrinkPlan PlanShrink(ShrinkWorkflowOptions options, CancellationToken cancellationToken = default) =>
-            new(
+        public ShrinkPlan PlanShrink(ShrinkWorkflowOptions options, CancellationToken cancellationToken = default)
+        {
+            LastPlanShrinkOptions = options;
+            return new(
                 options.VhdxPath,
                 Inspect(options.VhdxPath),
                 ShrinkStrategy.RebuildAndMigrate,
@@ -332,10 +438,13 @@ public sealed class CliApplicationTests : IDisposable
                 Path.GetDirectoryName(Path.GetFullPath(options.VhdxPath))!,
                 Path.GetDirectoryName(Path.GetFullPath(options.VhdxPath))!,
                 null,
-                Array.Empty<OccupyingProcessInfo>(),
+                blockerCode == "VOLUME_IN_USE" ? [SampleOccupier] : Array.Empty<OccupyingProcessInfo>(),
                 blockerCode is null ? Array.Empty<PlanBlocker>() : [new PlanBlocker(blockerCode, "Blocked in stub")],
                 Array.Empty<PlanWarning>(),
-                ["Rebuild step"]);
+                ["Rebuild step"],
+                ForceDismountEnabled: options.ForceDismount,
+                LockReport: blockerCode == "VOLUME_IN_USE" ? InspectLocks(options.VhdxPath) : null);
+        }
 
         public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default)
         {

@@ -1033,4 +1033,194 @@ describe('ShrinkDevDrive Web UI', () => {
     expect(await screen.findByText(/120 项校验 0 失败/)).toBeInTheDocument();
     expect(bridge.calls.some((c) => c.action === 'resume')).toBe(true);
   });
+
+  it('displays kernel handle paths, protects system processes, supports force-detach, and unlocks preflight via forceDismount', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let attached = true;
+    const baseInspect = await bridge.invoke<InspectEnvelope>('inspect');
+    bridge.on('inspect', async (): Promise<InspectEnvelope> => ({
+      ...baseInspect,
+      report: {
+        ...baseInspect.report,
+        wasAlreadyAttached: attached,
+        physicalDrivePath: attached ? '\\\\.\\PhysicalDrive4' : null,
+      },
+    }));
+
+    bridge.on('inspectLocks', async (payload) => {
+      const p = payload as { useElevatedWorker?: boolean } | undefined;
+      return {
+        inputPath: 'D:\\Dev\\DevDrive.vhdx',
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        isAttached: attached,
+        physicalDrivePath: attached ? '\\\\.\\PhysicalDrive4' : null,
+        isAdministrator: Boolean(p?.useElevatedWorker),
+        hasElevatedHandleScanPrivilege: Boolean(p?.useElevatedWorker),
+        volumes: [],
+        occupyingProcesses: attached
+          ? [
+              {
+                processId: 4242,
+                processName: 'pwsh',
+                displayName: 'PowerShell 7',
+                executablePath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+                detectionSource: 'KernelHandleTable,PebCwd',
+                isSystemOrCritical: false,
+                handleCount: 5,
+                totalMatchedHandles: 5,
+                handleKinds: ['currentWorkingDirectory', 'openFile'],
+                occupiedPaths: [
+                  'E:\\repos\\a\\b\\c\\file1.log',
+                  'E:\\repos\\a\\b\\c\\file2.log',
+                  'E:\\repos\\a\\b\\c\\file3.log',
+                  'E:\\repos\\a\\b\\c\\file4.log',
+                ],
+              },
+              {
+                processId: 888,
+                processName: 'SearchIndexer',
+                displayName: 'Windows Search',
+                executablePath: 'C:\\Windows\\System32\\SearchIndexer.exe',
+                detectionSource: 'KernelHandleTable',
+                isSystemOrCritical: true,
+                handleCount: 2,
+                totalMatchedHandles: 2,
+                handleKinds: ['openDirectory'],
+                occupiedPaths: ['E:\\repos'],
+                serviceNames: ['WSearch (Windows Search)'],
+              },
+            ]
+          : [],
+        reasons: [],
+        uninspectableProcessCount: p?.useElevatedWorker ? 2 : 15,
+        uninspectableProcesses: [],
+        requiresElevationForFullHandleScan: !p?.useElevatedWorker,
+        anyVolumeInUse: attached,
+        canForceDismount: attached,
+        forceDismountSafetyBlockers: [],
+      };
+    });
+
+    bridge.on('terminateProcess', async (payload) => {
+      const p = payload as { processId: number };
+      return {
+        processId: p.processId,
+        processName: 'pwsh',
+        terminated: true,
+        statusMessage: `Terminated user process 'pwsh' (PID ${p.processId}).`,
+      };
+    });
+
+    bridge.on('detach', async () => {
+      attached = false;
+      return {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        wasAttached: true,
+        detached: true,
+        forceDismountUsed: true,
+        dismountedVolumes: ['E:\\'],
+        disconnectedProcesses: [],
+        terminatedProcesses: [],
+        notes: ['Detached cleanly'],
+      };
+    });
+
+    bridge.on('planShrink', async (payload): Promise<PlanShrinkEnvelope> => {
+      const p = payload as { forceDismount?: boolean } | undefined;
+      const force = Boolean(p?.forceDismount);
+      return {
+        requestedSize: { bytes: 60 * GIB, originalInput: '60GiB', unit: 'GiB', isDecimalUnit: false },
+        plan: {
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          inspection: baseInspect.report,
+          recommendedStrategy: 'reFsInPlace',
+          selectedStrategy: 'reFsInPlace',
+          currentVirtualSizeBytes: 120 * GIB,
+          currentHostFileSizeBytes: 60 * GIB,
+          targetVirtualSizeBytes: 60 * GIB,
+          sourceUsedBytes: 30 * GIB,
+          estimatedMinimumSafeVirtualSizeBytes: 50 * GIB,
+          isDevDrive: true,
+          devDriveFloorApplies: true,
+          requiresElevation: true,
+          keepBackup: false,
+          allowOnlineSource: false,
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          hostStorageCheck: null,
+          occupyingProcesses: [
+            {
+              processId: 4242,
+              processName: 'pwsh',
+              detectionSource: 'KernelHandleTable',
+              isSystemOrCritical: false,
+              totalMatchedHandles: 5,
+              handleKinds: ['currentWorkingDirectory', 'openFile'],
+              occupiedPaths: ['E:\\repos\\a\\b\\c\\file1.log'],
+            },
+          ],
+          blockers: force
+            ? []
+            : [{ code: 'VOLUME_IN_USE', message: 'Volume E:\\ is in use by pwsh (PID 4242).', remediation: 'Pass --force-dismount' }],
+          warnings: force
+            ? [{ code: 'FORCE_DISMOUNT_ENABLED', message: 'Force dismount enabled (--force-dismount).' }]
+            : [],
+          steps: ['Force-flush & dismount', 'Shrink in place'],
+          forceDismountEnabled: force,
+          canProceed: force,
+        },
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+
+    // 1. Top occupancy panel renders processes, handle badges, paths expansion, and system protection
+    expect(await screen.findByText(/pwsh \(PID 4242\)/)).toBeInTheDocument();
+    expect(screen.getByText(/SearchIndexer \(PID 888\)/)).toBeInTheDocument();
+    expect(screen.getByText('CWD')).toBeInTheDocument();
+    expect(screen.getByText('打开文件')).toBeInTheDocument();
+    expect(screen.getByText(/服务：WSearch/)).toBeInTheDocument();
+    expect(screen.getByText(/受保护进程/)).toBeInTheDocument();
+    expect(screen.getByText(/E:\\repos\\a\\b\\c\\file1\.log/)).toBeInTheDocument();
+
+    // Expand all 4 paths
+    await user.click(screen.getByRole('button', { name: /展开全部 4 条路径/ }));
+    expect(screen.getByText(/E:\\repos\\a\\b\\c\\file4\.log/)).toBeInTheDocument();
+
+    // 2. Only 1 kill button exists (for user process pwsh, NOT for critical SearchIndexer)
+    const killButtons = screen.getAllByRole('button', { name: /结束进程/ });
+    expect(killButtons).toHaveLength(1);
+    await user.click(killButtons[0]);
+    await user.click(screen.getByRole('button', { name: /确认结束/ }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.action === 'terminateProcess')).toBe(true));
+
+    // 3. Elevated scan button calls inspectLocks with useElevatedWorker: true
+    await user.click(screen.getByRole('button', { name: /^提权扫描完整句柄$/ }));
+    await waitFor(() =>
+      expect(
+        bridge.calls.some(
+          (c) => c.action === 'inspectLocks' && (c.payload as { useElevatedWorker?: boolean })?.useElevatedWorker === true,
+        ),
+      ).toBe(true),
+    );
+
+    // 4. Dry-Run VOLUME_IN_USE -> checking force-dismount auto-refreshes planShrink and unlocks execution!
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    expect(await screen.findByText(/存在 1 项硬阻塞/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /确认并开始收缩/ })).not.toBeInTheDocument();
+
+    const forceCheckboxes = screen.getAllByLabelText(/强制切断句柄并卸载卷以继续/);
+    await user.click(forceCheckboxes[forceCheckboxes.length - 1]);
+    expect(await screen.findByText(/FORCE_DISMOUNT_ENABLED/)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /确认并开始收缩/ })).toBeInTheDocument();
+
+    // 5. One-click force detach confirms & detaches VHDX
+    await user.click(screen.getByRole('button', { name: /强制切断句柄并卸载 VHDX/ }));
+    await user.click(screen.getByRole('button', { name: /确认强制卸载 VHDX/ }));
+    expect(await screen.findByText(/已完成刷盘并强制卸载 VHDX/)).toBeInTheDocument();
+    expect(bridge.calls.some((c) => c.action === 'detach')).toBe(true);
+  });
 });

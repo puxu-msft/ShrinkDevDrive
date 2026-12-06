@@ -47,9 +47,30 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         // 1. Elevation routing rules
         Assert.False(AppBridgeDispatcher.ShouldElevateInspect(attachReadOnly: false));
         Assert.True(AppBridgeDispatcher.ShouldElevateInspect(attachReadOnly: true));
+        Assert.False(AppBridgeDispatcher.ShouldElevateInspectLocks(useElevatedWorker: false));
+        Assert.True(AppBridgeDispatcher.ShouldElevateInspectLocks(useElevatedWorker: true));
+        Assert.True(AppBridgeDispatcher.ShouldElevateDetach());
         Assert.False(AppBridgeDispatcher.ShouldElevateCompact(reTrimBeforeCompact: false, isCurrentlyAttached: false));
         Assert.True(AppBridgeDispatcher.ShouldElevateCompact(reTrimBeforeCompact: true, isCurrentlyAttached: false));
         Assert.True(AppBridgeDispatcher.ShouldElevateCompact(reTrimBeforeCompact: false, isCurrentlyAttached: true));
+
+        // 1b. terminateProcess refuses protected system/self PIDs safely in-process
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("r-term-self", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(Environment.ProcessId))),
+            IpcFrameCodec.JsonOptions));
+        var termResp = Assert.Single(outbound, m => m.RequestId == "r-term-self");
+        Assert.True(termResp.Ok);
+        Assert.False(termResp.Data!.Value.GetProperty("terminated").GetBoolean());
+
+        // 1c. inspectLocks on detached temp VHDX returns structured report non-elevated
+        var detachedVhdx = Path.Combine(_tempDir, "bridge-locks.vhdx");
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(detachedVhdx, 64UL * 1024 * 1024, Dynamic: true));
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("r-locks", "inspectLocks", IpcFrameCodec.SerializePayloadToElement(new BridgeInspectLocksPayload(detachedVhdx, UseElevatedWorker: false))),
+            IpcFrameCodec.JsonOptions));
+        var locksResp = Assert.Single(outbound, m => m.RequestId == "r-locks");
+        Assert.True(locksResp.Ok, locksResp.ErrorMessage);
+        Assert.False(locksResp.Data!.Value.GetProperty("isAttached").GetBoolean());
 
         // 2. Native picker + theme actions
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest("r1", "pickVhdxFile"), IpcFrameCodec.JsonOptions));

@@ -414,13 +414,40 @@ public sealed partial class VolumeService : IVolumeService
         return result.StdOut.Trim();
     }
 
-    public void FlushAndDismountVolume(string volumeGuidPath)
+    public void FlushAndDismountVolume(string volumeGuidPath) =>
+        FlushAndDismountVolume(volumeGuidPath, forceDismount: false);
+
+    public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(volumeGuidPath);
         var devicePath = volumeGuidPath.TrimEnd('\\');
         if (devicePath.Length == 2 && devicePath[1] == ':')
         {
             devicePath = @"\\.\" + devicePath;
+        }
+
+        if (forceDismount)
+        {
+            var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
+            var mountPaths = volInfo?.MountPaths ?? GetVolumeMountPaths(
+                volumeGuidPath.EndsWith('\\') ? volumeGuidPath : volumeGuidPath + "\\");
+            var ntDevice = volInfo is not null ? VolumeLockInspector.TryResolveNtDevicePath(volInfo) : null;
+            var (canForce, blockers, _) = VolumeLockInspector.EvaluateForceDismountSafety(
+                volumeGuidPath: volInfo?.VolumeGuidPath ?? volumeGuidPath,
+                mountPaths: mountPaths,
+                ntDevicePath: ntDevice,
+                systemRootPath: Environment.SystemDirectory,
+                currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
+                stagingDirectory: null,
+                activePagefilePaths: null,
+                nestedMountedVhdxPaths: null,
+                resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath);
+
+            if (!canForce)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to force-dismount protected volume '{volumeGuidPath}': {string.Join("; ", blockers)}");
+            }
         }
 
         using var handle = Kernel32Native.CreateFileW(
@@ -442,10 +469,13 @@ public sealed partial class VolumeService : IVolumeService
             Win32ExceptionHelper.ThrowLastWin32Error(nameof(Kernel32Native.FlushFileBuffers), devicePath);
         }
 
-        // Attempt clean lock + dismount (retrying briefly for transient Defender/OS filter handles)
+        // Attempt clean lock (retrying briefly for transient Defender/OS filter handles)
         // so ReFS / Dev Drive commits its final checkpoint before DetachVirtualDisk tears down the disk.
-        ReadOnlySpan<int> backoffMs = [200, 400, 600, 1000];
+        ReadOnlySpan<int> backoffMs = forceDismount
+            ? [100, 200]
+            : [200, 400, 600, 1000];
         var locked = false;
+        var lastLockErr = 0;
         for (var attempt = 0; attempt <= backoffMs.Length; attempt++)
         {
             if (Kernel32Native.DeviceIoControl(
@@ -462,21 +492,66 @@ public sealed partial class VolumeService : IVolumeService
                 break;
             }
 
+            lastLockErr = Marshal.GetLastWin32Error();
             if (attempt < backoffMs.Length)
             {
                 Thread.Sleep(backoffMs[attempt]);
             }
         }
 
-        _ = Kernel32Native.DeviceIoControl(
-            handle,
-            Kernel32Native.FsctlDismountVolume,
-            nint.Zero,
-            0,
-            nint.Zero,
-            0,
-            out _,
-            nint.Zero);
+        if (!locked && !forceDismount)
+        {
+            var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
+            if (volInfo is not null)
+            {
+                var inspector = new VolumeLockInspector();
+                var occ = inspector.InspectVolumeOccupancy(volInfo);
+                var procSummary = occ.OccupyingProcesses.Count > 0
+                    ? string.Join(", ", occ.OccupyingProcesses.Take(5).Select(p => $"{p.ProcessName} (PID {p.ProcessId})"))
+                    : $"Win32 error {lastLockErr}";
+                throw new VolumeInUseException(
+                    $"Cannot cleanly lock volume '{volInfo.PrimaryDriveLetter ?? volumeGuidPath}' (FSCTL_LOCK_VOLUME denied: {procSummary}). Close occupying processes or enable ForceDismount.",
+                    occ.OccupyingProcesses,
+                    volumeReports: [occ]);
+            }
+
+            throw new VolumeInUseException(
+                $"Cannot cleanly lock volume '{volumeGuidPath}' (FSCTL_LOCK_VOLUME failed with Win32 error {lastLockErr}). Close occupying processes or enable ForceDismount.",
+                Array.Empty<OccupyingProcessInfo>());
+        }
+
+        if (!Kernel32Native.DeviceIoControl(
+                handle,
+                Kernel32Native.FsctlDismountVolume,
+                nint.Zero,
+                0,
+                nint.Zero,
+                0,
+                out _,
+                nint.Zero))
+        {
+            if (locked)
+            {
+                _ = Kernel32Native.DeviceIoControl(handle, Kernel32Native.FsctlUnlockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero);
+            }
+            Win32ExceptionHelper.ThrowLastWin32Error("FSCTL_DISMOUNT_VOLUME", devicePath);
+        }
+
+        if (forceDismount)
+        {
+            // Critical timing guard: take the volume offline BEFORE closing the volume handle so no
+            // process can immediately touch the drive letter and trigger an auto-remount prior to DetachVirtualDisk.
+            _ = Kernel32Native.DeviceIoControl(
+                handle,
+                Kernel32Native.IoctlVolumeOffline,
+                nint.Zero,
+                0,
+                nint.Zero,
+                0,
+                out _,
+                nint.Zero);
+            return;
+        }
 
         if (locked)
         {
@@ -489,6 +564,55 @@ public sealed partial class VolumeService : IVolumeService
                 0,
                 out _,
                 nint.Zero);
+        }
+    }
+
+    public void EnsureDiskVolumesOnline(uint diskNumber)
+    {
+        var volumeNameBuf = new char[260];
+        var findHandle = Kernel32Native.FindFirstVolumeW(volumeNameBuf, (uint)volumeNameBuf.Length);
+        if (findHandle == new nint(-1))
+        {
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                var volumeGuidPath = ExtractNullTerminated(volumeNameBuf);
+                var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
+                if (extent is { } ext && ext.DiskNumber == diskNumber)
+                {
+                    var devicePath = volumeGuidPath.TrimEnd('\\');
+                    using var handle = Kernel32Native.CreateFileW(
+                        devicePath,
+                        Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+                        Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+                        nint.Zero,
+                        Kernel32Native.OpenExisting,
+                        0,
+                        nint.Zero);
+
+                    if (!handle.IsInvalid)
+                    {
+                        _ = Kernel32Native.DeviceIoControl(
+                            handle,
+                            Kernel32Native.IoctlVolumeOnline,
+                            nint.Zero,
+                            0,
+                            nint.Zero,
+                            0,
+                            out _,
+                            nint.Zero);
+                    }
+                }
+            }
+            while (Kernel32Native.FindNextVolumeW(findHandle, volumeNameBuf, (uint)volumeNameBuf.Length));
+        }
+        finally
+        {
+            Kernel32Native.FindVolumeClose(findHandle);
         }
     }
 

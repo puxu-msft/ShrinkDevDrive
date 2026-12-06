@@ -1,6 +1,10 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ShrinkDevDrive.Cli;
+using ShrinkDevDrive.Core.InPlace.Gpt;
+using ShrinkDevDrive.Core.InPlace.ReFs;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
@@ -476,6 +480,242 @@ public sealed class ElevatedVhdxE2ETests
         VhdxTestSandbox.AssertDeveloperPayloadIntact(folderMount, expectedPayload);
     }
 
+    [ElevatedFact]
+    public void MountedReFsVhdx_DeepFileHandleAndChildCwd_IdentifiedPreciselyByCliLocks()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-DeepLocks");
+        var vhdxPath = sandbox.GetVhdxPath("refs-deep-locks.vhdx");
+        var folderMount = sandbox.CreateFolderMountPoint("deep-lock-mnt");
+
+        sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 4UL * 1024 * 1024 * 1024,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: "DeepLocksE2E",
+            leaveAttached: true,
+            folderMountPoint: folderMount);
+
+        // Depth 5 directory + file (far beyond legacy 2-level / 64-file Restart Manager sampling).
+        var deepDir = Path.Combine(folderMount, "lvl1", "lvl2", "lvl3", "lvl4", "lvl5");
+        Directory.CreateDirectory(deepDir);
+        var deepFile = Path.Combine(deepDir, "deep-payload.dat");
+        File.WriteAllText(deepFile, "deep-refs-lock-target");
+
+        using var holder = StartExternalHandleHolderProcess(deepDir, deepFile);
+        try
+        {
+            var locksProc = VhdxTestSandbox.RunCompiledCliProcess("locks", vhdxPath, "--json");
+            Assert.True(locksProc.ExitCode == ExitCodes.Success,
+                $"Expected locks exit code 0, got {locksProc.ExitCode}. StdOut: {locksProc.StdOut} StdErr: {locksProc.StdErr}");
+
+            using var doc = JsonDocument.Parse(locksProc.StdOut);
+            var root = doc.RootElement;
+            Assert.True(root.GetProperty("isAttached").GetBoolean());
+            Assert.True(root.GetProperty("anyVolumeInUse").GetBoolean());
+            Assert.True(root.GetProperty("canForceDismount").GetBoolean());
+
+            var procs = root.GetProperty("occupyingProcesses").EnumerateArray().ToList();
+            var match = procs.FirstOrDefault(p => p.GetProperty("processId").GetInt32() == holder.Id);
+            Assert.True(match.ValueKind == JsonValueKind.Object,
+                $"Expected child PID {holder.Id} in locks JSON output. Raw:\n{locksProc.StdOut}");
+
+            var kinds = match.GetProperty("handleKinds").EnumerateArray().Select(k => k.GetString()).ToList();
+            Assert.Contains("currentWorkingDirectory", kinds, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("openFile", kinds, StringComparer.OrdinalIgnoreCase);
+
+            var paths = match.GetProperty("occupiedPaths").EnumerateArray().Select(p => p.GetString() ?? string.Empty).ToList();
+            Assert.Contains(paths, p => p.EndsWith("deep-payload.dat", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(paths, p => p.TrimEnd('\\').EndsWith(@"lvl1\lvl2\lvl3\lvl4\lvl5", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            StopExternalHandleHolderProcess(holder);
+        }
+    }
+
+    [ElevatedFact]
+    public void MountedReFsVhdx_WithActiveHandles_ForceDismountShrinkAndForceDetach_PreserveDataAndZeroMismatch()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-ForceDismount");
+        var vhdxPath = sandbox.GetVhdxPath("refs-force-dismount.vhdx");
+        var folderMount = sandbox.CreateFolderMountPoint("force-mnt");
+
+        sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 4UL * 1024 * 1024 * 1024,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: "ForceDismountE2E",
+            leaveAttached: true,
+            folderMountPoint: folderMount);
+
+        var expectedPayload = VhdxTestSandbox.PopulateDeveloperPayload(folderMount, junctionTargetBase: folderMount);
+
+        var deepDir = Path.Combine(folderMount, "d1", "d2", "d3", "d4");
+        Directory.CreateDirectory(deepDir);
+        var heldFile = Path.Combine(deepDir, "held-open.bin");
+        VhdxTestSandbox.WritePatternFile(heldFile, 16 * 1024 * 1024);
+        var heldExpectedHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(heldFile)));
+
+        // Step 1 & 2: External child holds BOTH CWD and open file handle on the mounted ReFS VHDX
+        using (var holder1 = StartExternalHandleHolderProcess(deepDir, heldFile))
+        {
+            try
+            {
+                // 1a. Without --force-dismount: MUST block with ExitCode 4 and pinpoint child PID + deep path!
+                var blockedProc = VhdxTestSandbox.RunCompiledCliProcess("shrink", vhdxPath, "--size", "2GiB", "--yes", "--json");
+                Assert.Equal(ExitCodes.VolumeLocked, blockedProc.ExitCode);
+                using (var doc = JsonDocument.Parse(blockedProc.StdOut))
+                {
+                    var plan = doc.RootElement.GetProperty("plan");
+                    Assert.False(plan.GetProperty("canProceed").GetBoolean());
+                    var procs = plan.GetProperty("occupyingProcesses").EnumerateArray().ToList();
+                    var childJson = procs.FirstOrDefault(p => p.GetProperty("processId").GetInt32() == holder1.Id);
+                    Assert.True(childJson.ValueKind == JsonValueKind.Object,
+                        $"Expected child PID {holder1.Id} in blocked plan JSON. Raw:\n{blockedProc.StdOut}");
+                    Assert.Contains(
+                        childJson.GetProperty("occupiedPaths").EnumerateArray().Select(e => e.GetString() ?? string.Empty),
+                        p => p.EndsWith("held-open.bin", StringComparison.OrdinalIgnoreCase));
+                }
+
+                // 1b. With --force-dismount: MUST flush -> FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE -> Detach -> ReFS in-place shrink -> remount!
+                var forcedProc = VhdxTestSandbox.RunCompiledCliProcess("shrink", vhdxPath, "--size", "2GiB", "--force-dismount", "--yes", "--json");
+                Assert.True(forcedProc.ExitCode == ExitCodes.Success,
+                    $"Expected --force-dismount shrink exit code 0, got {forcedProc.ExitCode}. StdOut: {forcedProc.StdOut} StdErr: {forcedProc.StdErr}");
+
+                using (var doc = JsonDocument.Parse(forcedProc.StdOut))
+                {
+                    Assert.Equal("reFsInPlace", doc.RootElement.GetProperty("executedStrategy").GetString());
+                    Assert.Equal(2UL * 1024 * 1024 * 1024, doc.RootElement.GetProperty("virtualSizeAfterBytes").GetUInt64());
+                    var ip = doc.RootElement.GetProperty("inPlaceResult");
+                    Assert.Equal(0, ip.GetProperty("postShrinkChecksumsFailed").GetInt32());
+                    Assert.True(ip.GetProperty("mountVerificationPassed").GetBoolean());
+                    Assert.False(ip.GetProperty("rolledBack").GetBoolean());
+                }
+
+                // External child process itself was NOT killed — only its volume handles were invalidated cleanly.
+                Assert.False(holder1.HasExited);
+            }
+            finally
+            {
+                StopExternalHandleHolderProcess(holder1);
+            }
+        }
+
+        // Verify remounted 2 GiB ReFS volume has 100% intact data & restored folder mount point!
+        var afterShrinkInspect = new ShrinkOrchestrator(sandbox.VhdxService, sandbox.VolumeService).Inspect(vhdxPath);
+        Assert.True(afterShrinkInspect.WasAlreadyAttached);
+        Assert.Equal(2UL * 1024 * 1024 * 1024, afterShrinkInspect.DiskInfo.VirtualSizeBytes);
+        var remountedVol = Assert.Single(afterShrinkInspect.Volumes);
+        Assert.Equal("ReFS", remountedVol.FileSystem);
+        Assert.Equal("ForceDismountE2E", remountedVol.Label);
+        Assert.Contains(remountedVol.MountPaths, m => string.Equals(m.TrimEnd('\\'), folderMount.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+
+        VhdxTestSandbox.AssertDeveloperPayloadIntact(folderMount, expectedPayload);
+        Assert.Equal(heldExpectedHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(heldFile))));
+
+        // Step 3: Standalone `shrinkdevdrive detach <vhdx> --force --yes --json` while a second child holds handles
+        using (var holder2 = StartExternalHandleHolderProcess(deepDir, heldFile))
+        {
+            try
+            {
+                var detachProc = VhdxTestSandbox.RunCompiledCliProcess("detach", vhdxPath, "--force", "--yes", "--json");
+                Assert.True(detachProc.ExitCode == ExitCodes.Success,
+                    $"Expected detach --force exit code 0, got {detachProc.ExitCode}. StdOut: {detachProc.StdOut} StdErr: {detachProc.StdErr}");
+
+                using (var doc = JsonDocument.Parse(detachProc.StdOut))
+                {
+                    Assert.True(doc.RootElement.GetProperty("detached").GetBoolean());
+                    Assert.True(doc.RootElement.GetProperty("forceDismountUsed").GetBoolean());
+                    Assert.Contains(
+                        doc.RootElement.GetProperty("disconnectedProcesses").EnumerateArray(),
+                        p => p.GetProperty("processId").GetInt32() == holder2.Id);
+                }
+
+                Assert.True(string.IsNullOrEmpty(sandbox.VhdxService.TryGetPhysicalPath(vhdxPath)));
+            }
+            finally
+            {
+                StopExternalHandleHolderProcess(holder2);
+            }
+        }
+
+        // Offline ReFS 3.14 verification immediately after force-dismount + detach:
+        // confirms clean dismount & 0-mismatch Merkle checksums!
+        var probe = new ReFsInPlaceShrinker().TryProbeReadOnly(vhdxPath);
+        Assert.NotNull(probe);
+        Assert.True(probe!.IsCleanlyDismounted, "Expected ReFS volume to be cleanly dismounted after Flush + FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE + Detach.");
+        Assert.Equal(0, probe.ChecksumsFailed);
+
+        using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            var gpt = GptDiskParser.Parse(ro);
+            var part = gpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+            var snap = new ReFsVolumeReader(ro, part.StartingOffsetBytes(512), part.LengthBytes(512)).ReadSnapshot(true);
+            Assert.Equal(0, snap.TotalChecksumsFailed);
+            Assert.True(snap.ContainerTablesMatch);
+        }
+    }
+
+    private static Process StartExternalHandleHolderProcess(string workingDirectory, string filePathToHold)
+    {
+        var escapedFile = filePathToHold.Replace("'", "''");
+        var psScript = $"$fs = [System.IO.File]::Open('{escapedFile}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); Write-Output 'READY'; [Console]::In.ReadLine() | Out-Null; try {{ $fs.Dispose() }} catch {{ }}";
+
+        var proc = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -NonInteractive -Command \"{psScript}\"",
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardInput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }
+        };
+
+        proc.Start();
+        var readyTask = proc.StandardOutput.ReadLineAsync();
+        if (!readyTask.Wait(TimeSpan.FromSeconds(15)) || readyTask.Result?.Trim() != "READY")
+        {
+            StopExternalHandleHolderProcess(proc);
+            throw new InvalidOperationException("Failed to start external handle-holder child process.");
+        }
+
+        return proc;
+    }
+
+    private static void StopExternalHandleHolderProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                try
+                {
+                    proc.StandardInput.WriteLine("EXIT");
+                    proc.StandardInput.Close();
+                }
+                catch
+                {
+                    // ignore
+                }
+
+                if (!proc.WaitForExit(2000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                }
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
     private sealed class FailOnceOnAddMountPointVolumeDecorator(IVolumeService inner) : IVolumeService
     {
         private bool _hasFailedOnce;
@@ -491,6 +731,8 @@ public sealed class ElevatedVhdxE2ETests
         public VolumeInfo InitializePartitionAndFormat(FormatDiskRequest request, CancellationToken cancellationToken = default) => inner.InitializePartitionAndFormat(request, cancellationToken);
         public string ReTrimVolume(string volumeGuidOrDrivePath, CancellationToken cancellationToken = default) => inner.ReTrimVolume(volumeGuidOrDrivePath, cancellationToken);
         public void FlushAndDismountVolume(string volumeGuidPath) => inner.FlushAndDismountVolume(volumeGuidPath);
+        public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) => inner.FlushAndDismountVolume(volumeGuidPath, forceDismount);
+        public void EnsureDiskVolumesOnline(uint diskNumber) => inner.EnsureDiskVolumesOnline(diskNumber);
         public PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default) => inner.GetPartitionSupportedSize(diskNumber, partitionNumber, cancellationToken);
         public void ResizePartition(uint diskNumber, uint partitionNumber, ulong newSizeBytes, CancellationToken cancellationToken = default) => inner.ResizePartition(diskNumber, partitionNumber, newSizeBytes, cancellationToken);
         public void TrustDevDrive(string volumePath, bool forceDismount = false, CancellationToken cancellationToken = default) => inner.TrustDevDrive(volumePath, forceDismount, cancellationToken);

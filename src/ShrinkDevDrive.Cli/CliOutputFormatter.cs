@@ -68,13 +68,138 @@ public sealed class CliOutputFormatter
         _stderr.WriteLine($"[ERROR] ({errorCode}) {message}");
         if (occupyingProcesses is { Count: > 0 })
         {
-            _stderr.WriteLine("Occupying processes:");
-            foreach (var p in occupyingProcesses)
+            WriteOccupyingProcessDetails(_stderr, occupyingProcesses);
+        }
+    }
+
+    public void WriteLockInspection(VhdxLockInspectionReport report, bool json)
+    {
+        if (json)
+        {
+            WriteJson(report);
+            return;
+        }
+
+        WriteSection("Volume Occupancy & Handle Diagnostics");
+        WriteRow("Input Target", report.InputPath);
+        if (!string.IsNullOrWhiteSpace(report.VhdxPath))
+        {
+            WriteRow("Backing VHDX", report.VhdxPath);
+        }
+        WriteRow("Attached", report.IsAttached ? $"Yes ({report.PhysicalDrivePath ?? "mounted"})" : "No (detached)");
+        WriteRow("Scan Privilege", report.IsAdministrator
+            ? (report.HasElevatedHandleScanPrivilege ? "Administrator + SeDebugPrivilege (full handle scan)" : "Administrator")
+            : "Standard User (non-elevated; system/elevated processes require Admin)");
+        WriteRow("Any Volume In Use", report.AnyVolumeInUse ? "Yes" : "No");
+        WriteRow("Can Force Dismount", report.IsAttached
+            ? (report.CanForceDismount ? "Yes (safety guardrails passed)" : $"No ({string.Join("; ", report.ForceDismountSafetyBlockers)})")
+            : "N/A (already detached)");
+
+        foreach (var vol in report.Volumes)
+        {
+            WriteSection($"Volume {vol.TargetPath}");
+            WriteRow("Volume GUID", vol.VolumeGuidPath ?? "(unknown)");
+            WriteRow("NT Device Path", vol.NtDevicePath ?? "(unresolved)");
+            if (vol.MountPaths is { Count: > 0 })
             {
-                var detail = !string.IsNullOrWhiteSpace(p.ExecutablePath) ? p.ExecutablePath : p.DisplayName ?? string.Empty;
-                _stderr.WriteLine($"  - PID {p.ProcessId,-7} {p.ProcessName,-22} [{p.DetectionSource}] {detail}");
+                WriteRow("Mount Paths", string.Join(", ", vol.MountPaths));
+            }
+            WriteRow("Lock Probe", $"{vol.LockProbeStatus} ({vol.DiagnosticMessage ?? "OK"})");
+        }
+
+        if (report.OccupyingProcesses.Count > 0)
+        {
+            _stdout.WriteLine($"\nOccupying Processes ({report.OccupyingProcesses.Count}):");
+            WriteOccupyingProcessDetails(_stdout, report.OccupyingProcesses);
+        }
+        else if (report.IsAttached)
+        {
+            _stdout.WriteLine("\nOccupying Processes: 0 detected at current privilege level.");
+        }
+
+        if (report.Reasons.Count > 0)
+        {
+            _stdout.WriteLine("\nSystem / Diagnostic Reasons:");
+            foreach (var r in report.Reasons)
+            {
+                _stdout.WriteLine($"  [{r.Severity.ToString().ToUpperInvariant()}:{r.Code}] {r.Title}");
+                _stdout.WriteLine($"    {r.Message}");
+                if (r.RelatedPaths is { Count: > 0 })
+                {
+                    foreach (var p in r.RelatedPaths.Take(5))
+                    {
+                        _stdout.WriteLine($"      - {p}");
+                    }
+                }
             }
         }
+
+        if (report.UninspectableProcessCount > 0)
+        {
+            _stdout.WriteLine($"\nUninspectable Processes ({report.UninspectableProcessCount} total):");
+            if (report.RequiresElevationForFullHandleScan)
+            {
+                _stdout.WriteLine("  Note: Re-run from an elevated Administrator terminal to inspect system/service/elevated process handles.");
+            }
+            foreach (var u in report.UninspectableProcesses.Take(10))
+            {
+                var svc = u.ServiceNames is { Count: > 0 } ? $" [Service: {string.Join(", ", u.ServiceNames.Take(2))}]" : string.Empty;
+                _stdout.WriteLine($"  - PID {u.ProcessId,-7} {u.ProcessName,-22} ({u.FileHandleCount,4} file handles){svc} | {u.Reason}");
+            }
+            if (report.UninspectableProcessCount > 10)
+            {
+                _stdout.WriteLine($"  ... and {report.UninspectableProcessCount - 10} more uninspectable process(es).");
+            }
+        }
+
+        if (report.IsAttached && !string.IsNullOrWhiteSpace(report.VhdxPath))
+        {
+            _stdout.WriteLine("\nRecommended Next Steps:");
+            if (report.OccupyingProcesses.Any(p => !p.IsSystemOrCritical))
+            {
+                _stdout.WriteLine(report.CanForceDismount
+                    ? "  - Close the user processes listed above, or:"
+                    : "  - Close the user processes listed above.");
+            }
+            if (report.CanForceDismount)
+            {
+                _stdout.WriteLine($"  - Force-dismount & detach VHDX : shrinkdevdrive detach \"{report.VhdxPath}\" --force");
+                _stdout.WriteLine($"  - Force-dismount & shrink      : shrinkdevdrive shrink \"{report.VhdxPath}\" --size <SIZE> --force-dismount");
+            }
+        }
+    }
+
+    public void WriteDetachResult(DetachWorkflowResult result, bool json)
+    {
+        if (json)
+        {
+            WriteJson(result);
+            return;
+        }
+
+        WriteSection("VHDX Detach Completed");
+        WriteRow("Target VHDX", result.VhdxPath);
+        WriteRow("Was Attached", result.WasAttached.ToString());
+        WriteRow("Detached", result.Detached.ToString());
+        WriteRow("Force Dismount Used", result.ForceDismountUsed.ToString());
+        if (result.DismountedVolumes.Count > 0)
+        {
+            WriteRow("Dismounted Volumes", string.Join(", ", result.DismountedVolumes));
+        }
+        if (result.TerminatedProcesses.Count > 0)
+        {
+            _stdout.WriteLine("\nProcess Termination Results:");
+            foreach (var t in result.TerminatedProcesses)
+            {
+                _stdout.WriteLine($"  - PID {t.ProcessId,-7} {t.ProcessName,-20} [{(t.Terminated ? "TERMINATED" : "SKIPPED/FAILED")}] {t.StatusMessage}");
+            }
+        }
+        if (result.DisconnectedProcesses.Count > 0)
+        {
+            _stdout.WriteLine($"\nProcesses Whose Open Handles Were Invalidated ({result.DisconnectedProcesses.Count}):");
+            WriteOccupyingProcessDetails(_stdout, result.DisconnectedProcesses);
+        }
+        WriteNotes(result.Notes);
     }
 
     public void WriteEnvCheck(EnvCheckPayload payload, bool json)
@@ -228,9 +353,10 @@ public sealed class CliOutputFormatter
         WriteRow("Current Host Size", ByteSizeParser.FormatBinary(plan.Inspection.DiskInfo.HostFileSizeBytes));
         WriteRow("ReTrim / Zero-Scan", $"{plan.ReTrimPlanned} / {plan.ZeroScanPlanned}");
         WriteRow("Requires Elevation", plan.RequiresElevation ? "Yes" : "No");
+        WriteRow("Force Dismount", plan.ForceDismountEnabled ? "Enabled (--force-dismount)" : "Disabled");
         WriteRow("Ready to Proceed", plan.CanProceed ? "Yes" : "No (blocked)");
 
-        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps);
+        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps, plan.OccupyingProcesses, plan.LockReport);
     }
 
     public void WriteCompactResult(CompactWorkflowResult result, bool json)
@@ -299,9 +425,10 @@ public sealed class CliOutputFormatter
             WriteRow("Staging Directory", $"{hs.StagingDirectory} ({(hs.IsCrossVolumeStaging ? "Cross-volume" : "Same-volume")})");
             WriteRow("Host Free (Target/Stage)", $"{ByteSizeParser.FormatBinary(hs.TargetDriveFreeBytes)} / {ByteSizeParser.FormatBinary(hs.StagingDriveFreeBytes)} ({needLabel}{ByteSizeParser.FormatBinary(hs.EstimatedRequiredStagingBytes)})");
         }
+        WriteRow("Force Dismount", plan.ForceDismountEnabled ? "Enabled (--force-dismount)" : "Disabled");
         WriteRow("Ready to Proceed", plan.CanProceed ? "Yes" : "No (blocked)");
 
-        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps);
+        WritePlanDiagnostics(plan.Blockers, plan.Warnings, plan.Steps, plan.OccupyingProcesses, plan.LockReport);
     }
 
     public void WriteShrinkResult(ShrinkWorkflowResult result, bool json)
@@ -551,7 +678,9 @@ public sealed class CliOutputFormatter
     private void WritePlanDiagnostics(
         IReadOnlyList<PlanBlocker> blockers,
         IReadOnlyList<PlanWarning> warnings,
-        IReadOnlyList<string> steps)
+        IReadOnlyList<string> steps,
+        IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null,
+        VhdxLockInspectionReport? lockReport = null)
     {
         if (blockers.Count > 0)
         {
@@ -562,6 +691,36 @@ public sealed class CliOutputFormatter
                 if (!string.IsNullOrWhiteSpace(b.Remediation))
                 {
                     _stdout.WriteLine($"    -> Action: {b.Remediation}");
+                }
+            }
+        }
+
+        var procs = lockReport?.OccupyingProcesses is { Count: > 0 }
+            ? lockReport.OccupyingProcesses
+            : occupyingProcesses;
+        if (procs is { Count: > 0 })
+        {
+            _stdout.WriteLine($"\nOccupying Processes & Open Handles ({procs.Count}):");
+            WriteOccupyingProcessDetails(_stdout, procs);
+        }
+
+        if (lockReport is not null)
+        {
+            if (lockReport.Reasons.Count > 0)
+            {
+                _stdout.WriteLine("\nOccupancy / Safety Reasons:");
+                foreach (var r in lockReport.Reasons)
+                {
+                    _stdout.WriteLine($"  [{r.Severity.ToString().ToUpperInvariant()}:{r.Code}] {r.Title}: {r.Message}");
+                }
+            }
+
+            if (lockReport.UninspectableProcessCount > 0 && (lockReport.AnyVolumeInUse || lockReport.RequiresElevationForFullHandleScan))
+            {
+                _stdout.WriteLine($"\nUninspectable Processes: {lockReport.UninspectableProcessCount} system/elevated process(es) could not be duplicated at current privilege level.");
+                if (lockReport.RequiresElevationForFullHandleScan)
+                {
+                    _stdout.WriteLine("  -> Re-run elevated or run 'shrinkdevdrive locks <vhdx>' as Administrator for full service/system handle scan.");
                 }
             }
         }
@@ -581,6 +740,64 @@ public sealed class CliOutputFormatter
             for (var i = 0; i < steps.Count; i++)
             {
                 _stdout.WriteLine($"  {i + 1}. {steps[i]}");
+            }
+        }
+    }
+
+    private static void WriteOccupyingProcessDetails(TextWriter writer, IReadOnlyList<OccupyingProcessInfo> processes)
+    {
+        foreach (var p in processes)
+        {
+            var tags = new List<string>();
+            if (p.HandleKinds is { Count: > 0 })
+            {
+                foreach (var k in p.HandleKinds)
+                {
+                    tags.Add(k switch
+                    {
+                        VolumeHandleKind.CurrentWorkingDirectory => "[CWD]",
+                        VolumeHandleKind.OpenFile => "[File]",
+                        VolumeHandleKind.OpenDirectory => "[Dir]",
+                        VolumeHandleKind.VolumeHandle => "[Volume]",
+                        VolumeHandleKind.Executable => "[Exe]",
+                        VolumeHandleKind.LoadedModule => "[Module]",
+                        _ => $"[{k}]"
+                    });
+                }
+            }
+            else
+            {
+                tags.Add($"[{p.DetectionSource}]");
+            }
+
+            if (p.ServiceNames is { Count: > 0 })
+            {
+                tags.Add($"[Service:{string.Join(",", p.ServiceNames.Take(2))}]");
+            }
+
+            var safetyTag = p.IsSystemOrCritical ? "Protected" : "Terminable";
+            var handleLabel = p.TotalMatchedHandles > 0 ? $"{p.TotalMatchedHandles} handle(s)" : "matched";
+            writer.WriteLine($"  - PID {p.ProcessId,-7} {p.ProcessName,-22} {string.Join(" ", tags)} | {handleLabel} | {safetyTag}");
+
+            if (!string.IsNullOrWhiteSpace(p.ExecutablePath))
+            {
+                writer.WriteLine($"      Exe  : {p.ExecutablePath}");
+            }
+            if (!string.IsNullOrWhiteSpace(p.CommandLine))
+            {
+                var cmdPreview = p.CommandLine.Length > 180 ? p.CommandLine[..180] + "..." : p.CommandLine;
+                writer.WriteLine($"      Cmd  : {cmdPreview}");
+            }
+            if (p.OccupiedPaths is { Count: > 0 })
+            {
+                foreach (var path in p.OccupiedPaths.Take(8))
+                {
+                    writer.WriteLine($"      Path : {path}");
+                }
+                if (p.OccupiedPaths.Count > 8)
+                {
+                    writer.WriteLine($"      ... (+{p.OccupiedPaths.Count - 8} more paths)");
+                }
             }
         }
     }

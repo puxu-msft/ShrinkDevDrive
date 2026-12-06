@@ -294,6 +294,70 @@ public sealed class ShrinkOrchestratorHardeningTests : IDisposable
         Assert.Single(lockedPlan.OccupyingProcesses);
     }
 
+    [Fact]
+    public void ForceDismount_UnblocksLockedPlanWithWarning_AndDetachVhdxEnforcesForceAndSafetyGuardrails()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "force-detach.vhdx");
+        var srcVolumeDir = Path.Combine(_tempDir, "fd-src");
+        var dstVolumeDir = Path.Combine(_tempDir, "fd-dst");
+        Directory.CreateDirectory(srcVolumeDir);
+        Directory.CreateDirectory(dstVolumeDir);
+        File.WriteAllText(vhdxPath, "ORIGINAL-DATA");
+
+        var events = new List<string>();
+        var fakeVhdx = new FakeVirtualDiskService(vhdxPath, initiallyAttached: true, events, virtualSize: 10UL * 1024 * 1024 * 1024);
+        var fakeVol = new FakeVolumeService(srcVolumeDir, dstVolumeDir, "ReFS", false, false, [@"Z:\"], null, events);
+        var fakeLock = new FakeVolumeLockInspector
+        {
+            LockedProcesses =
+            [
+                new OccupyingProcessInfo(
+                    4242, "node", "Node.js", @"Z:\repo\node.exe", "KernelHandleTable",
+                    OccupiedPaths: [@"Z:\repo\a\b\c\deep.log"],
+                    TotalMatchedHandles: 3,
+                    HandleKinds: [VolumeHandleKind.CurrentWorkingDirectory, VolumeHandleKind.OpenFile])
+            ],
+            CanForceDismount = true
+        };
+
+        var orchestrator = new ShrinkOrchestrator(
+            vhdx: fakeVhdx,
+            volume: fakeVol,
+            lockInspector: fakeLock,
+            freeSpaceProvider: _ => 100UL * 1024 * 1024 * 1024,
+            isAdministratorProvider: () => true);
+
+        // 1. ForceDismount=true converts VOLUME_IN_USE blocker to FORCE_DISMOUNT_ENABLED warning
+        var forcedPlan = orchestrator.PlanShrink(new ShrinkWorkflowOptions(vhdxPath, 4UL * 1024 * 1024 * 1024, ForceDismount: true));
+        Assert.True(forcedPlan.CanProceed);
+        Assert.True(forcedPlan.ForceDismountEnabled);
+        Assert.Contains(forcedPlan.Warnings, w => w.Code == "FORCE_DISMOUNT_ENABLED");
+        Assert.NotNull(forcedPlan.LockReport);
+
+        // 2. Gentle detach throws VolumeInUseException with occupying processes
+        var ex = Assert.Throws<VolumeInUseException>(() => orchestrator.DetachVhdx(new DetachWorkflowOptions(vhdxPath, ForceDismount: false)));
+        Assert.Single(ex.OccupyingProcesses);
+
+        // 3. Force detach invokes FlushAndDismountVolume(forceDismount: true) and detaches VHDX
+        var detachRes = orchestrator.DetachVhdx(new DetachWorkflowOptions(vhdxPath, ForceDismount: true));
+        Assert.True(detachRes.WasAttached);
+        Assert.True(detachRes.Detached);
+        Assert.True(detachRes.ForceDismountUsed);
+        Assert.Single(detachRes.DisconnectedProcesses);
+        Assert.False(fakeVhdx.IsAttached(vhdxPath));
+        Assert.Contains(events, e => e.StartsWith("ForceFlushAndDismount:", StringComparison.Ordinal));
+        Assert.Contains("Detach:force-detach.vhdx", events);
+
+        // 4. Safety blocker prevents ForceDismount on protected volumes
+        fakeVhdx.Attach(vhdxPath);
+        fakeLock.CanForceDismount = false;
+        fakeLock.SafetyBlockers = ["目标卷是 Windows 系统/启动卷"];
+        var unsafePlan = orchestrator.PlanShrink(new ShrinkWorkflowOptions(vhdxPath, 4UL * 1024 * 1024 * 1024, ForceDismount: true));
+        Assert.False(unsafePlan.CanProceed);
+        Assert.Contains(unsafePlan.Blockers, b => b.Code == "FORCE_DISMOUNT_UNSAFE");
+        Assert.Throws<InvalidOperationException>(() => orchestrator.DetachVhdx(new DetachWorkflowOptions(vhdxPath, ForceDismount: true)));
+    }
+
     private sealed class FakeVirtualDiskService : IVirtualDiskService
     {
         private readonly Dictionary<string, (ulong VirtualSize, Guid Id)> _disks = new(StringComparer.OrdinalIgnoreCase);
@@ -505,6 +569,9 @@ public sealed class ShrinkOrchestratorHardeningTests : IDisposable
         public void FlushAndDismountVolume(string volumeGuidPath) =>
             _events.Add($"FlushAndDismount:{volumeGuidPath}");
 
+        public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) =>
+            _events.Add(forceDismount ? $"ForceFlushAndDismount:{volumeGuidPath}" : $"FlushAndDismount:{volumeGuidPath}");
+
         public PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default) =>
             new(10UL * 1024 * 1024 * 1024, 80UL * 1024 * 1024 * 1024);
 
@@ -531,12 +598,30 @@ public sealed class ShrinkOrchestratorHardeningTests : IDisposable
     private sealed class FakeVolumeLockInspector : IVolumeLockInspector
     {
         public IReadOnlyList<OccupyingProcessInfo> LockedProcesses { get; set; } = Array.Empty<OccupyingProcessInfo>();
+        public bool CanForceDismount { get; set; } = true;
+        public IReadOnlyList<string> SafetyBlockers { get; set; } = Array.Empty<string>();
 
         public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume)
         {
             return LockedProcesses.Count > 0
-                ? new VolumeOccupancyReport(volume.PrimaryDriveLetter ?? volume.VolumeGuidPath, VolumeLockProbeStatus.InUse, LockedProcesses, "Locked in test")
-                : new VolumeOccupancyReport(volume.PrimaryDriveLetter ?? volume.VolumeGuidPath, VolumeLockProbeStatus.Free, Array.Empty<OccupyingProcessInfo>(), null);
+                ? new VolumeOccupancyReport(
+                    volume.PrimaryDriveLetter ?? volume.VolumeGuidPath,
+                    VolumeLockProbeStatus.InUse,
+                    LockedProcesses,
+                    "Locked in test",
+                    VolumeGuidPath: volume.VolumeGuidPath,
+                    MountPaths: volume.MountPaths,
+                    CanForceDismount: CanForceDismount,
+                    ForceDismountSafetyBlockers: SafetyBlockers)
+                : new VolumeOccupancyReport(
+                    volume.PrimaryDriveLetter ?? volume.VolumeGuidPath,
+                    VolumeLockProbeStatus.Free,
+                    Array.Empty<OccupyingProcessInfo>(),
+                    null,
+                    VolumeGuidPath: volume.VolumeGuidPath,
+                    MountPaths: volume.MountPaths,
+                    CanForceDismount: CanForceDismount,
+                    ForceDismountSafetyBlockers: SafetyBlockers);
         }
 
         public IReadOnlyList<OccupyingProcessInfo> GetFileLockingProcesses(IReadOnlyList<string> filePaths) => LockedProcesses;

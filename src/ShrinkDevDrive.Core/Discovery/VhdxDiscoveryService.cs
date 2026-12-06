@@ -292,7 +292,7 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
         return results;
     }
 
-    private static IReadOnlyList<MountedVirtualDiskRecord> QueryMountedFileBackedVirtualDisks(CancellationToken cancellationToken)
+    internal static IReadOnlyList<MountedVirtualDiskRecord> QueryMountedFileBackedVirtualDisks(CancellationToken cancellationToken)
     {
         const string script = """
             $ErrorActionPreference = 'Stop'

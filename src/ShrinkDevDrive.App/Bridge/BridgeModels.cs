@@ -27,11 +27,27 @@ public sealed record BridgeInspectPayload(
     string VhdxPath,
     bool AttachReadOnly = false);
 
+public sealed record BridgeInspectLocksPayload(
+    string VhdxOrVolumePath,
+    string? StagingDirectory = null,
+    bool UseElevatedWorker = false);
+
+public sealed record BridgeDetachPayload(
+    string VhdxPath,
+    bool ForceDismount = false,
+    bool TerminateUserProcesses = false,
+    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+
+public sealed record BridgeTerminateProcessPayload(
+    int ProcessId,
+    bool UseElevatedWorker = false);
+
 public sealed record BridgeCompactPayload(
     string VhdxPath,
     bool ReTrimBeforeCompact = true,
     bool ZeroScan = true,
-    bool UseElevatedWorker = false);
+    bool UseElevatedWorker = false,
+    bool ForceDismount = false);
 
 public sealed record BridgeShrinkPayload(
     string VhdxPath,
@@ -48,7 +64,8 @@ public sealed record BridgeShrinkPayload(
     bool UseElevatedWorker = false,
     bool ReclaimExcessMetadataPools = true,
     bool ReclaimFreeLowRegionVhdxBlocks = true,
-    bool PreserveCheckpointOnCancel = false);
+    bool PreserveCheckpointOnCancel = false,
+    bool ForceDismount = false);
 
 public sealed record BridgeResumePayload(
     string CheckpointOrVhdxPath,

@@ -142,4 +142,56 @@ public static class AdvApi32Native
         out uint lpdwRevision);
 
     public const ushort SeDaclProtected = 0x1000;
+
+    // Service Control Manager (SCM) constants & APIs for PID -> Windows Service attribution
+    public const uint ScManagerEnumerateService = 0x0004;
+    public const int ScEnumProcessInfo = 0;
+    public const uint ServiceWin32 = 0x00000030;
+    public const uint ServiceActive = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ServiceStatusProcess
+    {
+        public uint DwServiceType;
+        public uint DwCurrentState;
+        public uint DwControlsAccepted;
+        public uint DwWin32ExitCode;
+        public uint DwServiceSpecificExitCode;
+        public uint DwCheckPoint;
+        public uint DwWaitHint;
+        public uint DwProcessId;
+        public uint DwServiceFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct EnumServiceStatusProcess
+    {
+        public nint LpServiceName;
+        public nint LpDisplayName;
+        public ServiceStatusProcess ServiceStatusProcess;
+    }
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    public static extern nint OpenSCManagerW(
+        string? lpMachineName,
+        string? lpDatabaseName,
+        uint dwDesiredAccess);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EnumServicesStatusExW(
+        nint hSCManager,
+        int infoLevel,
+        uint dwServiceType,
+        uint dwServiceState,
+        nint lpServices,
+        uint cbBufSize,
+        out uint pcbBytesNeeded,
+        out uint lpServicesReturned,
+        ref uint lpResumeHandle,
+        string? pszGroupName);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseServiceHandle(nint hSCObject);
 }

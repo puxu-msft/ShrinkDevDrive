@@ -33,4 +33,16 @@ public sealed class NativeStructsLayoutTests
         Assert.Equal(48, Marshal.SizeOf<Kernel32Native.DriveLayoutInformationExHeader>());
         Assert.Equal(144, Marshal.SizeOf<Kernel32Native.PartitionInformationEx>());
     }
+
+    [Fact]
+    public void NtDllAndAdvApi32HandleStructs_MatchWindowsSdkX64Sizes()
+    {
+        if (Environment.Is64BitProcess)
+        {
+            Assert.Equal(16, Marshal.SizeOf<NtDllNative.UnicodeString>());
+            Assert.Equal(40, Marshal.SizeOf<NtDllNative.SystemHandleTableEntryInfoEx>());
+            Assert.Equal(48, Marshal.SizeOf<NtDllNative.ProcessBasicInformation>());
+            Assert.Equal(56, Marshal.SizeOf<AdvApi32Native.EnumServiceStatusProcess>());
+        }
+    }
 }

@@ -1,9 +1,96 @@
+export type VolumeHandleKind =
+  | 'openFile'
+  | 'openDirectory'
+  | 'volumeHandle'
+  | 'currentWorkingDirectory'
+  | 'executable'
+  | 'loadedModule';
+
+export type VolumeOccupancyReasonSeverity = 'info' | 'warning' | 'blocker';
+
+export interface VolumeOccupancyReason {
+  code: string;
+  title: string;
+  message: string;
+  severity: VolumeOccupancyReasonSeverity;
+  relatedPaths?: string[] | null;
+}
+
+export interface UninspectableProcessInfo {
+  processId: number;
+  processName: string;
+  reason: string;
+  fileHandleCount: number;
+  serviceNames?: string[] | null;
+}
+
 export interface OccupyingProcessInfo {
   processId: number;
   processName: string;
   displayName?: string | null;
   executablePath?: string | null;
   detectionSource: string;
+  commandLine?: string | null;
+  sessionId?: number | null;
+  isSystemOrCritical?: boolean;
+  handleCount?: number;
+  occupiedPaths?: string[] | null;
+  totalMatchedHandles?: number;
+  handleKinds?: VolumeHandleKind[] | null;
+  serviceNames?: string[] | null;
+}
+
+export interface VolumeOccupancyReport {
+  targetPath: string;
+  lockProbeStatus: 'free' | 'inUse' | 'requiresElevation' | 'unknown';
+  occupyingProcesses: OccupyingProcessInfo[];
+  diagnosticMessage?: string | null;
+  volumeGuidPath?: string | null;
+  ntDevicePath?: string | null;
+  mountPaths?: string[] | null;
+  reasons?: VolumeOccupancyReason[] | null;
+  uninspectableProcessCount?: number;
+  uninspectableProcesses?: UninspectableProcessInfo[] | null;
+  requiresElevationForFullHandleScan?: boolean;
+  canForceDismount?: boolean;
+  forceDismountSafetyBlockers?: string[] | null;
+  isInUse: boolean;
+}
+
+export interface VhdxLockInspectionReport {
+  inputPath: string;
+  vhdxPath?: string | null;
+  isAttached: boolean;
+  physicalDrivePath?: string | null;
+  isAdministrator: boolean;
+  hasElevatedHandleScanPrivilege: boolean;
+  volumes: VolumeOccupancyReport[];
+  occupyingProcesses: OccupyingProcessInfo[];
+  reasons: VolumeOccupancyReason[];
+  uninspectableProcessCount: number;
+  uninspectableProcesses: UninspectableProcessInfo[];
+  requiresElevationForFullHandleScan: boolean;
+  anyVolumeInUse: boolean;
+  canForceDismount: boolean;
+  forceDismountSafetyBlockers: string[];
+}
+
+export interface TerminatedProcessOutcome {
+  processId: number;
+  processName: string;
+  terminated: boolean;
+  statusMessage: string;
+}
+
+export interface DetachWorkflowResult {
+  vhdxPath: string;
+  wasAttached: boolean;
+  detached: boolean;
+  forceDismountUsed: boolean;
+  dismountedVolumes: string[];
+  disconnectedProcesses: OccupyingProcessInfo[];
+  terminatedProcesses: TerminatedProcessOutcome[];
+  notes: string[];
 }
 
 export interface TokenPrivilegeInfo {
@@ -177,6 +264,8 @@ export interface CompactPlan {
   blockers: PlanBlocker[];
   warnings: PlanWarning[];
   steps: string[];
+  forceDismountEnabled?: boolean;
+  lockReport?: VhdxLockInspectionReport | null;
   canProceed: boolean;
 }
 
@@ -225,6 +314,8 @@ export interface ShrinkPlan {
   warnings: PlanWarning[];
   steps: string[];
   inPlaceSummary?: InPlaceShrinkPlanSummary | null;
+  forceDismountEnabled?: boolean;
+  lockReport?: VhdxLockInspectionReport | null;
   canProceed: boolean;
 }
 

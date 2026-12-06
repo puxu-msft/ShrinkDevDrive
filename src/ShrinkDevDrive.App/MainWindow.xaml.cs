@@ -148,7 +148,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        if (_bridge.HasActiveOperations)
+        if (App.SmokeExitAfterReadyMs is null && _bridge.HasActiveMutatingOperations)
         {
             var confirm = MessageBox.Show(
                 this,
@@ -163,7 +163,10 @@ public partial class MainWindow : Window
                 e.Cancel = true;
                 return;
             }
+        }
 
+        if (_bridge.HasActiveOperations)
+        {
             _bridge.CancelAllOperations();
         }
 

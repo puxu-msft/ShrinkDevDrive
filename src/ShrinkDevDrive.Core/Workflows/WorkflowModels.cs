@@ -22,10 +22,44 @@ public sealed record VhdxInspectionReport(
     AutoAttachVirtualDiskEntry? AutoAttachEntry,
     ReFsOfflineProbeSummary? ReFsInPlaceSummary = null);
 
+public sealed record VhdxLockInspectionReport(
+    string InputPath,
+    string? VhdxPath,
+    bool IsAttached,
+    string? PhysicalDrivePath,
+    bool IsAdministrator,
+    bool HasElevatedHandleScanPrivilege,
+    IReadOnlyList<VolumeOccupancyReport> Volumes,
+    IReadOnlyList<OccupyingProcessInfo> OccupyingProcesses,
+    IReadOnlyList<VolumeOccupancyReason> Reasons,
+    int UninspectableProcessCount,
+    IReadOnlyList<UninspectableProcessInfo> UninspectableProcesses,
+    bool RequiresElevationForFullHandleScan,
+    bool AnyVolumeInUse,
+    bool CanForceDismount,
+    IReadOnlyList<string> ForceDismountSafetyBlockers);
+
+public sealed record DetachWorkflowOptions(
+    string VhdxPath,
+    bool ForceDismount = false,
+    bool TerminateUserProcesses = false,
+    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+
+public sealed record DetachWorkflowResult(
+    string VhdxPath,
+    bool WasAttached,
+    bool Detached,
+    bool ForceDismountUsed,
+    IReadOnlyList<string> DismountedVolumes,
+    IReadOnlyList<OccupyingProcessInfo> DisconnectedProcesses,
+    IReadOnlyList<TerminatedProcessOutcome> TerminatedProcesses,
+    IReadOnlyList<string> Notes);
+
 public sealed record CompactWorkflowOptions(
     string VhdxPath,
     bool ReTrimBeforeCompact = true,
-    bool ZeroScan = true);
+    bool ZeroScan = true,
+    bool ForceDismount = false);
 
 public sealed record CompactWorkflowResult(
     string VhdxPath,
@@ -51,7 +85,8 @@ public sealed record ShrinkWorkflowOptions(
     bool PreserveCheckpointOnCancel = false,
     CancellationToken PauseToken = default,
     int Stage1CheckpointIntervalContainers = 0,
-    int Stage2CompactionBatchSizeBlocks = 32);
+    int Stage2CompactionBatchSizeBlocks = 32,
+    bool ForceDismount = false);
 
 public sealed record ResumeWorkflowOptions(
     string CheckpointOrVhdxPath,
@@ -102,6 +137,10 @@ public sealed record ShrinkWorkflowResult(
 public interface IShrinkOrchestrator
 {
     VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false);
+
+    VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null);
+
+    DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default);
 
     CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default);
 

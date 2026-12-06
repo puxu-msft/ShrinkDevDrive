@@ -24,6 +24,7 @@ import type {
   BridgeError,
   CompactPlan,
   CompactWorkflowResult,
+  DetachWorkflowResult,
   DiscoveredResumeCheckpoint,
   InspectEnvelope,
   LogEventPayload,
@@ -35,7 +36,10 @@ import type {
   RecoveryScanResult,
   ShrinkResumePhase,
   ShrinkWorkflowResult,
+  TerminatedProcessOutcome,
+  VhdxLockInspectionReport,
 } from '../bridge/types';
+import { OccupancyDiagnosticsPanel } from './OccupancyDiagnosticsPanel';
 import { bytesToGiB, clampPercent, DEV_DRIVE_MIN_BYTES, formatBytes, GIB, parseSizeInput } from '../utils/format';
 
 interface WorkspaceViewProps {
@@ -106,8 +110,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   const [verifyHashes, setVerifyHashes] = useState(true);
   const [downgradeDevDrive, setDowngradeDevDrive] = useState(false);
   const [allowOnlineSource, setAllowOnlineSource] = useState(false);
+  const [forceDismount, setForceDismount] = useState(false);
   const [restoreMounts, setRestoreMounts] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  // Volume lock diagnostics & force-detach state
+  const [lockReport, setLockReport] = useState<VhdxLockInspectionReport | null>(null);
+  const [lockLoading, setLockLoading] = useState(false);
+  const [lockNotice, setLockNotice] = useState<string | null>(null);
+  const [lockError, setLockError] = useState<string | null>(null);
+  const [detaching, setDetaching] = useState(false);
+  const [terminatingPid, setTerminatingPid] = useState<number | null>(null);
 
   // Compact parameters
   const [reTrimBeforeCompact, setReTrimBeforeCompact] = useState(true);
@@ -158,6 +171,79 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     }
   };
 
+  const loadLockReport = async (useElevatedWorker: boolean, surfaceErrors: boolean) => {
+    setLockLoading(true);
+    if (surfaceErrors) {
+      setLockError(null);
+    }
+    try {
+      const report = await bridge.invoke<VhdxLockInspectionReport>('inspectLocks', {
+        vhdxOrVolumePath: vhdxPath,
+        stagingDirectory: stagingDir.trim() || null,
+        useElevatedWorker,
+      });
+      setLockReport(report);
+    } catch (err) {
+      if (surfaceErrors) {
+        setLockError((err as Error).message);
+      } else {
+        setLockReport(null);
+      }
+    } finally {
+      setLockLoading(false);
+    }
+  };
+
+  const handleTerminateOccupyingProcess = async (processId: number, processName: string) => {
+    setTerminatingPid(processId);
+    setLockError(null);
+    setLockNotice(null);
+    try {
+      const res = await bridge.invoke<TerminatedProcessOutcome>('terminateProcess', {
+        processId,
+        useElevatedWorker: false,
+      });
+      if (res.terminated) {
+        setLockNotice(`已结束进程 ${res.processName} (PID ${res.processId})，正在重新扫描卷占用...`);
+        await loadLockReport(false, true);
+        if (shrinkPlanEnv) {
+          await handlePlanShrink(false, forceDismount);
+        } else if (compactPlan) {
+          await handlePlanCompact(false, forceDismount);
+        }
+      } else {
+        setLockError(res.statusMessage || `无法结束进程 ${processName} (PID ${processId})`);
+      }
+    } catch (err) {
+      setLockError((err as Error).message);
+    } finally {
+      setTerminatingPid(null);
+    }
+  };
+
+  const handleForceDetachVhdx = async () => {
+    setDetaching(true);
+    setLockError(null);
+    setLockNotice(null);
+    try {
+      const res = await bridge.invoke<DetachWorkflowResult>('detach', {
+        vhdxPath,
+        forceDismount: true,
+        terminateUserProcesses: false,
+      });
+      const disconnectedCount = res.disconnectedProcesses?.length ?? 0;
+      setLockNotice(
+        `已完成刷盘并强制卸载 VHDX（已断开 ${disconnectedCount} 个占用进程句柄且未杀死宿主进程），现在可直接免 UAC 执行离线 ReFS 原地缩容。`,
+      );
+      setLockReport(null);
+      await runInspect(false);
+    } catch (err) {
+      setLockError((err as Error).message);
+    } finally {
+      setDetaching(false);
+    }
+  };
+
   const runInspect = async (attachReadOnly: boolean) => {
     setInspectLoading(true);
     setInspectError(null);
@@ -183,6 +269,11 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         setTargetSizeText('50GiB');
       }
       await checkPendingCheckpoint();
+      if (res.report.wasAlreadyAttached) {
+        await loadLockReport(false, false);
+      } else {
+        setLockReport(null);
+      }
     } catch (err) {
       setInspectError((err as Error).message);
     } finally {
@@ -224,7 +315,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
 
   const sliderMaxBytes = diskInfo ? Math.max(diskInfo.virtualSizeBytes - 1024 * 1024, sliderMinBytes) : 100 * GIB;
 
-  const handlePlanShrink = async (useElevatedWorker: boolean) => {
+  const handlePlanShrink = async (useElevatedWorker: boolean, forceDismountOverride?: boolean) => {
+    const effectiveForceDismount = forceDismountOverride ?? forceDismount;
     setPlanLoading(true);
     setPlanError(null);
     setConfirmExecute(false);
@@ -240,10 +332,14 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         restoreDriveLetter: restoreMounts,
         downgradeDevDriveToStandardReFs: downgradeDevDrive,
         allowOnlineSource,
+        forceDismount: effectiveForceDismount,
         stagingDirectory: stagingDir.trim() || null,
         useElevatedWorker,
       });
       setShrinkPlanEnv(res);
+      if (res.plan.lockReport) {
+        setLockReport(res.plan.lockReport);
+      }
     } catch (err) {
       setPlanError((err as Error).message);
       setShrinkPlanEnv(null);
@@ -252,7 +348,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     }
   };
 
-  const handlePlanCompact = async (useElevatedWorker: boolean) => {
+  const handlePlanCompact = async (useElevatedWorker: boolean, forceDismountOverride?: boolean) => {
+    const effectiveForceDismount = forceDismountOverride ?? forceDismount;
     setPlanLoading(true);
     setPlanError(null);
     setConfirmExecute(false);
@@ -261,14 +358,33 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         vhdxPath,
         reTrimBeforeCompact,
         zeroScan,
+        forceDismount: effectiveForceDismount,
         useElevatedWorker,
       });
       setCompactPlan(res);
+      if (res.lockReport) {
+        setLockReport(res.lockReport);
+      }
     } catch (err) {
       setPlanError((err as Error).message);
       setCompactPlan(null);
     } finally {
       setPlanLoading(false);
+    }
+  };
+
+  const handleToggleForceDismount = (checked: boolean, autoRefreshPlan: boolean) => {
+    setForceDismount(checked);
+    setConfirmExecute(false);
+    if (autoRefreshPlan) {
+      if (mode === 'shrink' && parsedTarget) {
+        void handlePlanShrink(false, checked);
+      } else if (mode === 'compact') {
+        void handlePlanCompact(false, checked);
+      }
+    } else {
+      setShrinkPlanEnv(null);
+      setCompactPlan(null);
     }
   };
 
@@ -301,6 +417,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
           restoreDriveLetter: restoreMounts,
           downgradeDevDriveToStandardReFs: downgradeDevDrive,
           allowOnlineSource,
+          forceDismount,
           stagingDirectory: stagingDir.trim() || null,
         },
         {
@@ -462,6 +579,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
           vhdxPath,
           reTrimBeforeCompact,
           zeroScan,
+          forceDismount,
         },
         {
           requestId: reqId,
@@ -672,6 +790,35 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
             )}
           </div>
         </div>
+      )}
+
+      {lockNotice && (
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{lockNotice}</span>
+        </div>
+      )}
+
+      {lockError && (
+        <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{lockError}</span>
+        </div>
+      )}
+
+      {/* Top-level Volume Occupancy & Handle Diagnostics Panel (visible whenever VHDX is attached or lock report exists) */}
+      {inspectEnv && (inspectEnv.report.wasAlreadyAttached || lockReport) && (
+        <OccupancyDiagnosticsPanel
+          title="实时卷占用与句柄诊断"
+          lockReport={lockReport}
+          loading={lockLoading}
+          detaching={detaching}
+          busy={running}
+          terminatingPid={terminatingPid}
+          onRescan={(elevated) => void loadLockReport(elevated, true)}
+          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+          onForceDetach={() => void handleForceDetachVhdx()}
+        />
       )}
 
       {/* RESUMABLE CHECKPOINT BANNER (when .shrink-resume.json exists for this VHDX) */}
@@ -1075,6 +1222,15 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 <label className="inline-flex items-center gap-2 text-amber-700 dark:text-amber-300 md:col-span-2 cursor-pointer">
                   <input
                     type="checkbox"
+                    checked={forceDismount}
+                    onChange={(e) => handleToggleForceDismount(e.target.checked, Boolean(shrinkPlanEnv))}
+                  />
+                  强制切断句柄并卸载卷以继续（--force-dismount；先刷盘再调用 FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE，不杀宿主进程）
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-amber-700 dark:text-amber-300 md:col-span-2 cursor-pointer">
+                  <input
+                    type="checkbox"
                     checked={allowOnlineSource}
                     onChange={(e) => {
                       setAllowOnlineSource(e.target.checked);
@@ -1197,7 +1353,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
 
               {/* Hard blockers */}
               {shrinkHardBlockers.length > 0 && (
-                <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2">
+                <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2.5">
                   <div className="font-semibold text-red-700 dark:text-red-300">阻塞项（请解决后重新预检）</div>
                   {shrinkHardBlockers.map((b, i) => (
                     <div key={i} className="space-y-0.5">
@@ -1207,11 +1363,36 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                       {b.remediation && <div className="text-[var(--text-secondary)]">→ 建议：{b.remediation}</div>}
                     </div>
                   ))}
-                  {shrinkPlanEnv.plan.occupyingProcesses.length > 0 && (
-                    <OccupyingProcessList
-                      processes={shrinkPlanEnv.plan.occupyingProcesses}
-                      onRetry={() => handlePlanShrink(false)}
-                    />
+
+                  {shrinkHardBlockers.some((b) => b.code === 'VOLUME_IN_USE') && (
+                    <div className="space-y-2.5 pt-1">
+                      <label className="inline-flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 font-medium text-amber-800 dark:text-amber-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={forceDismount}
+                          disabled={planLoading || running}
+                          onChange={(e) => handleToggleForceDismount(e.target.checked, true)}
+                        />
+                        强制切断句柄并卸载卷以继续（--force-dismount）
+                      </label>
+
+                      {(shrinkPlanEnv.plan.occupyingProcesses.length > 0 || shrinkPlanEnv.plan.lockReport) && (
+                        <OccupancyDiagnosticsPanel
+                          title="阻塞该卷的占用进程与句柄明细"
+                          lockReport={shrinkPlanEnv.plan.lockReport ?? lockReport}
+                          fallbackProcesses={shrinkPlanEnv.plan.occupyingProcesses}
+                          loading={planLoading || lockLoading}
+                          detaching={detaching}
+                          busy={running}
+                          terminatingPid={terminatingPid}
+                          compactLayout
+                          rescanLabel="重新检测占用"
+                          onRescan={(elevated) => void handlePlanShrink(elevated, forceDismount)}
+                          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+                          onForceDetach={() => void handleForceDetachVhdx()}
+                        />
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1344,6 +1525,14 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               />
               启用零块扫描（Full 模式）
             </label>
+            <label className="inline-flex items-center gap-2 text-amber-700 dark:text-amber-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={forceDismount}
+                onChange={(e) => handleToggleForceDismount(e.target.checked, Boolean(compactPlan))}
+              />
+              强制切断句柄并卸载卷以继续（--force-dismount）
+            </label>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1368,18 +1557,53 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               </div>
 
               {compactHardBlockers.length > 0 && (
-                <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2">
+                <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 space-y-2.5">
                   {compactHardBlockers.map((b, idx) => (
                     <div key={idx}>
                       <span className="font-mono-data font-semibold">[{b.code}]</span> {b.message}
                     </div>
                   ))}
-                  {compactPlan.occupyingProcesses.length > 0 && (
-                    <OccupyingProcessList
-                      processes={compactPlan.occupyingProcesses}
-                      onRetry={() => handlePlanCompact(false)}
-                    />
+                  {compactHardBlockers.some((b) => b.code === 'VOLUME_IN_USE') && (
+                    <div className="space-y-2.5 pt-1">
+                      <label className="inline-flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 font-medium text-amber-800 dark:text-amber-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={forceDismount}
+                          disabled={planLoading || running}
+                          onChange={(e) => handleToggleForceDismount(e.target.checked, true)}
+                        />
+                        强制切断句柄并卸载卷以继续（--force-dismount）
+                      </label>
+
+                      {(compactPlan.occupyingProcesses.length > 0 || compactPlan.lockReport) && (
+                        <OccupancyDiagnosticsPanel
+                          title="阻塞压缩的占用进程与句柄明细"
+                          lockReport={compactPlan.lockReport ?? lockReport}
+                          fallbackProcesses={compactPlan.occupyingProcesses}
+                          loading={planLoading || lockLoading}
+                          detaching={detaching}
+                          busy={running}
+                          terminatingPid={terminatingPid}
+                          compactLayout
+                          rescanLabel="重新检测占用"
+                          onRescan={(elevated) => void handlePlanCompact(elevated, forceDismount)}
+                          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+                          onForceDetach={() => void handleForceDetachVhdx()}
+                        />
+                      )}
+                    </div>
                   )}
+                </div>
+              )}
+
+              {compactPlan.warnings.length > 0 && (
+                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 space-y-1">
+                  <div className="font-semibold text-amber-700 dark:text-amber-300">注意事项</div>
+                  {compactPlan.warnings.map((w, idx) => (
+                    <div key={idx}>
+                      • <span className="font-mono-data">[{w.code}]</span> {w.message}
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -1582,9 +1806,19 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
             [{execError.code}] {execError.message}
           </div>
           {execError.occupyingProcesses && execError.occupyingProcesses.length > 0 && (
-            <OccupyingProcessList
-              processes={execError.occupyingProcesses}
-              onRetry={() => (mode === 'shrink' ? handlePlanShrink(false) : handlePlanCompact(false))}
+            <OccupancyDiagnosticsPanel
+              title="导致执行中止的占用进程明细"
+              fallbackProcesses={execError.occupyingProcesses}
+              loading={planLoading || lockLoading}
+              detaching={detaching}
+              busy={running}
+              terminatingPid={terminatingPid}
+              compactLayout
+              onRescan={(elevated) =>
+                void (mode === 'shrink' ? handlePlanShrink(elevated, forceDismount) : handlePlanCompact(elevated, forceDismount))
+              }
+              onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+              onForceDetach={() => void handleForceDetachVhdx()}
             />
           )}
         </div>
@@ -1725,40 +1959,5 @@ function PresetChip({ label, onClick }: { label: string; onClick: () => void }) 
     >
       {label}
     </button>
-  );
-}
-
-function OccupyingProcessList({
-  processes,
-  onRetry,
-}: {
-  processes: OccupyingProcessInfo[];
-  onRetry: () => void;
-}) {
-  return (
-    <div className="fluent-card p-2.5 space-y-2">
-      <div className="flex items-center justify-between">
-        <span className="font-semibold text-red-700 dark:text-red-300">占用该卷的进程（{processes.length}）</span>
-        <button
-          type="button"
-          onClick={onRetry}
-          className="inline-flex items-center gap-1 rounded fluent-subtle px-2 py-0.5 text-[11px] hover:opacity-85 cursor-pointer"
-        >
-          <RefreshCw className="h-3 w-3" /> 重新检测占用
-        </button>
-      </div>
-      <div className="space-y-1 font-mono-data text-[11px]">
-        {processes.map((p) => (
-          <div key={p.processId} className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              {p.processName} (PID {p.processId})
-            </span>
-            <span className="text-[var(--text-secondary)] truncate max-w-[340px]">
-              {p.executablePath ?? p.displayName ?? p.detectionSource}
-            </span>
-          </div>
-        ))}
-      </div>
-    </div>
   );
 }

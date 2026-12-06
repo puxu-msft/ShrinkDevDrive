@@ -46,16 +46,13 @@ public sealed class WorkerIpcHandler
         // 1. Consume and immediately destroy the one-time auth token file before doing any work.
         var authToken = PipeSecurityHelper.ConsumeTokenFile(tokenFilePath);
 
-        // 2. Actively harden this worker process token using SE_PRIVILEGE_REMOVED (minimal whitelist).
-        var hardeningReport = PrivilegeManager.HardenProcessPrivileges();
-
         var timeoutMs = (int)(connectTimeout ?? TimeSpan.FromSeconds(15)).TotalMilliseconds;
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(timeoutMs, outerCancellation).ConfigureAwait(false);
 
         using var writeLock = new SemaphoreSlim(1, 1);
 
-        // 3. Send auth frame first; host validates using constant-time comparison before sending commands.
+        // 2. Send auth frame first; host validates using constant-time comparison before sending commands.
         await IpcFrameCodec.WriteFrameAsync(pipe, new IpcAuthFrame("auth", authToken), writeLock, outerCancellation).ConfigureAwait(false);
 
         var authAck = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(pipe, cancellationToken: outerCancellation).ConfigureAwait(false);
@@ -64,19 +61,44 @@ public sealed class WorkerIpcHandler
             return 1;
         }
 
-        await EmitLogAsync(
-            pipe,
-            writeLock,
-            requestId: null,
-            level: "info",
-            $"Worker hardened token (IsAdmin={hardeningReport.IsAdministrator}, Retained={hardeningReport.RetainedPrivileges.Count}, Removed={hardeningReport.RemovedPrivileges.Count}).",
-            outerCancellation).ConfigureAwait(false);
-
-        // 4. Read the single business command frame.
+        // 3. Read the single business command frame so read-only handle inspection commands
+        //    (InspectLocks / PlanShrink / PlanCompact) can temporarily enable SeDebugPrivilege
+        //    for complete service/system handle scanning, while every mutating or general command
+        //    permanently strips high-risk privileges via SE_PRIVILEGE_REMOVED before running.
         var request = await IpcFrameCodec.ReadFrameAsync<IpcRequestFrame>(pipe, cancellationToken: outerCancellation).ConfigureAwait(false);
         if (request is null)
         {
+            _ = PrivilegeManager.HardenProcessPrivileges();
             return 0;
+        }
+
+        var isReadOnlyHandleScanCommand = request.Command is IpcCommand.InspectLocks
+            or IpcCommand.PlanShrink
+            or IpcCommand.PlanCompact;
+
+        PrivilegeHardeningReport hardeningReport;
+        if (isReadOnlyHandleScanCommand)
+        {
+            if (PrivilegeManager.IsAdministrator())
+            {
+                _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+            }
+            hardeningReport = new PrivilegeHardeningReport(
+                IsAdministrator: PrivilegeManager.IsAdministrator(),
+                RetainedPrivileges: PrivilegeManager.GetTokenPrivileges().Select(p => p.Name).ToList(),
+                RemovedPrivileges: Array.Empty<string>(),
+                FailedToRemovePrivileges: Array.Empty<string>());
+        }
+        else
+        {
+            hardeningReport = PrivilegeManager.HardenProcessPrivileges();
+            await EmitLogAsync(
+                pipe,
+                writeLock,
+                requestId: request.RequestId,
+                level: "info",
+                $"Worker hardened token (IsAdmin={hardeningReport.IsAdministrator}, Retained={hardeningReport.RetainedPrivileges.Count}, Removed={hardeningReport.RemovedPrivileges.Count}).",
+                outerCancellation).ConfigureAwait(false);
         }
 
         using var commandCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellation);
@@ -122,6 +144,11 @@ public sealed class WorkerIpcHandler
                 writeLock,
                 commandCts.Token,
                 pauseCts.Token).ConfigureAwait(false);
+
+            if (isReadOnlyHandleScanCommand)
+            {
+                hardeningReport = PrivilegeManager.HardenProcessPrivileges();
+            }
 
             await IpcFrameCodec.WriteFrameAsync(
                 pipe,
@@ -260,10 +287,41 @@ public sealed class WorkerIpcHandler
                 return IpcFrameCodec.SerializePayloadToElement(report);
             }
 
+            case IpcCommand.InspectLocks:
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcInspectLocksPayload>(request.Payload);
+                var report = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory), ct).ConfigureAwait(false);
+                return IpcFrameCodec.SerializePayloadToElement(report);
+            }
+
+            case IpcCommand.Detach:
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcDetachPayload>(request.Payload);
+                var opts = new DetachWorkflowOptions(
+                    VhdxPath: p.VhdxPath,
+                    ForceDismount: p.ForceDismount,
+                    TerminateUserProcesses: p.TerminateUserProcesses,
+                    ProcessIdsToTerminate: p.ProcessIdsToTerminate);
+                await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
+                    "Detaching", 20, 0, 1, 0, 0, 0, 0, p.VhdxPath,
+                    p.ForceDismount ? "Force-flushing, invalidating open handles, and detaching VHDX..." : "Gently flushing and detaching VHDX..."), ct).ConfigureAwait(false);
+                var res = await Task.Run(() => _orchestrator.DetachVhdx(opts, ct), ct).ConfigureAwait(false);
+                await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
+                    "Completed", 100, 1, 1, 0, 0, 0, 0, p.VhdxPath, "VHDX detached."), ct).ConfigureAwait(false);
+                return IpcFrameCodec.SerializePayloadToElement(res);
+            }
+
+            case IpcCommand.TerminateProcess:
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcTerminateProcessPayload>(request.Payload);
+                var outcome = await Task.Run(() => ProcessSafetyGuard.TryTerminateUserProcess(p.ProcessId), ct).ConfigureAwait(false);
+                return IpcFrameCodec.SerializePayloadToElement(outcome);
+            }
+
             case IpcCommand.PlanCompact:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload);
-                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan);
+                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount);
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(opts, ct), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(plan);
             }
@@ -279,7 +337,7 @@ public sealed class WorkerIpcHandler
             case IpcCommand.Compact:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload);
-                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan);
+                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Compacting", 10, 0, 1, 0, 0, 0, 0, p.VhdxPath, "Running ReTrim and CompactVirtualDisk..."), ct).ConfigureAwait(false);
                 var res = await Task.Run(() => _orchestrator.Compact(opts, ct), ct).ConfigureAwait(false);
@@ -462,7 +520,8 @@ public sealed class WorkerIpcHandler
         ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
         ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
         PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
-        PauseToken: pauseToken);
+        PauseToken: pauseToken,
+        ForceDismount: p.ForceDismount);
 
     private static Task EmitProgressAsync(
         Stream pipe,

@@ -39,6 +39,22 @@ public interface IVolumeService
     /// </summary>
     void FlushAndDismountVolume(string volumeGuidPath);
 
+    /// <summary>
+    /// Flushes all file system caches/checkpoints and dismounts the volume.
+    /// When <paramref name="forceDismount"/> is false, throws <see cref="VolumeInUseException"/> if FSCTL_LOCK_VOLUME is denied.
+    /// When <paramref name="forceDismount"/> is true, verifies force-dismount safety guardrails, flushes buffers,
+    /// executes FSCTL_DISMOUNT_VOLUME to invalidate all open handles, and takes the volume offline via IOCTL_VOLUME_OFFLINE
+    /// before closing the handle so no process can auto-remount it prior to DetachVirtualDisk.
+    /// </summary>
+    void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) =>
+        FlushAndDismountVolume(volumeGuidPath);
+
+    /// <summary>
+    /// Ensures any volumes residing on <paramref name="diskNumber"/> that were previously taken offline
+    /// via IOCTL_VOLUME_OFFLINE are brought back online via IOCTL_VOLUME_ONLINE after re-attaching a VHDX.
+    /// </summary>
+    void EnsureDiskVolumesOnline(uint diskNumber) { }
+
     PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default);
 
     void ResizePartition(uint diskNumber, uint partitionNumber, ulong newSizeBytes, CancellationToken cancellationToken = default);

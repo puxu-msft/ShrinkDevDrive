@@ -31,7 +31,9 @@ public sealed record CompactPlan(
     IReadOnlyList<OccupyingProcessInfo> OccupyingProcesses,
     IReadOnlyList<PlanBlocker> Blockers,
     IReadOnlyList<PlanWarning> Warnings,
-    IReadOnlyList<string> Steps)
+    IReadOnlyList<string> Steps,
+    bool ForceDismountEnabled = false,
+    VhdxLockInspectionReport? LockReport = null)
 {
     public bool CanProceed => Blockers.Count == 0;
 }
@@ -79,7 +81,9 @@ public sealed record ShrinkPlan(
     IReadOnlyList<PlanBlocker> Blockers,
     IReadOnlyList<PlanWarning> Warnings,
     IReadOnlyList<string> Steps,
-    InPlaceShrinkPlanSummary? InPlaceSummary = null)
+    InPlaceShrinkPlanSummary? InPlaceSummary = null,
+    bool ForceDismountEnabled = false,
+    VhdxLockInspectionReport? LockReport = null)
 {
     public bool CanProceed => Blockers.Count == 0;
 }

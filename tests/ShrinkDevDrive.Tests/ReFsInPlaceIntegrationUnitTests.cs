@@ -373,6 +373,9 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
         public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false) =>
             new(new VirtualDiskInfo(vhdxPath, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic, 100UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024, 32 * 1024 * 1024, 512, 4096, Guid.Empty, Guid.Empty, true, false, 0, null),
                 false, null, null, [], null);
+        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null) =>
+            new(vhdxOrVolumePath, vhdxOrVolumePath, false, null, false, false, [], [], [], 0, [], false, false, false, []);
+        public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public ShrinkPlan PlanShrink(ShrinkWorkflowOptions options, CancellationToken cancellationToken = default)

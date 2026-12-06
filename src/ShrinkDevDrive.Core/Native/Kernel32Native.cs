@@ -71,6 +71,26 @@ public static class Kernel32Native
     public const uint IoctlDiskGetDriveLayoutEx = 0x00070050;
     public const uint IoctlDiskGetLengthInfo = 0x0007405C;
     public const uint IoctlVolumeGetVolumeDiskExtents = 0x00560000;
+    public const uint IoctlVolumeOnline = 0x0056C008;
+    public const uint IoctlVolumeOffline = 0x0056C00C;
+
+    // Process access rights
+    public const uint ProcessTerminate = 0x0001;
+    public const uint ProcessVmRead = 0x0010;
+    public const uint ProcessDupHandle = 0x0040;
+    public const uint ProcessQueryInformation = 0x0400;
+    public const uint ProcessQueryLimitedInformation = 0x1000;
+
+    // File types returned by GetFileType
+    public const uint FileTypeUnknown = 0x0000;
+    public const uint FileTypeDisk = 0x0001;
+    public const uint FileTypeChar = 0x0002;
+    public const uint FileTypePipe = 0x0003;
+    public const uint FileTypeRemote = 0x8000;
+
+    // GetFinalPathNameByHandleW flags
+    public const uint VolumeNameDos = 0x0;
+    public const uint VolumeNameNt = 0x2;
 
     public const int FileIdInfoClass = 18;
     public const int FileStandardInfoClass = 1;
@@ -343,4 +363,69 @@ public static class Kernel32Native
 
     [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
     public static extern nint LocalFree(nint hMem);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    public static extern uint QueryDosDeviceW(
+        string? lpDeviceName,
+        [Out] char[] lpTargetPath,
+        uint ucchMax);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetVolumeNameForVolumeMountPointW(
+        string lpszVolumeMountPoint,
+        [Out] char[] lpszVolumeName,
+        uint cchBufferLength);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    public static extern nint OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(nint hObject);
+
+    [DllImport(DllName, ExactSpelling = true)]
+    public static extern nint GetCurrentProcess();
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    public static extern uint GetFileType(nint hFile);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    public static extern uint GetFinalPathNameByHandleW(
+        nint hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool QueryFullProcessImageNameW(
+        nint hProcess,
+        uint dwFlags,
+        [Out] char[] lpExeName,
+        ref uint lpdwSize);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ReadProcessMemory(
+        nint hProcess,
+        nint lpBaseAddress,
+        [Out] byte[] lpBuffer,
+        nuint nSize,
+        out nuint lpNumberOfBytesRead);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWow64Process(
+        nint hProcess,
+        [MarshalAs(UnmanagedType.Bool)] out bool wow64Process);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ProcessIdToSessionId(
+        uint dwProcessId,
+        out uint pSessionId);
 }

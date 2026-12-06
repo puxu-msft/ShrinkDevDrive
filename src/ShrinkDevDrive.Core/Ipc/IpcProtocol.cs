@@ -15,6 +15,9 @@ public enum IpcCommand
     Env,
     Discover,
     Inspect,
+    InspectLocks,
+    Detach,
+    TerminateProcess,
     PlanCompact,
     PlanShrink,
     Compact,
@@ -41,10 +44,24 @@ public sealed record IpcInspectPayload(
     string VhdxPath,
     bool AttachReadOnly = false);
 
+public sealed record IpcInspectLocksPayload(
+    string VhdxOrVolumePath,
+    string? StagingDirectory = null);
+
+public sealed record IpcDetachPayload(
+    string VhdxPath,
+    bool ForceDismount = false,
+    bool TerminateUserProcesses = false,
+    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+
+public sealed record IpcTerminateProcessPayload(
+    int ProcessId);
+
 public sealed record IpcCompactPayload(
     string VhdxPath,
     bool ReTrimBeforeCompact = true,
-    bool ZeroScan = true);
+    bool ZeroScan = true,
+    bool ForceDismount = false);
 
 public sealed record IpcShrinkPayload(
     string VhdxPath,
@@ -59,7 +76,8 @@ public sealed record IpcShrinkPayload(
     string? StagingDirectory = null,
     bool ReclaimExcessMetadataPools = true,
     bool ReclaimFreeLowRegionVhdxBlocks = true,
-    bool PreserveCheckpointOnCancel = false);
+    bool PreserveCheckpointOnCancel = false,
+    bool ForceDismount = false);
 
 public sealed record IpcResumePayload(
     string CheckpointOrVhdxPath,

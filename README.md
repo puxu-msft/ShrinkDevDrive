@@ -11,11 +11,11 @@ Windows 原生仅支持对 VHDX 与 ReFS / Dev Drive 执行 Extend，不提供�
     - `ReFs/`：ReFS 3.14 全链路校验和（VBR u16 / Castagnoli CRC-32C / Rocksoft CRC-64-NVME / SHA-256）、只读解析与 Merkle 校验器（`ReFsVolumeReader`）、MSB+ 多层 B+ 树构建器（`ReFsBPlusTreeBuilder`）与两阶段离线原地缩容引擎（`ReFsInPlaceShrinker`，阶段 1 负责高区容器紧凑重定位、双 Container Table 更新、Allocator 裁剪、空元数据池回收、几何证明的低区空闲 Band BAT 去分配与挂载验收；阶段 2 负责无死尾日志负担的崩溃安全宿主机块紧致与尾部截断）
     - `UndoJournal.cs`：大缓冲顺序写 + 显式 WAL 刷盘屏障 + 帧级 CRC-32C 的 `.shrink-undo` 原子撤销日志，支持跨断点安全续写（`OpenForAppend` 含末尾残帧截断修复），在阶段 1 异常、取消或挂载验收失败时逆序逐字节无损还原原 `.vhdx`
     - `ShrinkResumeCheckpoint.cs`：支持 Stage 1A + Stage 2 全链路离线断点续跑的原子检查点（`.shrink-resume.json`，写 `.tmp` + `Flush(true)` + `File.Move`），内含 VHDX 头部 4 字段防脏续跑指纹（`SequenceNumber`、`FileWriteGuid`、`DataWriteGuid`、`HostFileLength`）与原始挂载恢复元数据
-  - `Native/`：`virtdisk.dll`、`kernel32.dll`、`advapi32.dll`、`rstrtmgr.dll` 原生 P/Invoke、特权激活与主动削权（`HardenProcessPrivileges` 基于 `SE_PRIVILEGE_REMOVED` 仅保留最小白名单）
+  - `Native/`：`virtdisk.dll`、`kernel32.dll`、`advapi32.dll`、`ntdll.dll`、`rstrtmgr.dll` 原生 P/Invoke、特权激活与主动削权（`HardenProcessPrivileges` 基于 `SE_PRIVILEGE_REMOVED` 仅保留最小白名单）
   - `Discovery/`：非提权即可运行的 `VhdxDiscoveryService`（聚合 `AutoAttachVirtualDisks`、CIM `MSFT_Disk` 虚拟盘、`FindFirstVolumeW` 卷与 Dev Drive 探测）
   - `Ipc/`：无本地 TCP 端口的短生命周期 Named Pipe IPC（随机管道名 + 严格 `PipeSecurity` ACL + 一次性自毁令牌文件 + 常量时间鉴权 + NDJSON 帧上限与流式进度/取消）
   - `VirtualDisk/`：无 Hyper-V 依赖的 `VirtualDiskService`（Create / Open / Attach / Detach / GetInfo / Compact / Resize）
-  - `Volume/`：GPT 分区/卷/ReFS/NTFS/Dev Drive 探测、信任与 `AutoAttachVirtualDisks` 过期项清理，以及基于 `FSCTL_LOCK_VOLUME` + Restart Manager + 进程模块扫描的 `VolumeLockInspector`
+  - `Volume/`：GPT 分区/卷/ReFS/NTFS/Dev Drive 探测、信任与 `AutoAttachVirtualDisks` 过期项清理，支持安全强制卸载（`FlushFileBuffers` + `FSCTL_DISMOUNT_VOLUME` + `IOCTL_VOLUME_OFFLINE` + `DetachVirtualDisk`）的 `VolumeService`，关键进程保护白名单/黑名单 `ProcessSafetyGuard`，以及基于全系统 `NtQuerySystemInformation(SystemExtendedHandleInformation = 64)` + 动态 `File` `ObjectTypeIndex` + PEB CWD + Windows SCM 服务归属 + 安全护栏的内核级 `VolumeLockInspector`
   - `Migration/`：自研 Win32 高保真迁移引擎（`\\?\` 长路径、128-bit `FileId` 硬链接保真、Symlink/Junction 保真、命名 ADS、稀疏文件已分配区间复制、时间戳/属性/ACL、SHA-256 校验）、支持跨卷与回滚前自动 Detach 防锁死的 `TransactionalSwapManager`，以及崩溃恢复服务 `RecoveryService`
   - `Utilities/`：`ByteSizeParser`（严格区分二进制 `K/M/G/T`/`KiB/MiB/GiB/TiB` 与十进制 `KB/MB/GB/TB`）
   - `Workflows/`：`IShrinkOrchestrator` / `ShrinkOrchestrator` 及 `ShrinkPlan` / `CompactPlan` 预检规划模型
@@ -40,14 +40,21 @@ shrinkdevdrive discover [--json]
 # 2. 探测 VHDX 元数据、分区/卷布局、Dev Drive 信任态及估算最小安全收缩容量
 shrinkdevdrive inspect <path.vhdx> [--attach-ro] [--json]
 
-# 3. 原地回收动态 VHDX 宿主机空间（ReTrim + CompactVirtualDisk，无 Hyper-V 依赖）
-shrinkdevdrive compact <path.vhdx> [--no-retrim] [--no-zero-scan] [--dry-run] [--yes|-y] [--json]
+# 2b. 严格只读扫描卷占用句柄明细（精确列出进程 PID、CWD/打开文件/目录/模块/服务标签、具体路径、系统原因与受保护未扫描进程数）
+shrinkdevdrive locks <path.vhdx-or-volume> [--json]
 
-# 4. 收缩 VHDX（ReFS 3.14 自动优先走原地缩容 ReFsInPlace，未挂载时可免提权执行；支持 --pause-on-cancel 与 --resume 断点续跑）
+# 2c. 安全或强制卸载卷并分离 VHDX（--force 先刷盘再执行 FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE 切断句柄且不杀宿主进程，卸载后可免 UAC 离线原地缩容）
+shrinkdevdrive detach <path.vhdx> [--force|-f] [--kill-user-processes] [--yes|-y] [--json]
+
+# 3. 原地回收动态 VHDX 宿主机空间（ReTrim + CompactVirtualDisk，无 Hyper-V 依赖）
+shrinkdevdrive compact <path.vhdx> [--no-retrim] [--no-zero-scan] [--force-dismount] [--dry-run] [--yes|-y] [--json]
+
+# 4. 收缩 VHDX（ReFS 3.14 自动优先走原地缩容 ReFsInPlace，未挂载时可免提权执行；支持 --force-dismount、--pause-on-cancel 与 --resume 断点续跑）
 shrinkdevdrive shrink <path.vhdx> --size <target> \
   [--strategy auto|refs-inplace|ntfs-inplace|inplace|rebuild] \
   [--no-reclaim-metadata-pools] \
   [--no-reclaim-low-blocks] \
+  [--force-dismount] \
   [--pause-on-cancel] \
   [--staging-dir <dir>] \
   [--downgrade-devdrive] \

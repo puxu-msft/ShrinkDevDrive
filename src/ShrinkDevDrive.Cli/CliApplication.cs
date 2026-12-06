@@ -94,6 +94,8 @@ public sealed class CliApplication
         root.Add(BuildEnvCommand(jsonOption));
         root.Add(BuildDiscoverCommand(jsonOption));
         root.Add(BuildInspectCommand(jsonOption));
+        root.Add(BuildLocksCommand(jsonOption));
+        root.Add(BuildDetachCommand(jsonOption));
         root.Add(BuildCompactCommand(jsonOption));
         root.Add(BuildShrinkCommand(jsonOption));
         root.Add(BuildRecoverCommand(jsonOption));
@@ -217,11 +219,162 @@ public sealed class CliApplication
         return cmd;
     }
 
+    private Command BuildLocksCommand(Option<bool> jsonOption)
+    {
+        var targetArg = new Argument<string>("target")
+        {
+            Description = "Path to a .vhdx file or a mounted volume / drive letter (e.g. E:\\ or D:\\DD.vhdx)."
+        };
+
+        var cmd = new Command("locks", "Inspect exact processes, open file/directory/CWD handles, Windows services, and system reasons occupying a VHDX or volume (strictly read-only).");
+        cmd.Add(targetArg);
+
+        cmd.SetAction((parseResult, ct) =>
+        {
+            _ = ct;
+            var target = parseResult.GetValue(targetArg)!;
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                // Strictly read-only handle inspection: when elevated, enable SeDebugPrivilege
+                // to inspect service/elevated process handles as well.
+                if (PrivilegeManager.IsAdministrator())
+                {
+                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                }
+
+                var report = _orchestrator.InspectLocks(target);
+                _formatter.WriteLockInspection(report, json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
+    private Command BuildDetachCommand(Option<bool> jsonOption)
+    {
+        var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
+        var forceOpt = new Option<bool>("--force", "-f")
+        {
+            Description = "Force flush, invalidate open handles via FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE, and detach the VHDX without killing host processes."
+        };
+        var killUserOpt = new Option<bool>("--kill-user-processes")
+        {
+            Description = "Attempt to close/terminate non-critical user-mode occupying processes before detaching (strictly refuses system/service/self processes)."
+        };
+        var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
+
+        var cmd = new Command("detach", "Safely or forcefully dismount volumes and detach a mounted VHDX (enabling non-elevated offline ReFS in-place shrink).");
+        cmd.Add(vhdxArg);
+        cmd.Add(forceOpt);
+        cmd.Add(killUserOpt);
+        cmd.Add(yesOpt);
+
+        cmd.SetAction((parseResult, ct) =>
+        {
+            var vhdxPath = parseResult.GetValue(vhdxArg)!;
+            var force = parseResult.GetValue(forceOpt);
+            var killUsers = parseResult.GetValue(killUserOpt);
+            var yes = parseResult.GetValue(yesOpt);
+            var json = parseResult.GetValue(jsonOption);
+
+            return ExecuteGuarded(json, () =>
+            {
+                if (PrivilegeManager.IsAdministrator())
+                {
+                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                }
+
+                var preLock = _orchestrator.InspectLocks(vhdxPath);
+                if (!preLock.IsAttached)
+                {
+                    var already = new DetachWorkflowResult(
+                        VhdxPath: preLock.VhdxPath ?? Path.GetFullPath(vhdxPath),
+                        WasAttached: false,
+                        Detached: true,
+                        ForceDismountUsed: false,
+                        DismountedVolumes: Array.Empty<string>(),
+                        DisconnectedProcesses: Array.Empty<OccupyingProcessInfo>(),
+                        TerminatedProcesses: Array.Empty<TerminatedProcessOutcome>(),
+                        Notes: ["VHDX is already detached."]);
+                    _formatter.WriteDetachResult(already, json);
+                    return ExitCodes.Success;
+                }
+
+                if (!preLock.IsAdministrator)
+                {
+                    _formatter.WriteError(
+                        ExitCodes.ElevationRequired,
+                        "ELEVATION_REQUIRED",
+                        "Detaching a mounted VHDX requires Administrator privileges.",
+                        json,
+                        preLock.OccupyingProcesses);
+                    return ExitCodes.ElevationRequired;
+                }
+
+                if (force && !preLock.CanForceDismount)
+                {
+                    _formatter.WriteError(
+                        ExitCodes.InvalidArgumentsOrPrecheckBlocked,
+                        "FORCE_DISMOUNT_UNSAFE",
+                        $"Refusing to force-dismount '{vhdxPath}': {string.Join("; ", preLock.ForceDismountSafetyBlockers)}",
+                        json,
+                        preLock.OccupyingProcesses);
+                    return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
+                }
+
+                if (!force && !killUsers && preLock.AnyVolumeInUse)
+                {
+                    if (!json)
+                    {
+                        _formatter.WriteLockInspection(preLock, json: false);
+                    }
+                    _formatter.WriteError(
+                        ExitCodes.VolumeLocked,
+                        "VOLUME_IN_USE",
+                        $"Cannot gently detach '{vhdxPath}' while {preLock.OccupyingProcesses.Count} process(es) or open handles hold the volume. Close those processes or re-run with '--force'.",
+                        json,
+                        preLock.OccupyingProcesses);
+                    return ExitCodes.VolumeLocked;
+                }
+
+                if (!yes)
+                {
+                    if (!json)
+                    {
+                        _formatter.WriteLockInspection(preLock, json: false);
+                    }
+                    var prompt = force
+                        ? $"Force-flush, invalidate open handles ({preLock.OccupyingProcesses.Count} known process(es)), and detach '{vhdxPath}'? [y/N]: "
+                        : $"Flush and detach '{vhdxPath}'? [y/N]: ";
+                    if (!_confirmPrompt(prompt))
+                    {
+                        _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Detach cancelled by user (pass --yes for non-interactive execution).", json);
+                        return ExitCodes.CancelledByUser;
+                    }
+                }
+
+                _hardenElevatedPrivileges();
+                var result = _orchestrator.DetachVhdx(new DetachWorkflowOptions(
+                    VhdxPath: vhdxPath,
+                    ForceDismount: force,
+                    TerminateUserProcesses: killUsers), ct);
+                _formatter.WriteDetachResult(result, json);
+                return ExitCodes.Success;
+            });
+        });
+
+        return cmd;
+    }
+
     private Command BuildCompactCommand(Option<bool> jsonOption)
     {
         var vhdxArg = new Argument<string>("vhdx") { Description = "Path to the target .vhdx file." };
         var noRetrimOpt = new Option<bool>("--no-retrim") { Description = "Skip ReTrim (TRIM/UNMAP) before CompactVirtualDisk." };
         var noZeroScanOpt = new Option<bool>("--no-zero-scan") { Description = "Pass COMPACT_VIRTUAL_DISK_FLAG_NO_ZERO_SCAN (faster trim-only compaction)." };
+        var forceDismountOpt = new Option<bool>("--force-dismount") { Description = "Flush buffers, invalidate open volume handles (FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE), and detach if the volume is in use." };
         var dryRunOpt = new Option<bool>("--dry-run") { Description = "Preview the compact plan without modifying the VHDX." };
         var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
 
@@ -229,6 +382,7 @@ public sealed class CliApplication
         cmd.Add(vhdxArg);
         cmd.Add(noRetrimOpt);
         cmd.Add(noZeroScanOpt);
+        cmd.Add(forceDismountOpt);
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
 
@@ -237,13 +391,23 @@ public sealed class CliApplication
             var vhdxPath = parseResult.GetValue(vhdxArg)!;
             var reTrim = !parseResult.GetValue(noRetrimOpt);
             var zeroScan = !parseResult.GetValue(noZeroScanOpt);
+            var forceDismount = parseResult.GetValue(forceDismountOpt);
             var dryRun = parseResult.GetValue(dryRunOpt);
             var yes = parseResult.GetValue(yesOpt);
             var json = parseResult.GetValue(jsonOption);
 
             return ExecuteGuarded(json, () =>
             {
-                var options = new CompactWorkflowOptions(vhdxPath, ReTrimBeforeCompact: reTrim, ZeroScan: zeroScan);
+                if (PrivilegeManager.IsAdministrator())
+                {
+                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                }
+
+                var options = new CompactWorkflowOptions(
+                    vhdxPath,
+                    ReTrimBeforeCompact: reTrim,
+                    ZeroScan: zeroScan,
+                    ForceDismount: forceDismount);
                 var plan = _orchestrator.PlanCompact(options, ct);
 
                 if (dryRun)
@@ -329,6 +493,10 @@ public sealed class CliApplication
         {
             Description = "Skip read-only quiesce remount for a live RW mounted source (RebuildAndMigrate only; risk of inconsistent copy)."
         };
+        var forceDismountOpt = new Option<bool>("--force-dismount")
+        {
+            Description = "If the mounted volume has open handles, flush buffers and force-dismount (FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE) before detaching and shrinking."
+        };
         var noRestoreMountsOpt = new Option<bool>("--no-restore-mounts")
         {
             Description = "Do not automatically restore original drive letters and mount points after shrink."
@@ -355,6 +523,7 @@ public sealed class CliApplication
         cmd.Add(noHashVerifyOpt);
         cmd.Add(deleteBackupOpt);
         cmd.Add(allowOnlineSourceOpt);
+        cmd.Add(forceDismountOpt);
         cmd.Add(noRestoreMountsOpt);
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
@@ -380,6 +549,7 @@ public sealed class CliApplication
             var noHashVerify = parseResult.GetValue(noHashVerifyOpt);
             var deleteBackup = parseResult.GetValue(deleteBackupOpt);
             var allowOnline = parseResult.GetValue(allowOnlineSourceOpt);
+            var forceDismount = parseResult.GetValue(forceDismountOpt);
             var restoreMounts = !parseResult.GetValue(noRestoreMountsOpt);
             var dryRun = parseResult.GetValue(dryRunOpt);
             var yes = parseResult.GetValue(yesOpt);
@@ -457,6 +627,11 @@ public sealed class CliApplication
                     return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
                 }
 
+                if (PrivilegeManager.IsAdministrator())
+                {
+                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                }
+
                 var options = new ShrinkWorkflowOptions(
                     VhdxPath: vhdxPath,
                     TargetVirtualSizeBytes: parsedSize.Bytes,
@@ -469,7 +644,8 @@ public sealed class CliApplication
                     StagingDirectory: stagingDir,
                     ReclaimExcessMetadataPools: reclaimPools,
                     ReclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
-                    PreserveCheckpointOnCancel: pauseOnCancel);
+                    PreserveCheckpointOnCancel: pauseOnCancel,
+                    ForceDismount: forceDismount);
 
                 var plan = _orchestrator.PlanShrink(options, ct);
 
