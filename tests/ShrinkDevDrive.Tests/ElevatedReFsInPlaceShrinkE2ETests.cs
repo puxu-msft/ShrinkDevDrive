@@ -58,9 +58,9 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
             sandbox.AddMountPointAndWait(mountDir, vol.VolumeGuidPath);
 
             // 2. Fill lower bands (< 2 GiB) with temporary filler files so subsequent retained files
-            //    are forced into high bands (>= 2 GiB, Band >= 31).
+            //    are forced into high bands (>= 2 GiB, Band >= 30).
             var fillerPaths = new List<string>();
-            for (var i = 0; i < 28; i++)
+            for (var i = 0; i < 24; i++)
             {
                 var fp = Path.Combine(mountDir, $"filler_{i:D2}.bin");
                 ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 100 + i);
@@ -91,9 +91,9 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
             {
                 File.Delete(fp);
             }
-            // Wait until refs.sys commits asynchronous extent deallocations for the 1.75 GiB deleted filler,
-            // then advance BOTH Active and Standby checkpoints past the deleted fillers before final dismount.
-            try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
+            // Wait until refs.sys commits asynchronous extent deallocations for the deleted filler
+            // (avoid Optimize-Volume -SlabConsolidate here so refs.sys does not scatter retained files
+            // across >15 partial containers on Windows Server 2025), then advance both checkpoints.
             VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
             VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountDir, freeBeforeDelete, (ulong)fillerPaths.Count * 64 * MiB, timeoutMs: 20000, minReclaimedRatio: 0.95);
             ReFsInPlaceE2EHelpers.AdvanceReFsDualCheckpoints(sandbox, vol.VolumeGuidPath, mountDir);
@@ -1245,10 +1245,10 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
                 AssignDriveLetter: false));
             sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
-            // Fill first ~1.75 GiB with temporary filler files (keeping peak utilization ~60% so refs.sys
+            // Fill first ~1.5 GiB with temporary filler files (keeping peak utilization modest so refs.sys
             // never spills user data into tail FlagSystemFixed band 62) so all 4 retained files land in high region (>= 2 GiB).
             var fillers = new List<string>();
-            for (var i = 0; i < 28; i++)
+            for (var i = 0; i < 24; i++)
             {
                 var fp = Path.Combine(mountInit, $"filler_{i:D2}.bin");
                 ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 5100 + i);
@@ -1273,7 +1273,6 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
             {
                 File.Delete(fp);
             }
-            try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
             VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
             VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB, timeoutMs: 20000, minReclaimedRatio: 0.95);
             ReFsInPlaceE2EHelpers.AdvanceReFsDualCheckpoints(sandbox, vol.VolumeGuidPath, mountInit);
@@ -1653,6 +1652,9 @@ internal static class ReFsInPlaceE2EHelpers
         var buf = new byte[4 * 1024 * 1024];
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        // Pre-allocate target length upfront so ReFS allocates contiguous container extents instead of
+        // fragmenting repeated 4 MiB growth writes across many partially-filled 64 MiB containers.
+        fs.SetLength(sizeBytes);
         var remaining = sizeBytes;
         while (remaining > 0)
         {
