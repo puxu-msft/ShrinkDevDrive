@@ -231,14 +231,16 @@ public sealed partial class ReFsInPlaceShrinker
 
             var isEmptyTemplate = origStart0 == 0 && origLen0 == 0 && origType0 == 0
                 && origStart1 == 0 && origLen1 == 0 && origType1 == 0;
-            var regionSpanMatchesTotal = origTotalClusters == 0
-                || (origLen0 <= ulong.MaxValue - origLen1 && origLen0 + origLen1 == origTotalClusters);
+            // On small volumes (2-4 GiB), E0+E1 covers 100% of origTotalClusters; on very large volumes
+            // (e.g. 64 TiB), ReFS formats E0 (3%) + E1 (7%) = 10% of origTotalClusters, so E0+E1 <= origTotalClusters.
+            var regionSpanWithinTotal = origTotalClusters == 0
+                || (origLen0 <= ulong.MaxValue - origLen1 && origLen0 + origLen1 <= origTotalClusters);
             var isKnownTwoEntryLayout = origStart0 == 0
                 && origLen0 > 0
                 && origType0 != 0
                 && (origType0 & 0xFF00) == 0
                 && (origLen1 == 0 || (origStart1 == origLen0 && origType1 == (ushort)(origType0 | 0x0100)))
-                && regionSpanMatchesTotal;
+                && regionSpanWithinTotal;
 
             if (!isEmptyTemplate && !isKnownTwoEntryLayout)
             {
@@ -249,7 +251,11 @@ public sealed partial class ReFsInPlaceShrinker
 
             // Preserve source volume region boundary and OS region type flags across Windows builds
             // (e.g. Win11 Build 26300 uses 0x0029/0x0129, Windows Server 2025 Build 26100 uses 0x0011/0x0111).
-            var region0Boundary = isEmptyTemplate ? 0x8000UL : origLen0;
+            // When shrinking a multi-region volume below its original E0 boundary (e.g. 64 TiB E0=3% ~1,968 GiB
+            // shrunk to 1,500 GiB), fall back to the 0x8000 boundary so both regions remain populated.
+            var region0Boundary = isEmptyTemplate || (origLen1 > 0 && origLen0 >= newTotalClusters)
+                ? 0x8000UL
+                : origLen0;
             var region0Type = isEmptyTemplate ? (ushort)0x0029 : origType0;
             var region1Type = isEmptyTemplate
                 ? (ushort)0x0129

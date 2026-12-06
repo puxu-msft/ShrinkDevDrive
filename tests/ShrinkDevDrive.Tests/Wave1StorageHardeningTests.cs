@@ -1078,7 +1078,19 @@ public sealed class Wave1StorageHardeningTests : IDisposable
         Assert.Equal(0x4000UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleTwoRegion.AsSpan(0x7A, 8)));
         Assert.Equal((ushort)0x0111, BinaryPrimitives.ReadUInt16LittleEndian(outSingleTwoRegion.AsSpan(0x82, 2)));
 
-        // 4. Empty template falls back to default 0x8000 / 0x0029 / 0x0129 while preserving trailing bytes
+        // 4. Large 64 TiB volume where E0 (3%) + E1 (7%) = 10% < origTotalClusters:
+        //    shrinking below origLen0 (e.g. 64 TiB -> 1500 GiB) preserves source flags and scales boundary to 0x8000
+        var large64TiB = MakeDesc(0x3FFFFC000UL, 0UL, 0x1EC08000UL, 0x0029, 0x1EC08000UL, 0x47AE4000UL, 0x0129);
+        var out1500GiB = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(large64TiB, 0x17700000UL, 0x17000000UL, 0x10000UL);
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(out1500GiB.AsSpan(0x60, 8)));
+        Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(out1500GiB.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0029, BinaryPrimitives.ReadUInt16LittleEndian(out1500GiB.AsSpan(0x70, 2)));
+        Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(out1500GiB.AsSpan(0x72, 8)));
+        Assert.Equal(0x176F8000UL, BinaryPrimitives.ReadUInt64LittleEndian(out1500GiB.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0x0129, BinaryPrimitives.ReadUInt16LittleEndian(out1500GiB.AsSpan(0x82, 2)));
+        Assert.Equal(0xCA, out1500GiB[0x84]);
+
+        // 5. Empty template falls back to default 0x8000 / 0x0029 / 0x0129 while preserving trailing bytes
         var emptyTemplate = MakeDesc(0UL, 0UL, 0UL, 0, 0UL, 0UL, 0);
         var outEmpty = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(emptyTemplate, 0x18000UL, 0x8000UL, 0x1000UL);
         Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(outEmpty.AsSpan(0x68, 8)));
@@ -1087,7 +1099,7 @@ public sealed class Wave1StorageHardeningTests : IDisposable
         Assert.Equal((ushort)0x0129, BinaryPrimitives.ReadUInt16LittleEndian(outEmpty.AsSpan(0x82, 2)));
         Assert.Equal(0xCA, outEmpty[0x84]);
 
-        // 5. Malformed / mismatched layouts MUST still throw InvalidDataException
+        // 6. Malformed / mismatched layouts MUST still throw InvalidDataException
         var mismatchedFlags = MakeDesc(0xFC000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0129);
         Assert.Throws<InvalidDataException>(() =>
             ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(mismatchedFlags, 0x7C000UL, 0x40000UL, 0x1000UL));
@@ -1104,9 +1116,9 @@ public sealed class Wave1StorageHardeningTests : IDisposable
         Assert.Throws<InvalidDataException>(() =>
             ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(nonZeroStart0, 0x7C000UL, 0x40000UL, 0x1000UL));
 
-        var totalMismatchExtraRegion = MakeDesc(0x180000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0111);
+        var spanExceedsTotal = MakeDesc(0x80000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0111);
         Assert.Throws<InvalidDataException>(() =>
-            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(totalMismatchExtraRegion, 0x7C000UL, 0x40000UL, 0x1000UL));
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(spanExceedsTotal, 0x7C000UL, 0x40000UL, 0x1000UL));
     }
 
     // -------------------------------------------------------------------------
