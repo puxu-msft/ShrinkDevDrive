@@ -145,6 +145,7 @@ public sealed class AppBridgeDispatcher : IDisposable
     private readonly ConcurrentDictionary<string, ActiveOperationTokens> _activeOperations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CrossProcessTargetLease.CrossProcessTargetLeaseHandle> _retainedUnknownLeases = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, InProcessTargetAdmission> _retainedUnknownAdmissions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _recordedPersistentUnknownKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ExecutionConfirmationSnapshot> _issuedSnapshots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> _latestGenerationByScope = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedSnapshotIds = new(StringComparer.Ordinal);
@@ -215,11 +216,15 @@ public sealed class AppBridgeDispatcher : IDisposable
 
     public bool IsShuttingDown => Volatile.Read(ref _shuttingDown) != 0;
 
-    public bool HasUnsettledOrRunningWorkers => !_retainedUnknownLeases.IsEmpty || !_retainedUnknownAdmissions.IsEmpty;
+    public bool HasUnsettledOrRunningWorkers =>
+        !_retainedUnknownLeases.IsEmpty
+        || !_retainedUnknownAdmissions.IsEmpty
+        || !_recordedPersistentUnknownKeys.IsEmpty;
 
     public IReadOnlyList<string> GetRetainedUnknownLeaseKeys() =>
         _retainedUnknownLeases.Values.SelectMany(l => l.LockedKeys)
             .Concat(_retainedUnknownAdmissions.Values.SelectMany(a => a.Keys))
+            .Concat(_recordedPersistentUnknownKeys.Keys)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(k => k, StringComparer.Ordinal)
             .ToList();
@@ -236,6 +241,11 @@ public sealed class AppBridgeDispatcher : IDisposable
             ReleaseInProcessAdmissionKeys(kv.Value.Keys);
         }
         _retainedUnknownAdmissions.Clear();
+        if (!_recordedPersistentUnknownKeys.IsEmpty)
+        {
+            CrossProcessTargetLease.ClearPersistentUnknownState(_recordedPersistentUnknownKeys.Keys);
+            _recordedPersistentUnknownKeys.Clear();
+        }
     }
 
     private bool TryReserveInProcessAdmission(IReadOnlyList<string> keys, out InProcessTargetAdmission? admission, out string? conflictingKey)
@@ -535,6 +545,17 @@ public sealed class AppBridgeDispatcher : IDisposable
                         return;
                     }
 
+                    if (CrossProcessTargetLease.HasPersistentUnknownState(leaseKeys, out var unknownBlockedKey, out var unknownRecord))
+                    {
+                        PostError(
+                            request.RequestId,
+                            4,
+                            "TARGET_OPERATION_IN_PROGRESS",
+                            $"UNKNOWN_STATE_BARRIER: Target disk/artifact ({unknownBlockedKey}) is locked by a persistent cross-process Unknown-state barrier recorded at {unknownRecord?.RecordedUtc:O} (state={unknownRecord?.TerminalState}, workerPid={unknownRecord?.WorkerProcessId?.ToString() ?? "unknown"}, reason={unknownRecord?.Reason}). Verify Recovery and explicitly clear the barrier before starting '{request.Action}'.",
+                            terminalState: WorkerTerminalState.Rejected);
+                        return;
+                    }
+
                     if (WillMutatingActionRunInProcess(request))
                     {
                         if (!CrossProcessTargetLease.TryAcquire(leaseKeys, out leaseHandle, out var conflictingKey))
@@ -647,7 +668,14 @@ public sealed class AppBridgeDispatcher : IDisposable
             if (errState is WorkerTerminalState.Unknown or WorkerTerminalState.WorkerStillRunning)
             {
                 tokens.WorkerExitConfirmed = false;
-                RetainUnknownWriterState(request.RequestId, leaseHandle, admissionHandle, leaseKeys);
+                RetainUnknownWriterState(
+                    request.RequestId,
+                    leaseHandle,
+                    admissionHandle,
+                    leaseKeys,
+                    action: request.Action,
+                    terminalState: errState,
+                    reason: ex.Message);
             }
             var errCode = hasStructured && !string.IsNullOrWhiteSpace(structuredCode) ? structuredCode : "EXECUTION_FAILED";
             PostError(request.RequestId, 1, errCode, ex.Message, terminalState: errState);
@@ -686,7 +714,11 @@ public sealed class AppBridgeDispatcher : IDisposable
         string requestId,
         CrossProcessTargetLease.CrossProcessTargetLeaseHandle? leaseHandle,
         InProcessTargetAdmission? admissionHandle,
-        IReadOnlyList<string> leaseKeys)
+        IReadOnlyList<string> leaseKeys,
+        string? action = null,
+        WorkerTerminalState terminalState = WorkerTerminalState.Unknown,
+        string? reason = null,
+        int? workerProcessId = null)
     {
         admissionHandle?.RetainOnUnknownTerminalState();
         if (admissionHandle is not null)
@@ -698,16 +730,33 @@ public sealed class AppBridgeDispatcher : IDisposable
         {
             leaseHandle.RetainOnUnknownTerminalState();
             _retainedUnknownLeases[requestId] = leaseHandle;
-            return;
         }
-
-        // If the worker itself is still running, it holds the cross-session OS file lock directly.
-        // If it already exited in an Unknown state without holding the OS lock, acquire & retain the lock here
-        // so external processes remain blocked until explicit operator verification / process termination (SR-18 & SR-24).
-        if (leaseKeys.Count > 0 && CrossProcessTargetLease.TryAcquire(leaseKeys, out var fallbackLease, out _) && fallbackLease is not null)
+        else if (leaseKeys.Count > 0 && CrossProcessTargetLease.TryAcquire(leaseKeys, out var fallbackLease, out _) && fallbackLease is not null)
         {
+            // If the worker already exited in an Unknown state without holding the OS lock, acquire & retain the lock too.
             fallbackLease.RetainOnUnknownTerminalState();
             _retainedUnknownLeases[requestId] = fallbackLease;
+        }
+
+        // R4-02 & SR-24: ALWAYS persist and flush the ACL-protected .unknown-state.json cross-process barrier
+        // immediately — even when a late-exiting worker currently still holds the exclusive OS .lock file
+        // (causing TryAcquire above to return false). Once written, NO third-party App/CLI/Worker can cut in
+        // even after the late-exiting worker releases its OS lock, until explicitly verified and cleared!
+        if (leaseKeys.Count > 0)
+        {
+            CrossProcessTargetLease.RecordPersistentUnknownState(
+                leaseKeys,
+                reason: string.IsNullOrWhiteSpace(reason)
+                    ? $"Mutating action '{action ?? "unknown"}' ended in {terminalState}; manual recovery verification required before releasing lock."
+                    : reason,
+                terminalState: terminalState.ToString(),
+                requestId: requestId,
+                action: action,
+                workerProcessId: workerProcessId);
+            foreach (var key in leaseKeys)
+            {
+                _recordedPersistentUnknownKeys[key] = 1;
+            }
         }
     }
 
@@ -996,7 +1045,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         string targetFileIdentity,
         int processId,
         string creationTimeFileTimeText,
-        string? expectedProcessName)
+        string? expectedProcessName,
+        string? stagingDirectory)
     {
         var canonical = string.Join('|',
             "terminateProcess",
@@ -1004,7 +1054,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             targetFileIdentity,
             processId,
             creationTimeFileTimeText.Trim(),
-            expectedProcessName?.Trim().ToUpperInvariant() ?? string.Empty);
+            expectedProcessName?.Trim().ToUpperInvariant() ?? string.Empty,
+            NormalizeOptionalDirectory(stagingDirectory));
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
@@ -1118,7 +1169,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 }
                 var ftText = IpcFrameCodec.FormatFileTimeText(proc.CreationTimeFileTime.Value);
                 var procKey = $"{proc.ProcessId}:{ftText}";
-                var fp = HashTerminateProcessParameters(termTargetPath, termTargetId, proc.ProcessId, ftText, proc.ProcessName);
+                var fp = HashTerminateProcessParameters(termTargetPath, termTargetId, proc.ProcessId, ftText, proc.ProcessName, stagingDirectory);
                 var procBoundVols = report.Volumes
                     .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
                         && v.OccupyingProcesses.Any(op => op.ProcessId == proc.ProcessId))
@@ -1307,6 +1358,30 @@ public sealed class AppBridgeDispatcher : IDisposable
         };
     }
 
+    /// <summary>
+    /// SR-27: Enforces the exact same side-effect admission boundary as <see cref="WorkerIpcHandler"/>
+    /// on App local non-elevated branches — any active volume lock probe (<c>ProbeActiveVolumeLock=true</c>)
+    /// or read-only VHDX attach (<c>AttachReadOnly=true</c>) MUST execute via the privilege-hardened elevated
+    /// Worker and is hard-refused on direct local pass-through!
+    /// </summary>
+    internal static void EnsureNoSideEffectLocalPassThrough(
+        string action,
+        bool attachReadOnly = false,
+        bool probeActiveVolumeLock = false)
+    {
+        if (attachReadOnly)
+        {
+            throw new ElevationRequiredException(
+                $"SIDE_EFFECT_PROBE_REQUIRES_HARDENED_WORKER: Local non-elevated '{action}' refuses AttachReadOnly=true because attaching a virtual disk has side effects; route through the privilege-hardened elevated Worker (SR-27).");
+        }
+
+        if (probeActiveVolumeLock)
+        {
+            throw new ElevationRequiredException(
+                $"SIDE_EFFECT_PROBE_REQUIRES_HARDENED_WORKER: Local non-elevated '{action}' refuses ProbeActiveVolumeLock=true because FSCTL_LOCK_VOLUME has side effects; set UseElevatedWorker=true to execute through the privilege-hardened elevated Worker (SR-27).");
+        }
+    }
+
     private async Task DispatchActionAsync(
         BridgeRequest request,
         ActiveOperationTokens opTokens,
@@ -1369,6 +1444,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     return;
                 }
 
+                // SR-27: Never allow AttachReadOnly=true to pass through locally!
+                EnsureNoSideEffectLocalPassThrough("inspect", attachReadOnly: p.AttachReadOnly);
                 var localReport = await Task.Run(() => _orchestrator.Inspect(p.VhdxPath, attachReadOnlyIfDetached: false), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, BuildInspectEnvelope(localReport), WorkerTerminalState.Completed);
                 return;
@@ -1393,7 +1470,9 @@ public sealed class AppBridgeDispatcher : IDisposable
                     return;
                 }
 
-                var lockReport = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory, p.ProbeActiveVolumeLock), ct).ConfigureAwait(false);
+                // SR-27: Refuse side-effecting ProbeActiveVolumeLock=true on local non-elevated branch!
+                EnsureNoSideEffectLocalPassThrough("inspectLocks", probeActiveVolumeLock: p.ProbeActiveVolumeLock);
+                var lockReport = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory, probeActiveVolumeLock: false), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, BuildLockReportEnvelope(p.VhdxOrVolumePath, lockReport, p.StagingDirectory), WorkerTerminalState.Completed);
                 return;
             }
@@ -1506,7 +1585,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 var canonicalFt = IpcFrameCodec.FormatFileTimeText(parsedFileTime);
                 var targetId = ComputeCanonicalTargetKey(p.TargetVhdxOrVolumePath, allowDirectoryOrVolumeFallback: true);
                 var procKey = $"{p.ProcessId}:{canonicalFt}";
-                var fp = HashTerminateProcessParameters(p.TargetVhdxOrVolumePath, targetId, p.ProcessId, canonicalFt, p.ExpectedProcessName);
+                var fp = HashTerminateProcessParameters(p.TargetVhdxOrVolumePath, targetId, p.ProcessId, canonicalFt, p.ExpectedProcessName, p.StagingDirectory);
                 var termSnap = ConsumeAndValidateConfirmationSnapshotOrThrow(
                     p.ConfirmationSnapshotId,
                     "terminateProcess",
@@ -1573,8 +1652,10 @@ public sealed class AppBridgeDispatcher : IDisposable
                     return;
                 }
 
+                // SR-27: Refuse side-effecting ProbeActiveVolumeLock=true on local non-elevated planCompact branch!
+                EnsureNoSideEffectLocalPassThrough("planCompact", probeActiveVolumeLock: p.ProbeActiveVolumeLock);
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(
-                    new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock), ct), ct).ConfigureAwait(false);
+                    new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, ProbeActiveVolumeLock: false), ct), ct).ConfigureAwait(false);
                 var localLockEnv = plan.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, plan.LockReport, stagingDirectory: null) : null;
                 PostSuccess(request.RequestId, new
                 {
@@ -1644,6 +1725,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     return;
                 }
 
+                // SR-27: Refuse side-effecting ProbeActiveVolumeLock=true on local non-elevated planShrink branch!
+                EnsureNoSideEffectLocalPassThrough("planShrink", probeActiveVolumeLock: p.ProbeActiveVolumeLock);
                 var opts = new ShrinkWorkflowOptions(
                     VhdxPath: p.VhdxPath,
                     TargetVirtualSizeBytes: parsed.Bytes,
@@ -1659,7 +1742,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                     ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
                     PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
                     ForceDismount: p.ForceDismount,
-                    ProbeActiveVolumeLock: p.ProbeActiveVolumeLock);
+                    ProbeActiveVolumeLock: false);
 
                 var localPlan = await Task.Run(() => _orchestrator.PlanShrink(opts, ct), ct).ConfigureAwait(false);
                 var localLockEnv = localPlan.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, localPlan.LockReport, p.StagingDirectory) : null;
@@ -2064,12 +2147,20 @@ public sealed class AppBridgeDispatcher : IDisposable
         opTokens.LastObservedTerminalState = outcome.TerminalState;
         opTokens.WorkerExitConfirmed = outcome.WorkerProcessExited;
 
-        // SR-18 & SR-24: Retain both in-process admission AND cross-session target lease whenever worker terminal state
-        // is Unknown or WorkerStillRunning (or process exit was not confirmed)!
+        // SR-18 & SR-24 & R4-02: Retain in-process admission, OS lease (if available), AND persistent
+        // cross-process .unknown-state.json barrier whenever worker terminal state is Unknown or WorkerStillRunning!
         if (!outcome.WorkerProcessExited
             || outcome.TerminalState is WorkerTerminalState.Unknown or WorkerTerminalState.WorkerStillRunning)
         {
-            RetainUnknownWriterState(requestId, leaseHandle, admissionHandle, leaseKeys);
+            RetainUnknownWriterState(
+                requestId,
+                leaseHandle,
+                admissionHandle,
+                leaseKeys,
+                action: opTokens.Action,
+                terminalState: outcome.TerminalState,
+                reason: outcome.ErrorMessage,
+                workerProcessId: outcome.WorkerProcessId);
         }
 
         if (outcome.Success)

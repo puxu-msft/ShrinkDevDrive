@@ -26,7 +26,8 @@ public sealed record WorkerExecutionOutcome(
     IReadOnlyList<IpcProgressPayload> ProgressHistory,
     IReadOnlyList<IpcLogPayload> Logs,
     WorkerTerminalState TerminalState = WorkerTerminalState.Unknown,
-    bool WorkerProcessExited = true)
+    bool WorkerProcessExited = true,
+    int? WorkerProcessId = null)
 {
     public T? DeserializeResult<T>() =>
         Result is { } elem ? elem.Deserialize<T>(IpcFrameCodec.JsonOptions) : default;
@@ -113,13 +114,20 @@ public sealed class WorkerIpcClient
                 },
                 waitForExitConfirmed: timeout => workerProcess is null || WaitForProcessExitConfirmed(workerProcess, timeout, connectedClientPid),
                 wasWorkerLaunched: () => workerProcess is not null,
-                exitTimeout: exitTimeout).ConfigureAwait(false);
+                exitTimeout: exitTimeout,
+                getWorkerPid: () => connectedClientPid.HasValue ? (int)connectedClientPid.Value : SafeGetPid(workerProcess)).ConfigureAwait(false);
         }
         finally
         {
             PipeSecurityHelper.SecureDeleteTokenFile(tokenFilePath);
             workerProcess?.Dispose();
         }
+    }
+
+    private static int? SafeGetPid(Process? proc)
+    {
+        if (proc is null) return null;
+        try { return proc.Id; } catch { return null; }
     }
 
     /// <summary>
@@ -132,17 +140,20 @@ public sealed class WorkerIpcClient
         Func<Task<WorkerExecutionOutcome>> sessionRunner,
         Func<TimeSpan, bool> waitForExitConfirmed,
         Func<bool> wasWorkerLaunched,
-        TimeSpan exitTimeout)
+        TimeSpan exitTimeout,
+        Func<int?>? getWorkerPid = null)
     {
         try
         {
             var outcome = await sessionRunner().ConfigureAwait(false);
             var exitedConfirmed = waitForExitConfirmed(exitTimeout);
-            return ApplyWorkerExitOutcome(outcome, exitedConfirmed);
+            var workerPid = outcome.WorkerProcessId ?? getWorkerPid?.Invoke();
+            return ApplyWorkerExitOutcome(outcome with { WorkerProcessId = workerPid }, exitedConfirmed);
         }
         catch (Exception ex) when (wasWorkerLaunched())
         {
             var exitedConfirmed = waitForExitConfirmed(exitTimeout);
+            var workerPid = getWorkerPid?.Invoke();
             if (!exitedConfirmed)
             {
                 return new WorkerExecutionOutcome(
@@ -156,7 +167,8 @@ public sealed class WorkerIpcClient
                     ProgressHistory: Array.Empty<IpcProgressPayload>(),
                     Logs: Array.Empty<IpcLogPayload>(),
                     TerminalState: WorkerTerminalState.WorkerStillRunning,
-                    WorkerProcessExited: false);
+                    WorkerProcessExited: false,
+                    WorkerProcessId: workerPid);
             }
 
             if (ex is UnauthorizedAccessException)
@@ -176,7 +188,8 @@ public sealed class WorkerIpcClient
                 ProgressHistory: Array.Empty<IpcProgressPayload>(),
                 Logs: Array.Empty<IpcLogPayload>(),
                 TerminalState: WorkerTerminalState.Unknown,
-                WorkerProcessExited: true);
+                WorkerProcessExited: true,
+                WorkerProcessId: workerPid);
         }
     }
 

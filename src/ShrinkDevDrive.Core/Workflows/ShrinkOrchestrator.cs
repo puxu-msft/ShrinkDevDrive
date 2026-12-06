@@ -400,13 +400,24 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             .Select(NormalizeVolumeGuidKey)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        if (requestedBoundSet.Count > 0 && !requestedBoundSet.IsSubsetOf(liveVolumeGuidSet))
+        // SR-15: Hard-reject empty BoundVolumeGuidPaths on standalone process termination too —
+        // NEVER silently substitute all live volumes!
+        if (requestedBoundSet.Count == 0)
+        {
+            return new TerminatedProcessOutcome(
+                target.ProcessId,
+                target.ExpectedProcessName ?? $"PID {target.ProcessId}",
+                false,
+                $"Refused (fail-closed, BOUND_VOLUME_GUIDS_REQUIRED): standalone process termination on '{vhdxOrVolumePath}' requires non-empty BoundVolumeGuidPaths bound to the approved target volume(s); empty volume bindings cannot default to all live volumes (SR-15).");
+        }
+
+        if (!requestedBoundSet.IsSubsetOf(liveVolumeGuidSet))
         {
             return new TerminatedProcessOutcome(target.ProcessId, target.ExpectedProcessName ?? $"PID {target.ProcessId}", false,
                 $"Refused (fail-closed): approved bound volume GUID(s) do not match live volumes on target '{vhdxOrVolumePath}' (BOUND_VOLUME_MISMATCH, SR-15).");
         }
 
-        var effectiveBoundSet = requestedBoundSet.Count > 0 ? requestedBoundSet : liveVolumeGuidSet;
+        var effectiveBoundSet = requestedBoundSet;
         var liveOccupiers = liveReport.Volumes
             .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
                 && effectiveBoundSet.Contains(NormalizeVolumeGuidKey(v.VolumeGuidPath!)))
@@ -710,15 +721,28 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         return trimmed.EndsWith('\\') ? trimmed : trimmed + "\\";
     }
 
-    private void EnsureDiskVolumesOnlineVerified(
+    internal void EnsureDiskVolumesOnlineVerified(
         uint diskNumber,
-        IReadOnlyCollection<string>? expectedVolumeGuids = null,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
         bool requireAtLeastOneVolume = true,
         IReadOnlyCollection<string>? expectedMountPaths = null)
     {
+        // SR-14: Refuse empty expectedVolumeGuids strictly BEFORE issuing ANY IOCTL_VOLUME_ONLINE!
+        var normalizedExpected = expectedVolumeGuids?
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(NormalizeVolumeGuidKey)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList() ?? [];
+        if (normalizedExpected.Count == 0)
+        {
+            throw new ArgumentException(
+                $"EXPECTED_VOLUMES_REQUIRED: Refusing to issue IOCTL_VOLUME_ONLINE on disk {diskNumber} without an explicit non-empty expectedVolumeGuids set (SR-14).",
+                nameof(expectedVolumeGuids));
+        }
+
         var outcomes = _volume.EnsureDiskVolumesOnlineChecked(
             diskNumber,
-            expectedVolumeGuids is { Count: > 0 } ? expectedVolumeGuids : null,
+            normalizedExpected,
             requireAtLeastOneVolume,
             expectedMountPaths is { Count: > 0 } ? expectedMountPaths : null);
         var failed = outcomes.Where(o => !o.OnlineSucceeded).ToList();
@@ -727,6 +751,36 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             var details = string.Join("; ", failed.Select(f => $"{f.VolumeGuidPath}: {f.Diagnostic ?? $"Win32 error {f.Win32ErrorCode}"}"));
             throw new InvalidOperationException(
                 $"Failed to verify {failed.Count} volume(s)/mount(s) online on disk {diskNumber}: {details}");
+        }
+    }
+
+    private void EnsureDiskVolumesOnlineIfExpectedOrVerifyAlreadyMounted(
+        uint diskNumber,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
+        IReadOnlyCollection<string>? expectedMountPaths = null)
+    {
+        var normalizedExpected = expectedVolumeGuids?
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(NormalizeVolumeGuidKey)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList() ?? [];
+        if (normalizedExpected.Count > 0)
+        {
+            EnsureDiskVolumesOnlineVerified(
+                diskNumber,
+                normalizedExpected,
+                requireAtLeastOneVolume: true,
+                expectedMountPaths: expectedMountPaths);
+            return;
+        }
+
+        // SR-14: When no expectedVolumeGuids were known prior to attach (e.g. originally detached VHDX or resume),
+        // perform a read-only probe first rather than blindly firing IOCTL_VOLUME_ONLINE with an empty set!
+        var alreadyMounted = _volume.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false);
+        if (alreadyMounted.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"EXPECTED_VOLUMES_REQUIRED: Disk {diskNumber} has no mounted volumes after attach and no explicit expectedVolumeGuids set was recorded; refusing blind IOCTL_VOLUME_ONLINE (SR-14).");
         }
     }
 
@@ -1279,7 +1333,10 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 if (options.ForceDismount)
                 {
                     Thread.Sleep(400);
-                    var expectedVolGuids = existingVolumes.Select(v => v.VolumeGuidPath).ToList();
+                    var expectedVolGuids = existingVolumes
+                        .Select(v => v.VolumeGuidPath)
+                        .Where(g => !string.IsNullOrWhiteSpace(g))
+                        .ToList();
                     var expectedMounts = existingVolumes
                         .SelectMany(v => v.MountPaths)
                         .Where(m => !string.IsNullOrWhiteSpace(m))
@@ -1288,7 +1345,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     EnsureDiskVolumesOnlineVerified(
                         _volume.ParseDiskNumber(reattachedPhys),
                         expectedVolGuids,
-                        requireAtLeastOneVolume: expectedVolGuids.Count > 0,
+                        requireAtLeastOneVolume: true,
                         expectedMountPaths: expectedMounts);
                 }
                 notes.Add("Re-attached VHDX after compaction.");
@@ -2463,7 +2520,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             try
             {
                 var diskNum = _volume.ParseDiskNumber(roPhys);
-                EnsureDiskVolumesOnlineVerified(diskNum, expectedVolumeGuids, requireAtLeastOneVolume: true);
+                EnsureDiskVolumesOnlineIfExpectedOrVerifyAlreadyMounted(diskNum, expectedVolumeGuids);
                 var mountedVol = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: isDevDrive).FirstOrDefault()
                     ?? throw new InvalidOperationException("Shrunk VHDX attached read-only, but Windows refs.sys did not mount a volume.");
 
@@ -2524,7 +2581,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         Thread.Sleep(600);
 
         var newDiskNum = _volume.ParseDiskNumber(newPhys);
-        EnsureDiskVolumesOnlineVerified(newDiskNum, expectedVolumeGuids, requireAtLeastOneVolume: true);
+        EnsureDiskVolumesOnlineIfExpectedOrVerifyAlreadyMounted(newDiskNum, expectedVolumeGuids);
         var mountedVol = _volume.EnumerateVolumesForDisk(newDiskNum, queryDevDrive: true).FirstOrDefault()
             ?? throw new InvalidOperationException("Post-compaction VHDX attached, but Windows refs.sys did not mount a volume.");
 
@@ -2605,7 +2662,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             Thread.Sleep(400);
 
             var restoredDiskNum = _volume.ParseDiskNumber(restoredPhys);
-            EnsureDiskVolumesOnlineVerified(restoredDiskNum, expectedVolumeGuids, requireAtLeastOneVolume: true);
+            EnsureDiskVolumesOnlineIfExpectedOrVerifyAlreadyMounted(restoredDiskNum, expectedVolumeGuids);
 
             if (restoreDriveLetter && originalMountPaths.Count > 0)
             {
@@ -2831,7 +2888,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             {
                 var liveVhdxInfo = _vhdx.GetInfo(fullPath);
                 var liveVhdxId = liveVhdxInfo.VirtualDiskId != Guid.Empty ? liveVhdxInfo.VirtualDiskId : liveVhdxInfo.Identifier;
-                if (expectedVhdxId != Guid.Empty && liveVhdxId != Guid.Empty && liveVhdxId != expectedVhdxId)
+                if (expectedVhdxId != Guid.Empty && liveVhdxId == Guid.Empty)
+                {
+                    // SR-25: When an expected VHDX identity existed before mutation, double-empty read-back IDs
+                    // MUST be reported honestly as Unknown / unverified (NEVER as confirmed capacity)!
+                    vhdxIdentityMismatchNote = $"VHDX identity unverified (expected {expectedVhdxId}, observed empty VirtualDiskId and empty Identifier; SR-25)";
+                }
+                else if (expectedVhdxId != Guid.Empty && liveVhdxId != expectedVhdxId)
                 {
                     vhdxIdentityMismatchNote = $"VHDX identity mismatch (expected {expectedVhdxId}, observed {liveVhdxId})";
                 }
@@ -3168,12 +3231,31 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             Thread.Sleep(500);
 
             var dstDiskNum = _volume.ParseDiskNumber(dstPhysical);
-            var dstVolume = _volume.InitializePartitionAndFormat(new FormatDiskRequest(
-                DiskNumber: dstDiskNum,
-                FileSystemKind: targetFsKind,
-                Label: sourceVolume.Label,
-                AllocationUnitSizeBytes: sourceVolume.ClusterSizeBytes > 0 ? sourceVolume.ClusterSizeBytes : null,
-                AssignDriveLetter: false), cancellationToken);
+            VolumeInfo dstVolume;
+            try
+            {
+                dstVolume = _volume.InitializePartitionAndFormat(new FormatDiskRequest(
+                    DiskNumber: dstDiskNum,
+                    FileSystemKind: targetFsKind,
+                    Label: sourceVolume.Label,
+                    AllocationUnitSizeBytes: sourceVolume.ClusterSizeBytes > 0 ? sourceVolume.ClusterSizeBytes : null,
+                    AssignDriveLetter: false), cancellationToken);
+            }
+            catch (OperationCanceledException oce)
+            {
+                // SR-18: Child subprocess exit does NOT prove Storage provider left the disk untouched;
+                // explicitly read back live disk/partition/volume state before propagating!
+                var postCancelObservation = ObservePostCancelStorageDiskState(dstDiskNum, "InitializePartitionAndFormat");
+                notes.Add(postCancelObservation);
+                var wrapped = new OperationCanceledException(
+                    $"STORAGE_PROVIDER_POST_STATE_VERIFICATION_REQUIRED: Staging partition/format on disk {dstDiskNum} was cancelled; {postCancelObservation} Cause: {oce.Message}",
+                    oce,
+                    cancellationToken);
+                throw TerminalStateMetadata.Attach(
+                    wrapped,
+                    WorkerTerminalState.RecoveryRequired,
+                    "STORAGE_PROVIDER_POST_STATE_VERIFICATION_REQUIRED");
+            }
 
             notes.Add($"Created & formatted staging {targetFsKind} VHDX ({FormatBytes(alignedTargetSize)}, cluster={dstVolume.ClusterSizeBytes} B).");
 
@@ -3366,6 +3448,35 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
             throw;
         }
+    }
+
+    internal string ObservePostCancelStorageDiskState(uint diskNumber, string operationName)
+    {
+        string layoutSummary;
+        try
+        {
+            var layout = _volume.GetDiskLayout(diskNumber);
+            layoutSummary = $"diskStyle={layout.Style}, diskId={layout.DiskId}, partitionCount={layout.Partitions.Count}";
+        }
+        catch (Exception ex)
+        {
+            layoutSummary = $"disk layout read-back failed ({ex.Message})";
+        }
+
+        string volumesSummary;
+        try
+        {
+            var vols = _volume.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false);
+            volumesSummary = vols.Count == 0
+                ? "mountedVolumes=0"
+                : $"mountedVolumes={vols.Count} [{string.Join(", ", vols.Select(v => $"{v.VolumeGuidPath}({v.FileSystem})"))}]";
+        }
+        catch (Exception ex)
+        {
+            volumesSummary = $"volume enumeration failed ({ex.Message})";
+        }
+
+        return $"Post-cancel live Storage read-back for {operationName} on disk {diskNumber}: {layoutSummary}; {volumesSummary} (child process exit alone does not confirm unmodified disk state, SR-18).";
     }
 
     private void EnsureForceDismountSafe(IReadOnlyList<VolumeInfo> volumes, string? stagingDirectory)

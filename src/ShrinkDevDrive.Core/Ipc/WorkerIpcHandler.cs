@@ -329,13 +329,19 @@ public sealed class WorkerIpcHandler
                 {
                     if (!CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
                     {
+                        PersistentUnknownStateRecord? unknownRec = null;
+                        var unknownBlocked = !string.IsNullOrWhiteSpace(conflictingKey)
+                            && CrossProcessTargetLease.TryGetPersistentUnknownState(conflictingKey, out unknownRec);
+                        var conflictMsg = unknownBlocked
+                            ? $"UNKNOWN_STATE_BARRIER: Target '{conflictingKey}' is locked by a persistent cross-process Unknown-state barrier recorded at {unknownRec?.RecordedUtc:O} (state={unknownRec?.TerminalState}, reason={unknownRec?.Reason}). Verify Recovery and explicitly clear the barrier before running mutating operations."
+                            : $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'.";
                         await SendErrorAsync(
                             pipe,
                             writeLock,
                             request.RequestId,
                             4,
                             "TARGET_OPERATION_IN_PROGRESS",
-                            $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'.",
+                            conflictMsg,
                             hardeningReport,
                             terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
                         return 4;

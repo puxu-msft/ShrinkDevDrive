@@ -2429,6 +2429,61 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return (secondReportedCount, Failed: false, Truncated: false, null);
     }
 
+    private const int Win32ErrorInvalidParameter = 87;
+
+    /// <summary>
+    /// R3-08: Evaluates per-process module scan coverage gaps (process open failure, missing PROCESS_VM_READ,
+    /// or per-module K32GetModuleFileNameExW failure) so uninspectable live processes are NEVER silently
+    /// counted as "zero module hits" and propagate honestly to <see cref="ModuleScanResult.IsIncomplete"/>.
+    /// </summary>
+    internal static (bool Uncovered, string? Diagnostic) EvaluateProcessOpenCoverageGap(
+        int pid,
+        bool openedHandle,
+        int lastOpenWin32Error,
+        bool hasVmRead,
+        int vmReadWin32Error,
+        bool isProcessExited,
+        string? processName = null)
+    {
+        if (!openedHandle)
+        {
+            if (lastOpenWin32Error == Win32ErrorInvalidParameter)
+            {
+                // Process already exited before OpenProcess -> benign race.
+                return (false, null);
+            }
+
+            return (true, $"PID {pid}: OpenProcess failed (Win32 error {lastOpenWin32Error}); executable and loaded-module scan skipped");
+        }
+
+        if (!hasVmRead)
+        {
+            if (isProcessExited)
+            {
+                return (false, null);
+            }
+
+            var label = string.IsNullOrWhiteSpace(processName) ? $"PID {pid}" : $"PID {pid} ({processName})";
+            return (true, $"{label}: OpenProcess lacked PROCESS_VM_READ (Win32 error {vmReadWin32Error}); loaded-module scan skipped");
+        }
+
+        return (false, null);
+    }
+
+    internal static (bool Uncovered, string? Diagnostic) EvaluateModulePathReadGap(
+        int pid,
+        int failedModulePathCount,
+        int firstFailedWin32Error,
+        bool isProcessExited)
+    {
+        if (failedModulePathCount <= 0 || isProcessExited)
+        {
+            return (false, null);
+        }
+
+        return (true, $"PID {pid}: K32GetModuleFileNameExW failed for {failedModulePathCount} module(s) (first Win32 error {firstFailedWin32Error})");
+    }
+
     private static bool IsProcessHandleExited(nint procHandle) =>
         Kernel32Native.WaitForSingleObject(procHandle, 0) == Kernel32Native.WaitObject0;
 
@@ -2475,12 +2530,14 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 }
 
                 var hasVmRead = true;
+                var vmReadOpenErr = 0;
                 var procHandle = Kernel32Native.OpenProcess(
                     Kernel32Native.ProcessQueryInformation | Kernel32Native.ProcessVmRead,
                     false,
                     (uint)pid);
                 if (procHandle == nint.Zero)
                 {
+                    vmReadOpenErr = Marshal.GetLastWin32Error();
                     hasVmRead = false;
                     procHandle = Kernel32Native.OpenProcess(
                         Kernel32Native.ProcessQueryLimitedInformation,
@@ -2490,6 +2547,19 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                 if (procHandle == nint.Zero)
                 {
+                    var limitedOpenErr = Marshal.GetLastWin32Error();
+                    var (openUncovered, openDiag) = EvaluateProcessOpenCoverageGap(
+                        pid,
+                        openedHandle: false,
+                        lastOpenWin32Error: limitedOpenErr,
+                        hasVmRead: false,
+                        vmReadWin32Error: vmReadOpenErr,
+                        isProcessExited: false);
+                    if (openUncovered)
+                    {
+                        Interlocked.Increment(ref failedProcessCount);
+                        if (!string.IsNullOrWhiteSpace(openDiag)) AddDiagnostic(openDiag);
+                    }
                     return scratch;
                 }
 
@@ -2520,6 +2590,20 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                     if (!hasVmRead)
                     {
+                        // R3-08: Missing PROCESS_VM_READ on a live process leaves loaded modules uninspected -> propagate to IsScanIncomplete!
+                        var (vmUncovered, vmDiag) = EvaluateProcessOpenCoverageGap(
+                            pid,
+                            openedHandle: true,
+                            lastOpenWin32Error: 0,
+                            hasVmRead: false,
+                            vmReadWin32Error: vmReadOpenErr,
+                            isProcessExited: IsProcessHandleExited(procHandle),
+                            processName: procName);
+                        if (vmUncovered)
+                        {
+                            Interlocked.Increment(ref failedProcessCount);
+                            if (!string.IsNullOrWhiteSpace(vmDiag)) AddDiagnostic(vmDiag);
+                        }
                         return scratch;
                     }
 
@@ -2559,6 +2643,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                         if (!string.IsNullOrWhiteSpace(diag)) AddDiagnostic(diag);
                     }
 
+                    var failedModulePathReads = 0;
+                    var firstModulePathError = 0;
                     for (var i = 0; i < moduleCount; i++)
                     {
                         var modLen = FastScanNative.K32GetModuleFileNameExW(
@@ -2568,6 +2654,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                             (uint)scratch.PathBuffer.Length);
                         if (modLen == 0)
                         {
+                            if (failedModulePathReads == 0)
+                            {
+                                firstModulePathError = Marshal.GetLastWin32Error();
+                            }
+                            failedModulePathReads++;
                             continue;
                         }
 
@@ -2599,6 +2690,21 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                             VolumeHandleKind.LoadedModule,
                             "LoadedModule"));
                         break;
+                    }
+
+                    if (failedModulePathReads > 0)
+                    {
+                        // R3-08: Unreadable module path(s) on a live process must NOT silently count as "no module hit"!
+                        var (pathUncovered, pathDiag) = EvaluateModulePathReadGap(
+                            pid,
+                            failedModulePathReads,
+                            firstModulePathError,
+                            IsProcessHandleExited(procHandle));
+                        if (pathUncovered)
+                        {
+                            Interlocked.Increment(ref failedProcessCount);
+                            if (!string.IsNullOrWhiteSpace(pathDiag)) AddDiagnostic(pathDiag);
+                        }
                     }
                 }
                 finally

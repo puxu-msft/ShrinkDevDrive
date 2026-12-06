@@ -523,7 +523,12 @@ public sealed partial class VolumeService : IVolumeService
             assignDriveLetter = request.AssignDriveLetter
         });
 
-        var result = RunStaticPowerShell(StaticInitializeAndFormatScript, paramPayload, cancellationToken);
+        var result = RunStaticPowerShell(
+            StaticInitializeAndFormatScript,
+            paramPayload,
+            cancellationToken,
+            requiresStoragePostStateVerificationOnCancel: true,
+            storageOperationName: $"InitializePartitionAndFormat(disk {request.DiskNumber})");
         using var doc = JsonDocument.Parse(result.StdOut.Trim());
         var volPath = doc.RootElement.GetProperty("Path").GetString()
             ?? throw new InvalidOperationException("Format-Volume did not return a volume GUID path.");
@@ -532,7 +537,14 @@ public sealed partial class VolumeService : IVolumeService
         var deadline = Environment.TickCount64 + 5000;
         while (Environment.TickCount64 < deadline)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw BuildStorageProviderPostCancelVerificationRequiredException(
+                    $"InitializePartitionAndFormat(disk {request.DiskNumber})",
+                    childPid: null,
+                    new OperationCanceledException(cancellationToken),
+                    cancellationToken);
+            }
             var quickInfo = GetVolumeInfo(volPath, queryDevDrive: false);
             if (quickInfo is not null && !string.IsNullOrEmpty(quickInfo.FileSystem))
             {
@@ -1082,7 +1094,8 @@ public sealed partial class VolumeService : IVolumeService
             expectedVolumeGuids: expectedVolumeGuids,
             requireAtLeastOneVolume: requireAtLeastOneVolume,
             expectedMountPaths: expectedMountPaths,
-            verifyMountPointAccessible: (mp, verifiedVols) => VerifyMountPointAccessibleOnOs(mp, verifiedVols));
+            verifyMountPointAccessible: (mp, verifiedVols) => VerifyMountPointAccessibleOnOs(mp, verifiedVols),
+            requireExpectedVolumeGuids: true);
     }
 
     internal static IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineCore(
@@ -1093,11 +1106,10 @@ public sealed partial class VolumeService : IVolumeService
         IReadOnlyCollection<string>? expectedVolumeGuids = null,
         bool requireAtLeastOneVolume = true,
         IReadOnlyCollection<string>? expectedMountPaths = null,
-        Func<string, IReadOnlySet<string>, (bool Accessible, string? Diagnostic)>? verifyMountPointAccessible = null)
+        Func<string, IReadOnlySet<string>, (bool Accessible, string? Diagnostic)>? verifyMountPointAccessible = null,
+        bool requireExpectedVolumeGuids = false)
     {
         var outcomes = new List<VolumeOnlineOutcome>();
-        var discoveredVolumes = enumerateSystemVolumes();
-
         var normalizedExpected = expectedVolumeGuids is { Count: > 0 }
             ? expectedVolumeGuids
                 .Where(g => !string.IsNullOrWhiteSpace(g))
@@ -1106,6 +1118,19 @@ public sealed partial class VolumeService : IVolumeService
                 .ToList()
             : new List<string>();
         var expectedSet = new HashSet<string>(normalizedExpected, StringComparer.OrdinalIgnoreCase);
+
+        // SR-14: Hard-reject empty/missing expected volume sets BEFORE enumerating or issuing ANY IOCTL_VOLUME_ONLINE!
+        if (requireExpectedVolumeGuids && normalizedExpected.Count == 0)
+        {
+            outcomes.Add(new VolumeOnlineOutcome(
+                VolumeGuidPath: $@"\\.\PhysicalDrive{diskNumber}",
+                OnlineSucceeded: false,
+                Win32ErrorCode: null,
+                Diagnostic: $"EXPECTED_VOLUMES_REQUIRED: Refusing IOCTL_VOLUME_ONLINE on disk {diskNumber} without an explicit non-empty expectedVolumeGuids set (SR-14)."));
+            return outcomes;
+        }
+
+        var discoveredVolumes = enumerateSystemVolumes();
 
         // Phase 1 (SR-14): Enumerate & verify ALL volumes residing on diskNumber BEFORE issuing ANY IOCTL_VOLUME_ONLINE!
         var matchedVolumesOrdered = new List<(string RawGuid, string NormalizedGuid)>();
@@ -1289,7 +1314,12 @@ public sealed partial class VolumeService : IVolumeService
             partitionNumber,
             newSizeBytes
         });
-        RunStaticPowerShell(StaticResizePartitionScript, paramPayload, cancellationToken);
+        RunStaticPowerShell(
+            StaticResizePartitionScript,
+            paramPayload,
+            cancellationToken,
+            requiresStoragePostStateVerificationOnCancel: true,
+            storageOperationName: $"ResizePartition(disk {diskNumber}, partition #{partitionNumber})");
     }
 
     public void TrustDevDrive(string volumePath, bool forceDismount = false, CancellationToken cancellationToken = default)
@@ -1667,7 +1697,9 @@ public sealed partial class VolumeService : IVolumeService
     internal static ProcessRunResult RunStaticPowerShell(
         string staticScript,
         string jsonParamPayload,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool requiresStoragePostStateVerificationOnCancel = false,
+        string? storageOperationName = null)
     {
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(staticScript));
         var env = new Dictionary<string, string>
@@ -1679,14 +1711,18 @@ public sealed partial class VolumeService : IVolumeService
             ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
             throwOnError: true,
             environmentOverrides: env,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            requiresStoragePostStateVerificationOnCancel: requiresStoragePostStateVerificationOnCancel,
+            storageOperationName: storageOperationName);
     }
 
     /// <summary>
     /// Runs a trusted system executable via ArgumentList (zero shell interpolation) and GUARANTEES
     /// terminating the entire child process tree and verifying OS exit confirmation if cancellation fires (SR-14 &amp; SR-18 &amp; SR-23).
     /// Throws an explicit <see cref="TimeoutException"/> if child process termination cannot be confirmed so callers
-    /// know a background storage operation may still be running.
+    /// know a background storage operation may still be running. For mutating Storage provider operations
+    /// (<paramref name="requiresStoragePostStateVerificationOnCancel"/>), cancellation after launch ALWAYS marks
+    /// the outcome as requiring live disk/partition/volume read-back confirmation (SR-18).
     /// </summary>
     internal static ProcessRunResult RunProcess(
         string fileName,
@@ -1694,7 +1730,9 @@ public sealed partial class VolumeService : IVolumeService
         bool throwOnError,
         IReadOnlyDictionary<string, string>? environmentOverrides = null,
         CancellationToken cancellationToken = default,
-        int killWaitTimeoutMs = 5000)
+        int killWaitTimeoutMs = 5000,
+        bool requiresStoragePostStateVerificationOnCancel = false,
+        string? storageOperationName = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -1746,6 +1784,14 @@ public sealed partial class VolumeService : IVolumeService
                 terminationError,
                 effectiveWaitMs,
                 oce);
+            if (requiresStoragePostStateVerificationOnCancel)
+            {
+                throw BuildStorageProviderPostCancelVerificationRequiredException(
+                    storageOperationName ?? Path.GetFileName(fileName),
+                    childPid,
+                    oce,
+                    cancellationToken);
+            }
             throw;
         }
 
@@ -1759,6 +1805,25 @@ public sealed partial class VolumeService : IVolumeService
         }
 
         return new ProcessRunResult(process.ExitCode, stdOut, stdErr);
+    }
+
+    internal static OperationCanceledException BuildStorageProviderPostCancelVerificationRequiredException(
+        string operationName,
+        int? childPid,
+        OperationCanceledException inner,
+        CancellationToken cancellationToken)
+    {
+        var pidText = childPid.HasValue ? $" (PID {childPid.Value})" : string.Empty;
+        var ex = new OperationCanceledException(
+            $"STORAGE_PROVIDER_POST_STATE_VERIFICATION_REQUIRED: Storage provider operation '{operationName}'{pidText} was cancelled and the child subprocess exited, " +
+            "but subprocess exit does NOT prove disk/partition/volume metadata remained unmodified. " +
+            "Read back live target disk/partition/volume state to confirm actual post-cancel state (SR-18).",
+            inner,
+            cancellationToken);
+        return ShrinkDevDrive.Core.Ipc.TerminalStateMetadata.Attach(
+            ex,
+            ShrinkDevDrive.Core.Ipc.WorkerTerminalState.RecoveryRequired,
+            "STORAGE_PROVIDER_POST_STATE_VERIFICATION_REQUIRED");
     }
 
     internal static void EnsureChildProcessTerminationConfirmedOrThrow(
@@ -1775,9 +1840,13 @@ public sealed partial class VolumeService : IVolumeService
         }
 
         var pidText = childPid.HasValue ? $" (PID {childPid.Value})" : string.Empty;
-        throw new TimeoutException(
+        var timeoutEx = new TimeoutException(
             $"Cancellation was requested for storage child process '{processName}'{pidText}, but terminating the child process tree could NOT be confirmed within {waitTimeoutMs} ms ({terminationError ?? "unknown termination failure"}). Background storage subprocess may still be running.",
             triggerException);
+        throw ShrinkDevDrive.Core.Ipc.TerminalStateMetadata.Attach(
+            timeoutEx,
+            ShrinkDevDrive.Core.Ipc.WorkerTerminalState.RecoveryRequired,
+            "STORAGE_SUBPROCESS_TERMINATION_UNCONFIRMED");
     }
 
     internal readonly record struct ProcessRunResult(int ExitCode, string StdOut, string StdErr);

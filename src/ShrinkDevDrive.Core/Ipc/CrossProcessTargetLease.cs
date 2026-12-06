@@ -4,11 +4,30 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.Ipc;
+
+/// <summary>
+/// Cross-process persistent unknown-state barrier record stored alongside the OS lock file
+/// (<c>lease-&lt;256-bit-sha256&gt;.unknown-state.json</c>, ACL-protected to Current User SID + Administrators).
+/// Prevents any other process (App/CLI/Worker) from acquiring a write lease after a late-exiting
+/// worker drops its OS file lock without a confirmed terminal state (R4-02 &amp; SR-24).
+/// </summary>
+public sealed record PersistentUnknownStateRecord(
+    string CanonicalKey,
+    string Reason,
+    DateTimeOffset RecordedUtc,
+    string TerminalState,
+    int HostProcessId,
+    int HostSessionId,
+    string? RequestId = null,
+    string? Action = null,
+    int? WorkerProcessId = null,
+    string? TargetDescription = null);
 
 /// <summary>
 /// Cross-process AND cross-Windows-Session exclusive target lease backed by ACL-protected exclusive
@@ -20,10 +39,26 @@ namespace ShrinkDevDrive.Core.Ipc;
 /// </summary>
 public static class CrossProcessTargetLease
 {
+    private const uint CreateAlways = 2;
     private const uint OpenAlways = 4;
     private const int Win32ErrorAccessDenied = 5;
     private const int Win32ErrorSharingViolation = 32;
     private const int Win32ErrorLockViolation = 33;
+
+    private static readonly JsonSerializerOptions UnknownStateJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly AsyncLocal<string?> LockDirectoryOverrideLocal = new();
+
+    internal static string? LockDirectoryOverrideForTest
+    {
+        get => LockDirectoryOverrideLocal.Value;
+        set => LockDirectoryOverrideLocal.Value = value;
+    }
 
     internal sealed class AcquiredLockEntry(string lockFilePath, FileStream lockStream)
     {
@@ -87,20 +122,306 @@ public static class CrossProcessTargetLease
     }
 
     public static string GetDefaultLockDirectory() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ShrinkDevDrive",
-            "locks");
+        !string.IsNullOrWhiteSpace(LockDirectoryOverrideLocal.Value)
+            ? Path.GetFullPath(LockDirectoryOverrideLocal.Value)
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ShrinkDevDrive",
+                "locks");
 
-    public static string ComputeLockFilePath(string canonicalKey, string? lockDirectoryOverride = null)
+    private static string ResolveLockDirectory(string? lockDirectoryOverride) =>
+        string.IsNullOrWhiteSpace(lockDirectoryOverride)
+            ? GetDefaultLockDirectory()
+            : Path.GetFullPath(lockDirectoryOverride);
+
+    private static string ComputeCanonicalKeyHash(string canonicalKey)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(canonicalKey);
         var normalized = canonicalKey.Trim().ToUpperInvariant();
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
-        var dir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
-            ? GetDefaultLockDirectory()
-            : Path.GetFullPath(lockDirectoryOverride);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+    }
+
+    public static string ComputeLockFilePath(string canonicalKey, string? lockDirectoryOverride = null)
+    {
+        var hash = ComputeCanonicalKeyHash(canonicalKey);
+        var dir = ResolveLockDirectory(lockDirectoryOverride);
         return Path.Combine(dir, $"lease-{hash}.lock");
+    }
+
+    public static string ComputeUnknownStateFilePath(string canonicalKey, string? lockDirectoryOverride = null)
+    {
+        var hash = ComputeCanonicalKeyHash(canonicalKey);
+        var dir = ResolveLockDirectory(lockDirectoryOverride);
+        return Path.Combine(dir, $"lease-{hash}.unknown-state.json");
+    }
+
+    /// <summary>
+    /// Atomically persists and flushes an ACL-protected <c>.unknown-state.json</c> cross-process barrier
+    /// for every key in <paramref name="canonicalKeys"/> in the same trusted lock directory (R4-02 &amp; SR-24).
+    /// Succeeds even while a late-exiting worker still holds the exclusive OS <c>.lock</c> handle, guaranteeing
+    /// no third-party App/CLI/Worker can cut in after the worker releases its OS lock.
+    /// </summary>
+    public static IReadOnlyList<string> RecordPersistentUnknownState(
+        IEnumerable<string> canonicalKeys,
+        string reason,
+        string terminalState = "Unknown",
+        string? requestId = null,
+        string? action = null,
+        int? workerProcessId = null,
+        string? targetDescription = null,
+        string? lockDirectoryOverride = null)
+    {
+        var orderedKeys = canonicalKeys
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Select(k => k.Trim().ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(k => k, StringComparer.Ordinal)
+            .ToList();
+        if (orderedKeys.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var lockDir = ResolveLockDirectory(lockDirectoryOverride);
+        var needCreateAndAcl = !Directory.Exists(lockDir) || !AclVerifiedLockDirs.ContainsKey(lockDir);
+
+        using var pinnedDirHandle = PipeSecurityHelper.OpenAndVerifyPinnedTrustedDirectory(
+            lockDir,
+            "Cross-process target lease directory",
+            createAndApplyAcl: needCreateAndAcl,
+            out var pinnedDirFinalPath);
+        if (needCreateAndAcl)
+        {
+            AclVerifiedLockDirs[lockDir] = 1;
+        }
+
+        var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
+            ?? throw new InvalidOperationException("Unable to determine current Windows user SID for unknown-state barrier DACL.");
+        var sddl = $"D:P(A;;FA;;;{currentUserSid})(A;;FA;;;BA)";
+        if (!AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                AdvApi32Native.SddlRevision1,
+                out var secDescPtr,
+                out _))
+        {
+            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), pinnedDirFinalPath);
+        }
+
+        var saPtr = nint.Zero;
+        var writtenPaths = new List<string>(orderedKeys.Count);
+        try
+        {
+            var sa = new Kernel32Native.SecurityAttributes
+            {
+                Length = (uint)Marshal.SizeOf<Kernel32Native.SecurityAttributes>(),
+                SecurityDescriptor = secDescPtr,
+                InheritHandle = false
+            };
+            saPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Kernel32Native.SecurityAttributes>());
+            Marshal.StructureToPtr(sa, saPtr, false);
+
+            var hostPid = Environment.ProcessId;
+            var hostSessionId = Process.GetCurrentProcess().SessionId;
+            var recordedUtc = DateTimeOffset.UtcNow;
+            var normalizedReason = string.IsNullOrWhiteSpace(reason)
+                ? "Worker exited or timed out without a confirmed terminal state; manual recovery verification required."
+                : reason.Trim();
+
+            foreach (var key in orderedKeys)
+            {
+                var targetPath = ComputeUnknownStateFilePath(key, pinnedDirFinalPath);
+                var tmpPath = Path.Combine(
+                    pinnedDirFinalPath,
+                    $"{Path.GetFileName(targetPath)}.tmp.{hostPid}.{Guid.NewGuid():N}");
+
+                var record = new PersistentUnknownStateRecord(
+                    CanonicalKey: key,
+                    Reason: normalizedReason,
+                    RecordedUtc: recordedUtc,
+                    TerminalState: string.IsNullOrWhiteSpace(terminalState) ? "Unknown" : terminalState.Trim(),
+                    HostProcessId: hostPid,
+                    HostSessionId: hostSessionId,
+                    RequestId: requestId,
+                    Action: action,
+                    WorkerProcessId: workerProcessId,
+                    TargetDescription: targetDescription);
+
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(record, UnknownStateJsonOptions);
+
+                var handle = Kernel32Native.CreateFileW(
+                    tmpPath,
+                    Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes,
+                    dwShareMode: 0,
+                    saPtr,
+                    CreateAlways,
+                    Kernel32Native.FileAttributeNormal | Kernel32Native.FileFlagOpenReparsePoint,
+                    nint.Zero);
+
+                if (handle.IsInvalid)
+                {
+                    handle.Dispose();
+                    Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(PersistentUnknownState)", tmpPath);
+                }
+
+                try
+                {
+                    PipeSecurityHelper.VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedDirFinalPath, tmpPath);
+                    using var stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 4096, isAsync: false);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(flushToDisk: true);
+                }
+                catch
+                {
+                    handle.Dispose();
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best effort */ }
+                    throw;
+                }
+
+                File.Move(tmpPath, targetPath, overwrite: true);
+                writtenPaths.Add(targetPath);
+            }
+
+            FileIdentityHelper.TryFlushDirectoryMetadata(pinnedDirFinalPath);
+            return writtenPaths;
+        }
+        finally
+        {
+            if (saPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(saPtr);
+            }
+            if (secDescPtr != nint.Zero)
+            {
+                Kernel32Native.LocalFree(secDescPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a persistent cross-process <c>.unknown-state.json</c> barrier exists for <paramref name="canonicalKey"/>.
+    /// Fails closed if the barrier file exists on disk but cannot be parsed or read (R4-02).
+    /// </summary>
+    public static bool TryGetPersistentUnknownState(
+        string canonicalKey,
+        out PersistentUnknownStateRecord? record,
+        string? lockDirectoryOverride = null)
+    {
+        record = null;
+        if (string.IsNullOrWhiteSpace(canonicalKey))
+        {
+            return false;
+        }
+
+        var normalizedKey = canonicalKey.Trim().ToUpperInvariant();
+        var path = ComputeUnknownStateFilePath(normalizedKey, lockDirectoryOverride);
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(path, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<PersistentUnknownStateRecord>(json, UnknownStateJsonOptions);
+            if (parsed is not null)
+            {
+                record = parsed;
+                return true;
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            record = new PersistentUnknownStateRecord(
+                CanonicalKey: normalizedKey,
+                Reason: $"Persistent unknown-state barrier file '{path}' exists but could not be read/parsed ({ex.Message}); blocking access fail-closed.",
+                RecordedUtc: DateTimeOffset.UtcNow,
+                TerminalState: "Unknown",
+                HostProcessId: 0,
+                HostSessionId: 0);
+            return true;
+        }
+
+        record = new PersistentUnknownStateRecord(
+            CanonicalKey: normalizedKey,
+            Reason: $"Persistent unknown-state barrier file '{path}' contained empty payload; blocking access fail-closed.",
+            RecordedUtc: DateTimeOffset.UtcNow,
+            TerminalState: "Unknown",
+            HostProcessId: 0,
+            HostSessionId: 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns true if ANY key in <paramref name="canonicalKeys"/> is blocked by a persistent
+    /// <c>.unknown-state.json</c> barrier (R4-02).
+    /// </summary>
+    public static bool HasPersistentUnknownState(
+        IEnumerable<string> canonicalKeys,
+        out string? blockedKey,
+        out PersistentUnknownStateRecord? record,
+        string? lockDirectoryOverride = null)
+    {
+        foreach (var rawKey in canonicalKeys)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey)) continue;
+            var key = rawKey.Trim().ToUpperInvariant();
+            if (TryGetPersistentUnknownState(key, out var rec, lockDirectoryOverride))
+            {
+                blockedKey = key;
+                record = rec;
+                return true;
+            }
+        }
+
+        blockedKey = null;
+        record = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Explicitly clears persisted <c>.unknown-state.json</c> barrier file(s) after operator verification
+    /// or confirmed recovery (R4-02). Never called automatically on app exit or normal lease disposal.
+    /// </summary>
+    public static int ClearPersistentUnknownState(
+        IEnumerable<string> canonicalKeys,
+        string? lockDirectoryOverride = null)
+    {
+        var lockDir = ResolveLockDirectory(lockDirectoryOverride);
+        if (!Directory.Exists(lockDir))
+        {
+            return 0;
+        }
+
+        var cleared = 0;
+        foreach (var rawKey in canonicalKeys
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Select(k => k.Trim().ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal))
+        {
+            var path = ComputeUnknownStateFilePath(rawKey, lockDir);
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            File.Delete(path);
+            cleared++;
+        }
+
+        if (cleared > 0)
+        {
+            FileIdentityHelper.TryFlushDirectoryMetadata(lockDir);
+        }
+
+        return cleared;
     }
 
     /// <summary>
@@ -372,9 +693,7 @@ public static class CrossProcessTargetLease
         IEnumerable<string> canonicalKeys,
         string? lockDirectoryOverride = null)
     {
-        var lockDir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
-            ? GetDefaultLockDirectory()
-            : Path.GetFullPath(lockDirectoryOverride);
+        var lockDir = ResolveLockDirectory(lockDirectoryOverride);
         if (!Directory.Exists(lockDir))
         {
             return false;
@@ -384,6 +703,13 @@ public static class CrossProcessTargetLease
         {
             if (string.IsNullOrWhiteSpace(rawKey)) continue;
             var key = rawKey.Trim().ToUpperInvariant();
+
+            // R4-02: Persistent cross-process Unknown-state barrier ALWAYS blocks regardless of execution scope or OS lock release!
+            if (TryGetPersistentUnknownState(key, out _, lockDir))
+            {
+                return true;
+            }
+
             if (IsKeyCoveredByExecutionScope(key))
             {
                 continue;
@@ -451,9 +777,7 @@ public static class CrossProcessTargetLease
             return true;
         }
 
-        var lockDir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
-            ? GetDefaultLockDirectory()
-            : Path.GetFullPath(lockDirectoryOverride);
+        var lockDir = ResolveLockDirectory(lockDirectoryOverride);
         var needCreateAndAcl = !Directory.Exists(lockDir) || !AclVerifiedLockDirs.ContainsKey(lockDir);
 
         using var pinnedDirHandle = PipeSecurityHelper.OpenAndVerifyPinnedTrustedDirectory(
@@ -464,6 +788,17 @@ public static class CrossProcessTargetLease
         if (needCreateAndAcl)
         {
             AclVerifiedLockDirs[lockDir] = 1;
+        }
+
+        // R4-02: Fast-path rejection BEFORE touching OS lock files if ANY key has a persistent Unknown-state barrier!
+        foreach (var key in orderedKeys)
+        {
+            if (TryGetPersistentUnknownState(key, out _, pinnedDirFinalPath))
+            {
+                leaseHandle = null;
+                conflictingKey = key;
+                return false;
+            }
         }
 
         var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
@@ -497,6 +832,15 @@ public static class CrossProcessTargetLease
                 {
                     foreach (var key in orderedKeys)
                     {
+                        // R4-02: Re-check persistent Unknown-state barrier under ProcessSync before opening OS lock handle!
+                        if (TryGetPersistentUnknownState(key, out _, pinnedDirFinalPath))
+                        {
+                            ReleaseEntriesUnderLock(acquired);
+                            leaseHandle = null;
+                            conflictingKey = key;
+                            return false;
+                        }
+
                         var lockPath = ComputeLockFilePath(key, pinnedDirFinalPath);
                         if (HeldInCurrentProcess.Contains(lockPath))
                         {

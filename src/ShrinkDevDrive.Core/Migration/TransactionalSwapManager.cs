@@ -192,7 +192,7 @@ public sealed class TransactionalSwapManager
             journal = journal with { State = SwapTransactionState.MovingOriginalToBackup, UpdatedUtc = DateTimeOffset.UtcNow };
             WriteJournalAtomic(journalPath, journal);
 
-            MoveFileSafe(
+            var expectedBackupId = MoveFileSafe(
                 origFull,
                 backupFull,
                 onCrossVolumeStaged: stagedId =>
@@ -237,14 +237,21 @@ public sealed class TransactionalSwapManager
                 forceCrossVolumeCopy: forceCrossVolumeCopy,
                 afterPartialCreatedHook: afterPartialCreatedHook);
 
+            // SR-19: Strictly require final backup FileIdentity to match the exact moved/published FileIdentity (no blind refresh!)
             var actualBackupId = FileIdentityHelper.TryGetFromPath(backupFull);
+            if (!actualBackupId.IsValid || !expectedBackupId.Matches(actualBackupId))
+            {
+                throw new IOException(
+                    $"SR-19 identity verification failed after moving original to backup '{backupFull}': expected={expectedBackupId}, observed={actualBackupId}.");
+            }
+
             journal = journal with
             {
                 State = SwapTransactionState.OriginalBackedUp,
                 BackupOwnedByTransaction = true,
-                BackupVolumeSerial = actualBackupId.IsValid ? actualBackupId.VolumeSerialNumber : origId.VolumeSerialNumber,
-                BackupFileIdLow = actualBackupId.IsValid ? actualBackupId.FileIdLow : origId.FileIdLow,
-                BackupFileIdHigh = actualBackupId.IsValid ? actualBackupId.FileIdHigh : origId.FileIdHigh,
+                BackupVolumeSerial = expectedBackupId.VolumeSerialNumber,
+                BackupFileIdLow = expectedBackupId.FileIdLow,
+                BackupFileIdHigh = expectedBackupId.FileIdHigh,
                 PartialPath = null,
                 PartialVolumeSerial = 0,
                 PartialFileIdLow = 0,
@@ -257,7 +264,7 @@ public sealed class TransactionalSwapManager
             journal = journal with { State = SwapTransactionState.MovingNewToOriginal, UpdatedUtc = DateTimeOffset.UtcNow };
             WriteJournalAtomic(journalPath, journal);
 
-            MoveFileSafe(
+            var expectedPublishedNewId = MoveFileSafe(
                 newFull,
                 origFull,
                 onCrossVolumeStaged: stagedNewId =>
@@ -289,13 +296,20 @@ public sealed class TransactionalSwapManager
                 forceCrossVolumeCopy: forceCrossVolumeCopy,
                 afterPartialCreatedHook: afterPartialCreatedHook);
 
+            // SR-19: Strictly require final OriginalPath FileIdentity to match the exact bound published FileIdentity!
             var actualSwappedNewId = FileIdentityHelper.TryGetFromPath(origFull);
+            if (!actualSwappedNewId.IsValid || !expectedPublishedNewId.Matches(actualSwappedNewId))
+            {
+                throw new IOException(
+                    $"SR-19 identity verification failed after publishing replacement to '{origFull}': expected={expectedPublishedNewId}, observed={actualSwappedNewId}.");
+            }
+
             journal = journal with
             {
                 State = SwapTransactionState.Swapped,
-                SwappedNewVolumeSerial = actualSwappedNewId.IsValid ? actualSwappedNewId.VolumeSerialNumber : newId.VolumeSerialNumber,
-                SwappedNewFileIdLow = actualSwappedNewId.IsValid ? actualSwappedNewId.FileIdLow : newId.FileIdLow,
-                SwappedNewFileIdHigh = actualSwappedNewId.IsValid ? actualSwappedNewId.FileIdHigh : newId.FileIdHigh,
+                SwappedNewVolumeSerial = expectedPublishedNewId.VolumeSerialNumber,
+                SwappedNewFileIdLow = expectedPublishedNewId.FileIdLow,
+                SwappedNewFileIdHigh = expectedPublishedNewId.FileIdHigh,
                 PartialPath = null,
                 PartialVolumeSerial = 0,
                 PartialFileIdLow = 0,
@@ -319,7 +333,7 @@ public sealed class TransactionalSwapManager
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
             WriteJournalAtomic(journalPath, journal);
-            FileIdentityHelper.TryFlushDirectoryMetadata(dir);
+            FileIdentityHelper.FlushDirectoryMetadataOrThrow(dir);
             committed = true;
         }
         catch when (!committed)
@@ -795,7 +809,7 @@ public sealed class TransactionalSwapManager
         return true;
     }
 
-    internal static void MoveFileSafe(
+    internal static FileIdentityInfo MoveFileSafe(
         string sourcePath,
         string destinationPath,
         Action<FileIdentityInfo>? onCrossVolumeStaged = null,
@@ -803,21 +817,43 @@ public sealed class TransactionalSwapManager
         Guid transactionId = default,
         Action<string, FileIdentityInfo>? onCrossVolumePartialCreated = null,
         bool forceCrossVolumeCopy = false,
-        Action<string>? afterPartialCreatedHook = null)
+        Action<string>? afterPartialCreatedHook = null,
+        Action<string>? afterPublishedBeforeSourceDeleteHook = null)
     {
-        if (!forceCrossVolumeCopy && AreSameVolume(sourcePath, destinationPath))
+        var fullSrc = Path.GetFullPath(sourcePath);
+        var fullDst = Path.GetFullPath(destinationPath);
+        var srcDir = Path.GetDirectoryName(fullSrc);
+        var destDir = Path.GetDirectoryName(fullDst);
+
+        if (!forceCrossVolumeCopy && AreSameVolume(fullSrc, fullDst))
         {
-            File.Move(sourcePath, destinationPath, overwrite: false);
-            return;
+            var expectedSourceId = FileIdentityHelper.GetRequiredFromPath(fullSrc);
+            File.Move(fullSrc, fullDst, overwrite: false);
+            if (!string.IsNullOrEmpty(destDir))
+            {
+                FileIdentityHelper.FlushDirectoryMetadataOrThrow(destDir);
+            }
+            if (!string.IsNullOrEmpty(srcDir) && !string.Equals(srcDir, destDir, StringComparison.OrdinalIgnoreCase))
+            {
+                FileIdentityHelper.FlushDirectoryMetadataOrThrow(srcDir);
+            }
+
+            var movedId = FileIdentityHelper.TryGetFromPath(fullDst);
+            if (!movedId.IsValid || !expectedSourceId.Matches(movedId))
+            {
+                throw new IOException(
+                    $"SR-19 same-volume move identity verification failed for '{fullDst}': expected={expectedSourceId}, observed={movedId}.");
+            }
+
+            return movedId;
         }
 
         // Refuse immediately before staging if destination already exists (R2-03)
-        if (File.Exists(destinationPath))
+        if (File.Exists(fullDst))
         {
-            throw new IOException($"Destination file '{destinationPath}' already exists.");
+            throw new IOException($"Destination file '{fullDst}' already exists.");
         }
 
-        var destDir = Path.GetDirectoryName(destinationPath);
         if (!string.IsNullOrEmpty(destDir))
         {
             Directory.CreateDirectory(destDir);
@@ -825,27 +861,40 @@ public sealed class TransactionalSwapManager
 
         // R2-03: NEVER use or delete a fixed `<dest>.partial` path! Always use a transaction-unique path
         // opened exclusively with FileMode.CreateNew, capture its OS FileIdentity from the open handle,
-        // persist (PartialPath, PartialFileIdentity) to SwapJournal, and only clean up if live identity matches!
-        var partialPath = GetTransactionPartialPath(destinationPath, transactionId);
+        // persist (PartialPath, PartialFileIdentity) to SwapJournal, and ONLY auto-delete in catch if
+        // persistent registration into SwapJournal succeeded AND live identity matches!
+        var partialPath = GetTransactionPartialPath(fullDst, transactionId);
 
-        var expectedLength = new FileInfo(sourcePath).Length;
+        var expectedLength = new FileInfo(fullSrc).Length;
         var movedToDest = false;
         var createdPartialOwnedByThisCall = false;
+        var partialRegistrationPersisted = false;
         FileIdentityInfo createdPartialId = default;
+        FileIdentityInfo sourceHandleId = default;
         try
         {
-            using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4 * 1024 * 1024, FileOptions.SequentialScan))
+            using (var src = new FileStream(fullSrc, FileMode.Open, FileAccess.Read, FileShare.Read, 4 * 1024 * 1024, FileOptions.SequentialScan))
             using (var dst = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4 * 1024 * 1024))
             {
                 createdPartialOwnedByThisCall = true;
+                sourceHandleId = FileIdentityHelper.GetFromHandle(src.SafeFileHandle);
+                if (!sourceHandleId.IsValid)
+                {
+                    throw new IOException($"Refusing cross-volume move: unable to verify OS FileIdentity for source file '{fullSrc}'.");
+                }
                 createdPartialId = FileIdentityHelper.GetFromHandle(dst.SafeFileHandle);
                 if (!createdPartialId.IsValid)
                 {
                     throw new IOException($"Refusing cross-volume move: unable to verify OS FileIdentity for created partial file '{partialPath}'.");
                 }
 
-                // Persist (PartialPath, PartialFileIdentity) atomically to SwapJournal BEFORE copying bytes (R2-03).
-                onCrossVolumePartialCreated?.Invoke(partialPath, createdPartialId);
+                // R2-03: Persist (PartialPath, PartialFileIdentity) durably to SwapJournal BEFORE copying bytes.
+                // Auto-deletion on failure is permitted ONLY after this registration callback succeeds!
+                if (onCrossVolumePartialCreated is not null)
+                {
+                    onCrossVolumePartialCreated(partialPath, createdPartialId);
+                    partialRegistrationPersisted = true;
+                }
                 afterPartialCreatedHook?.Invoke(partialPath);
 
                 src.CopyTo(dst, 4 * 1024 * 1024);
@@ -855,31 +904,73 @@ public sealed class TransactionalSwapManager
             var actualLength = new FileInfo(partialPath).Length;
             if (actualLength != expectedLength)
             {
-                throw new IOException($"Cross-volume move size mismatch for '{destinationPath}': expected {expectedLength}, copied {actualLength}.");
+                throw new IOException($"Cross-volume move size mismatch for '{fullDst}': expected {expectedLength}, copied {actualLength}.");
             }
 
             var stagedId = FileIdentityHelper.TryGetFromPath(partialPath);
             if (!stagedId.IsValid || !createdPartialId.Matches(stagedId))
             {
                 throw new IOException(
-                    $"Refusing cross-volume move for '{destinationPath}': staged partial '{partialPath}' identity ({stagedId}) no longer matches created identity ({createdPartialId}).");
+                    $"Refusing cross-volume move for '{fullDst}': staged partial '{partialPath}' identity ({stagedId}) no longer matches created identity ({createdPartialId}).");
             }
 
-            onCrossVolumeStaged?.Invoke(stagedId);
+            onCrossVolumeStaged?.Invoke(createdPartialId);
 
-            File.Move(partialPath, destinationPath, overwrite: false);
+            File.Move(partialPath, fullDst, overwrite: false);
             movedToDest = true;
-            File.Delete(sourcePath);
+
+            // SR-19: Strict parent directory flush after cross-volume publish rename!
+            if (!string.IsNullOrEmpty(destDir))
+            {
+                FileIdentityHelper.FlushDirectoryMetadataOrThrow(destDir);
+            }
+
+            afterPublishedBeforeSourceDeleteHook?.Invoke(fullDst);
+
+            // SR-19: Force exact FileIdentity verification of the published destination file BEFORE deleting source!
+            var publishedId = FileIdentityHelper.TryGetFromPath(fullDst);
+            if (!publishedId.IsValid || !createdPartialId.Matches(publishedId))
+            {
+                throw new IOException(
+                    $"SR-19 cross-volume publish verification failed for '{fullDst}': published FileIdentity ({publishedId}) does not match staged copy identity ({createdPartialId}); refusing to delete source '{fullSrc}'.");
+            }
+
+            // Delete source ONLY via same-handle identity-verified FileDispositionInfo delete (SR-19)!
+            if (!TryDeleteVerifiedFileByIdentity(fullSrc, sourceHandleId, out var srcDelDiag))
+            {
+                throw new IOException(
+                    $"SR-19 failed to delete verified source '{fullSrc}' after publishing '{fullDst}': {srcDelDiag}");
+            }
+
+            if (!string.IsNullOrEmpty(srcDir))
+            {
+                FileIdentityHelper.FlushDirectoryMetadataOrThrow(srcDir);
+            }
+
+            return publishedId;
         }
-        catch
+        catch (Exception ex)
         {
             if (!movedToDest)
             {
                 try { onCrossVolumeMoveRejected?.Invoke(); } catch { /* best effort */ }
             }
+
             if (!movedToDest && createdPartialOwnedByThisCall && createdPartialId.IsValid && File.Exists(partialPath))
             {
-                try { _ = TryDeleteVerifiedFileByIdentity(partialPath, createdPartialId, out _); } catch { /* best effort */ }
+                if (partialRegistrationPersisted)
+                {
+                    try { _ = TryDeleteVerifiedFileByIdentity(partialPath, createdPartialId, out _); } catch { /* best effort */ }
+                }
+                else
+                {
+                    // R2-03: Persistent SwapJournal registration did NOT succeed (missing callback or threw);
+                    // preserve the transaction-scoped .partial untouched and report explicitly!
+                    throw new IOException(
+                        $"PARTIAL_REGISTRATION_NOT_PERSISTED: Cross-volume copy failed before persistent SwapJournal registration completed; " +
+                        $"preserved transaction-scoped partial '{partialPath}' (identity={createdPartialId}) untouched for manual/recovery review (R2-03). Cause: {ex.Message}",
+                        ex);
+                }
             }
             throw;
         }
@@ -1030,6 +1121,7 @@ public sealed class TransactionalSwapManager
         }
 
         FileIdentityInfo restoredNewId = default;
+        FileIdentityInfo expectedRestoredOrigId = origIsConfirmedOriginal ? journal.OriginalFileIdentity : default;
 
         // SR-19 & R2-03: Reconcile actual on-disk file positions + OS file identities;
         // NEVER delete any backup file whose ownership is not proven by persisted transaction records!
@@ -1066,7 +1158,7 @@ public sealed class TransactionalSwapManager
 
                 if (!newExists)
                 {
-                    MoveFileSafe(
+                    restoredNewId = MoveFileSafe(
                         journal.OriginalPath,
                         journal.NewPath,
                         transactionId: journal.TransactionId,
@@ -1085,7 +1177,6 @@ public sealed class TransactionalSwapManager
                     newExists = true;
                     origExists = false;
                     clearedPartial = true;
-                    restoredNewId = FileIdentityHelper.TryGetFromPath(journal.NewPath);
                 }
                 else
                 {
@@ -1138,7 +1229,7 @@ public sealed class TransactionalSwapManager
                     $"Refusing to restore '{journal.BackupPath}' to '{journal.OriginalPath}': backup identity ({curBackupId}) does not match recorded original/transaction backup identity. Journal preserved for manual review.");
             }
 
-            MoveFileSafe(
+            expectedRestoredOrigId = MoveFileSafe(
                 journal.BackupPath,
                 journal.OriginalPath,
                 transactionId: journal.TransactionId,
@@ -1159,7 +1250,8 @@ public sealed class TransactionalSwapManager
             clearedPartial = true;
         }
 
-        // Verify original file is actually back at OriginalPath with verified identity before writing RolledBack!
+        // SR-19: Strictly verify original file is back at OriginalPath with a VALID FileIdentity matching
+        // the EXACT identity of THIS restore/backup copy (NO cross-volume exemption, NO silent bypass when unreadable)!
         if (!origExists || !File.Exists(journal.OriginalPath))
         {
             throw new InvalidOperationException(
@@ -1168,16 +1260,21 @@ public sealed class TransactionalSwapManager
         }
 
         var finalOrigId = FileIdentityHelper.TryGetFromPath(journal.OriginalPath);
-        if (journal.OriginalFileIdentity.IsValid && finalOrigId.IsValid)
+        if (hasRecordedIds)
         {
-            var sameAsOrig = journal.OriginalFileIdentity.Matches(finalOrigId);
-            var restoredFromOwnedCrossVol = journal.BackupOwnedByTransaction
-                && journal.BackupFileIdentity.IsValid
-                && (!journal.OriginalFileIdentity.Matches(journal.BackupFileIdentity));
-            if (!sameAsOrig && !restoredFromOwnedCrossVol)
+            if (!finalOrigId.IsValid)
             {
                 throw new InvalidOperationException(
-                    $"Swap rollback verification failed for '{journal.OriginalPath}': restored file identity ({finalOrigId}) does not match recorded OriginalFileIdentity ({journal.OriginalFileIdentity}). Journal preserved for manual review.");
+                    $"Swap rollback verification failed for '{journal.OriginalPath}': unable to read final restored OS FileIdentity (SR-19). Journal preserved for manual review.");
+            }
+
+            var requiredOrigId = expectedRestoredOrigId.IsValid
+                ? expectedRestoredOrigId
+                : journal.OriginalFileIdentity;
+            if (requiredOrigId.IsValid && !requiredOrigId.Matches(finalOrigId))
+            {
+                throw new InvalidOperationException(
+                    $"Swap rollback verification failed for '{journal.OriginalPath}': restored file identity ({finalOrigId}) does not match exact expected restored identity ({requiredOrigId}) (SR-19). Journal preserved for manual review.");
             }
         }
 
@@ -1232,5 +1329,10 @@ public sealed class TransactionalSwapManager
             fs.Flush(flushToDisk: true);
         }
         File.Move(tmpPath, journalPath, overwrite: true);
+        var journalDir = Path.GetDirectoryName(Path.GetFullPath(journalPath));
+        if (!string.IsNullOrEmpty(journalDir))
+        {
+            FileIdentityHelper.FlushDirectoryMetadataOrThrow(journalDir);
+        }
     }
 }
