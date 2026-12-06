@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using ShrinkDevDrive.Cli;
+using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.ReFs;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
@@ -16,21 +17,25 @@ namespace ShrinkDevDrive.Tests;
 
 internal static class TestSuiteLockDirectoryIsolation
 {
-    private static readonly string IsolatedDir = Path.Combine(
+    private static readonly string IsolatedStateRoot = Path.Combine(
         Path.GetTempPath(),
-        $"ShrinkDevDrive-TestLocks-{Environment.ProcessId}");
+        $"ShrinkDevDrive-TestState-{Environment.ProcessId}");
+    private static readonly string IsolatedLocksDir = Path.Combine(IsolatedStateRoot, "locks");
+    private static readonly string IsolatedActiveTxDir = Path.Combine(IsolatedStateRoot, "active-tx");
 
     [ModuleInitializer]
     internal static void Initialize()
     {
-        CrossProcessTargetLease.ProcessDefaultLockDirectoryOverride = IsolatedDir;
+        CrossProcessTargetLease.ProcessDefaultLockDirectoryOverride = IsolatedLocksDir;
+        FileIdentityHelper.ProcessDefaultActiveTransactionIndexDirectoryOverride = IsolatedActiveTxDir;
+        Environment.SetEnvironmentVariable(FileIdentityHelper.TestStateDirectoryEnvVarName, IsolatedStateRoot);
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
             try
             {
-                if (Directory.Exists(IsolatedDir))
+                if (Directory.Exists(IsolatedStateRoot))
                 {
-                    Directory.Delete(IsolatedDir, recursive: true);
+                    Directory.Delete(IsolatedStateRoot, recursive: true);
                 }
             }
             catch
@@ -282,16 +287,33 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
     [Trait(TestLayers.TraitName, TestLayers.Unit)]
     public void Opt2_TestSuite_UsesIsolatedTempLockDirectory_NeverUserLocalAppData()
     {
-        var realLocalAppDataLocks = Path.Combine(
+        var localAppDataRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ShrinkDevDrive",
-            "locks");
-        var effectiveDefault = CrossProcessTargetLease.GetDefaultLockDirectory();
+            "ShrinkDevDrive");
+        var realLocalAppDataLocks = Path.Combine(localAppDataRoot, "locks");
+        var realLocalAppDataActiveTx = Path.Combine(localAppDataRoot, "active-tx");
+        var tempRoot = Path.GetFullPath(Path.GetTempPath());
+
+        var effectiveLocks = CrossProcessTargetLease.GetDefaultLockDirectory();
+        var effectiveActiveTx = FileIdentityHelper.GetActiveTransactionIndexDirectory();
 
         Assert.False(
-            string.Equals(Path.GetFullPath(effectiveDefault), Path.GetFullPath(realLocalAppDataLocks), StringComparison.OrdinalIgnoreCase),
+            string.Equals(Path.GetFullPath(effectiveLocks), Path.GetFullPath(realLocalAppDataLocks), StringComparison.OrdinalIgnoreCase),
             $"Tests must use an isolated temp lock directory instead of '{realLocalAppDataLocks}'.");
-        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), Path.GetFullPath(effectiveDefault), StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith(tempRoot, Path.GetFullPath(effectiveLocks), StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(
+            string.Equals(Path.GetFullPath(effectiveActiveTx), Path.GetFullPath(realLocalAppDataActiveTx), StringComparison.OrdinalIgnoreCase),
+            $"Tests must use an isolated temp active-tx directory instead of '{realLocalAppDataActiveTx}'.");
+        Assert.StartsWith(tempRoot, Path.GetFullPath(effectiveActiveTx), StringComparison.OrdinalIgnoreCase);
+
+        // Child-process state-dir env var must strictly reject paths outside %TEMP% or traversal segments.
+        Assert.Null(FileIdentityHelper.TryResolveValidatedTempTestStateSubdirectory("locks", localAppDataRoot));
+        Assert.Null(FileIdentityHelper.TryResolveValidatedTempTestStateSubdirectory("locks", tempRoot));
+        Assert.Null(FileIdentityHelper.TryResolveValidatedTempTestStateSubdirectory("../escape", _tempDir));
+        Assert.Equal(
+            Path.Combine(Path.GetFullPath(_tempDir), "active-tx"),
+            FileIdentityHelper.TryResolveValidatedTempTestStateSubdirectory("active-tx", _tempDir));
     }
 
     [Fact]
@@ -630,11 +652,13 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
             });
         }
 
-        // Top-level plan.OccupyingProcesses retains all 12 entries with IDs/names/counts without duplicating heavy paths/command lines
+        // Top-level plan.OccupyingProcesses retains all 12 entries with IDs/names/counts and capped top-3 OccupiedPaths
+        // for CLI JSON contract compatibility, without duplicating heavy command lines or verbose metadata
         Assert.Equal(12, shrinkPlan.OccupyingProcesses.Count);
         Assert.All(shrinkPlan.OccupyingProcesses, p =>
         {
-            Assert.Null(p.OccupiedPaths);
+            Assert.NotNull(p.OccupiedPaths);
+            Assert.True(p.OccupiedPaths!.Count <= 3);
             Assert.Null(p.CommandLine);
             Assert.True(p.ProcessId >= 20000);
         });

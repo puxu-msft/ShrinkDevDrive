@@ -20,9 +20,27 @@ public static class ReFsBlockCloneHelper
         public long ByteCount;
     }
 
+    private const int HResultSharingViolation = unchecked((int)0x80070020);
+
+    private static FileStream OpenSourceForReadWithSharingRetry(string sourcePath)
+    {
+        const int maxAttempts = 8;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (IOException ex) when (ex.HResult == HResultSharingViolation && attempt < maxAttempts)
+            {
+                Thread.Sleep(50 * attempt);
+            }
+        }
+    }
+
     public static void CloneFile(string sourcePath, string targetPath, long clusterSizeBytes = 4096)
     {
-        using var src = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var src = OpenSourceForReadWithSharingRetry(sourcePath);
         var fileLength = src.Length;
         var alignedLength = ((fileLength + clusterSizeBytes - 1) / clusterSizeBytes) * clusterSizeBytes;
 

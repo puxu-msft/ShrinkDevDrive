@@ -138,10 +138,11 @@ public static class CrossProcessTargetLease
             ? Path.GetFullPath(LockDirectoryOverrideLocal.Value)
             : !string.IsNullOrWhiteSpace(ProcessDefaultLockDirectoryOverride)
                 ? Path.GetFullPath(ProcessDefaultLockDirectoryOverride)
-                : Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ShrinkDevDrive",
-                    "locks");
+                : FileIdentityHelper.TryResolveValidatedTempTestStateSubdirectory("locks")
+                    ?? Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "ShrinkDevDrive",
+                        "locks");
 
     private static string ResolveLockDirectory(string? lockDirectoryOverride) =>
         string.IsNullOrWhiteSpace(lockDirectoryOverride)

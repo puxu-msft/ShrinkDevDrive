@@ -18,15 +18,29 @@ namespace ShrinkDevDrive.Tests;
 public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
 {
     private readonly string _tempDir;
+    private readonly string _activeTxDir;
+    private readonly string _lockDir;
+    private readonly string? _prevActiveTxDir;
+    private readonly string? _prevLockDir;
 
     public ReFsInPlaceIntegrationUnitTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-InPlaceInt-{Guid.NewGuid():N}");
+        _activeTxDir = Path.Combine(_tempDir, "active-tx");
+        _lockDir = Path.Combine(_tempDir, "locks");
         Directory.CreateDirectory(_tempDir);
+        Directory.CreateDirectory(_activeTxDir);
+        Directory.CreateDirectory(_lockDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        _prevLockDir = CrossProcessTargetLease.LockDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _activeTxDir;
+        CrossProcessTargetLease.LockDirectoryOverrideForTest = _lockDir;
     }
 
     public void Dispose()
     {
+        CrossProcessTargetLease.LockDirectoryOverrideForTest = _prevLockDir;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
         if (Directory.Exists(_tempDir))
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { /* ignore */ }

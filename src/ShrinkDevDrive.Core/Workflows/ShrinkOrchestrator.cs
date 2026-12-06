@@ -1019,7 +1019,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
     /// <summary>
     /// Builds compact top-level plan occupying-process entries when <c>LockReport</c> already carries
-    /// the complete occupying-process details, avoiding duplicate verbose paths, command lines, and handle arrays in JSON.
+    /// the complete occupying-process details, avoiding duplicate verbose command lines and handle arrays in JSON
+    /// while preserving the top-level <c>OccupiedPaths</c> preview (capped at <see cref="PlanSummaryMaxOccupiedPathsPerProcess"/>)
+    /// for CLI/script JSON contract compatibility.
     /// </summary>
     private static IReadOnlyList<OccupyingProcessInfo> BuildCompactPlanOccupyingSummary(
         IReadOnlyList<OccupyingProcessInfo> rawOccupying,
@@ -1032,22 +1034,28 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         }
 
         return distinct
-            .Select(p => new OccupyingProcessInfo(
-                ProcessId: p.ProcessId,
-                ProcessName: p.ProcessName,
-                DisplayName: null,
-                ExecutablePath: null,
-                DetectionSource: p.DetectionSource,
-                CommandLine: null,
-                SessionId: null,
-                IsSystemOrCritical: p.IsSystemOrCritical,
-                HandleCount: p.HandleCount,
-                OccupiedPaths: null,
-                TotalMatchedHandles: p.TotalMatchedHandles,
-                HandleKinds: null,
-                ServiceNames: null,
-                CreationTimeFileTime: null,
-                OwnerSid: null))
+            .Select(p =>
+            {
+                var trimmedPaths = p.OccupiedPaths is { Count: > PlanSummaryMaxOccupiedPathsPerProcess }
+                    ? p.OccupiedPaths.Take(PlanSummaryMaxOccupiedPathsPerProcess).ToList()
+                    : p.OccupiedPaths;
+                return new OccupyingProcessInfo(
+                    ProcessId: p.ProcessId,
+                    ProcessName: p.ProcessName,
+                    DisplayName: null,
+                    ExecutablePath: null,
+                    DetectionSource: p.DetectionSource,
+                    CommandLine: null,
+                    SessionId: null,
+                    IsSystemOrCritical: p.IsSystemOrCritical,
+                    HandleCount: p.HandleCount,
+                    OccupiedPaths: trimmedPaths,
+                    TotalMatchedHandles: p.TotalMatchedHandles,
+                    HandleKinds: null,
+                    ServiceNames: null,
+                    CreationTimeFileTime: null,
+                    OwnerSid: null);
+            })
             .ToList();
     }
 

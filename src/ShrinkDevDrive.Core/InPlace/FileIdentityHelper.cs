@@ -379,6 +379,8 @@ public static class FileIdentityHelper
         PropertyNameCaseInsensitive = true
     };
 
+    internal const string TestStateDirectoryEnvVarName = "SHRINKDEVDRIVE_TEST_STATE_DIR";
+
     private static readonly AsyncLocal<string?> ActiveTransactionIndexDirectoryOverrideLocal = new();
     private static readonly AsyncLocal<Func<string, bool>?> DirectoryFlushOverrideLocal = new();
     private static readonly AsyncLocal<Func<string, (PathExistenceProbeResult Result, int Win32Error)>?> PathExistenceProbeOverrideLocal = new();
@@ -388,10 +390,84 @@ public static class FileIdentityHelper
     private static readonly TimeSpan ThrottledPruneInterval = TimeSpan.FromMinutes(5);
     private static long _lastDefaultDirPruneUtcTicks;
 
+    /// <summary>
+    /// Optional process-wide default active-transaction index directory override used by the test harness
+    /// so tests (including threads spawned with <see cref="ExecutionContext.SuppressFlow"/>) never pollute
+    /// the user's real <c>%LOCALAPPDATA%\ShrinkDevDrive\active-tx</c> directory.
+    /// </summary>
+    internal static string? ProcessDefaultActiveTransactionIndexDirectoryOverride { get; set; }
+
     internal static string? ActiveTransactionIndexDirectoryOverrideForTest
     {
         get => ActiveTransactionIndexDirectoryOverrideLocal.Value;
         set => ActiveTransactionIndexDirectoryOverrideLocal.Value = value;
+    }
+
+    /// <summary>
+    /// Resolves an isolated state subdirectory (such as <c>locks</c> or <c>active-tx</c>) from
+    /// <see cref="TestStateDirectoryEnvVarName"/> when test suites spawn real <c>shrinkdevdrive.exe</c>
+    /// child processes. Only accepts a strictly non-reparse subdirectory beneath <see cref="Path.GetTempPath"/>.
+    /// </summary>
+    internal static string? TryResolveValidatedTempTestStateSubdirectory(string subDirectoryName, string? rawStateRootOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(subDirectoryName)
+            || subDirectoryName.IndexOfAny(['\\', '/', ':']) >= 0
+            || subDirectoryName is "." or "..")
+        {
+            return null;
+        }
+
+        var rawRoot = rawStateRootOverride ?? Environment.GetEnvironmentVariable(TestStateDirectoryEnvVarName);
+        if (string.IsNullOrWhiteSpace(rawRoot))
+        {
+            return null;
+        }
+
+        try
+        {
+            var trimmed = rawRoot.Trim();
+            if (!Path.IsPathFullyQualified(trimmed))
+            {
+                return null;
+            }
+
+            var tempRoot = Path.GetFullPath(Path.GetTempPath())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var fullRoot = Path.GetFullPath(trimmed)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            if (!fullRoot.StartsWith(tempRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            // Reject any existing reparse point along the path under %TEMP%.
+            var current = fullRoot;
+            while (!string.IsNullOrEmpty(current)
+                   && current.Length > tempRoot.Length
+                   && current.StartsWith(tempRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                var attrs = GetFileAttributesW(current);
+                if (attrs != InvalidFileAttributes && (attrs & Kernel32Native.FileAttributeReparsePoint) != 0)
+                {
+                    return null;
+                }
+                current = Path.GetDirectoryName(current);
+            }
+
+            var subPath = Path.Combine(fullRoot, subDirectoryName);
+            var subAttrs = GetFileAttributesW(subPath);
+            if (subAttrs != InvalidFileAttributes && (subAttrs & Kernel32Native.FileAttributeReparsePoint) != 0)
+            {
+                return null;
+            }
+
+            return subPath;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     internal static Func<string, bool>? DirectoryFlushOverrideForTest
@@ -544,6 +620,16 @@ public static class FileIdentityHelper
         if (!string.IsNullOrWhiteSpace(ActiveTransactionIndexDirectoryOverrideForTest))
         {
             return Path.GetFullPath(ActiveTransactionIndexDirectoryOverrideForTest);
+        }
+
+        if (!string.IsNullOrWhiteSpace(ProcessDefaultActiveTransactionIndexDirectoryOverride))
+        {
+            return Path.GetFullPath(ProcessDefaultActiveTransactionIndexDirectoryOverride);
+        }
+
+        if (TryResolveValidatedTempTestStateSubdirectory("active-tx") is { } envIsolatedDir)
+        {
+            return envIsolatedDir;
         }
 
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -858,7 +944,11 @@ public static class FileIdentityHelper
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(ActiveTransactionIndexDirectoryOverrideForTest))
+            var isUsingDefaultUserDir = string.IsNullOrWhiteSpace(ActiveTransactionIndexDirectoryOverrideForTest)
+                && string.IsNullOrWhiteSpace(ProcessDefaultActiveTransactionIndexDirectoryOverride)
+                && TryResolveValidatedTempTestStateSubdirectory("active-tx") is null;
+
+            if (isUsingDefaultUserDir)
             {
                 var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
                 var lastTicks = Volatile.Read(ref _lastDefaultDirPruneUtcTicks);

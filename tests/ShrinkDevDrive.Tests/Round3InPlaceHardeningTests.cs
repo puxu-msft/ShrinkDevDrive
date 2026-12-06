@@ -22,6 +22,7 @@ public sealed class Round3InPlaceHardeningTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _activeTxDir;
+    private readonly string? _prevActiveTxDir;
 
     public Round3InPlaceHardeningTests()
     {
@@ -29,6 +30,7 @@ public sealed class Round3InPlaceHardeningTests : IDisposable
         _activeTxDir = Path.Combine(_tempDir, "active-tx-index");
         Directory.CreateDirectory(_tempDir);
         Directory.CreateDirectory(_activeTxDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
         FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _activeTxDir;
         FileIdentityHelper.DirectoryFlushOverrideForTest = null;
     }
@@ -36,7 +38,7 @@ public sealed class Round3InPlaceHardeningTests : IDisposable
     public void Dispose()
     {
         FileIdentityHelper.DirectoryFlushOverrideForTest = null;
-        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = null;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
         if (Directory.Exists(_tempDir))
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { /* ignore */ }
