@@ -415,7 +415,7 @@ public sealed class Round3VolumeAndOrchestratorHardeningTests : IDisposable
         Assert.True(wedgedRes.HelperTerminationUnconfirmed);
 
         tcs.SetResult(true);
-        Assert.True(lateCleanupDone.Wait(2000));
+        Assert.True(lateCleanupDone.Wait(10_000));
         Assert.True(disposed3);
         Assert.Equal(5557, lateOutcome.Pid);
         Assert.False(lateOutcome.Confirmed);

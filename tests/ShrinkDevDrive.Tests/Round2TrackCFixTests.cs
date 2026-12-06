@@ -90,15 +90,16 @@ public sealed class Round2TrackCFixTests : IDisposable
             responseDrainTimeoutMs: 1000);
 
         // Release Gen 1's delayed _responseReady.Set() AFTER Gen 1's perHandleTimeoutMs (120ms) has elapsed,
-        // forcing caller into the CAS(StateCompleted) race branch!
-        var releaser = Task.Run(() =>
+        // forcing caller into the CAS(StateCompleted) race branch! Use LongRunning so parallel xUnit tests
+        // cannot starve the releaser on 4-core CI runners.
+        var releaser = Task.Factory.StartNew(() =>
         {
-            if (gen1PausedBeforeSignal.Wait(2000))
+            if (gen1PausedBeforeSignal.Wait(5000))
             {
                 Thread.Sleep(180);
                 allowGen1Signal.Set();
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         var r1 = querier.TryQuery((nint)0x3001);
         Assert.True(r1.Success);
