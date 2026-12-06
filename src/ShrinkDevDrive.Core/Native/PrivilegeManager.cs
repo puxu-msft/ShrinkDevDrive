@@ -261,12 +261,22 @@ public static class PrivilegeManager
             .ToList();
     }
 
+    private static readonly object HardeningSync = new();
+
     /// <summary>
     /// Permanently removes every privilege not in the minimal whitelist from the current process token
     /// using AdjustTokenPrivileges with SE_PRIVILEGE_REMOVED (0x00000004), and re-verifies the token
     /// afterwards so callers can hard-refuse mutating commands if hardening was incomplete (SR-27).
     /// </summary>
     public static PrivilegeHardeningReport HardenProcessPrivileges(IReadOnlySet<string>? allowedWhitelist = null)
+    {
+        lock (HardeningSync)
+        {
+            return HardenProcessPrivilegesCore(allowedWhitelist);
+        }
+    }
+
+    private static PrivilegeHardeningReport HardenProcessPrivilegesCore(IReadOnlySet<string>? allowedWhitelist)
     {
         var isAdmin = IsAdministrator();
         var whitelist = allowedWhitelist ?? RequiredElevatedPrivilegeWhitelist;

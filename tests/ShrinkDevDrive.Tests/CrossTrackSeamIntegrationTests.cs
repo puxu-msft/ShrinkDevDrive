@@ -643,13 +643,16 @@ public sealed class CrossTrackSeamIntegrationTests : IDisposable
         var probeVol = vol with { VolumeGuidPath = sysVolGuid, MountPaths = [] };
 
         bool? sawRetryForSystemOnly = null;
+        var transientScanCalls = 0;
         var inspectorTransientFree = new VolumeLockInspector(
             mountedVirtualDisksProvider: () => Array.Empty<MountedVirtualDiskRecord>(),
             activePagefilePathsProvider: () => Array.Empty<string>(),
             activeServicesProvider: () => new Dictionary<int, IReadOnlyList<string>> { [5460] = ["ShellHWDetection"] },
             isAdministratorProvider: () => true,
             useIsolatedHelperProcess: false,
-            isolatedScanProvider: (_, _) => new IsolatedHandleScanResult([svchostHit], Array.Empty<UninspectableProcessInfo>(), false, null),
+            isolatedScanProvider: (_, _) => Interlocked.Increment(ref transientScanCalls) == 1
+                ? new IsolatedHandleScanResult([svchostHit], Array.Empty<UninspectableProcessInfo>(), false, null)
+                : new IsolatedHandleScanResult(Array.Empty<IsolatedHandleMatchedProcess>(), Array.Empty<UninspectableProcessInfo>(), false, null),
             rootPagefileExclusiveProber: (_, _) => Array.Empty<string>(),
             volumeLockProber: (_, _, retryTransient) =>
             {
@@ -659,6 +662,7 @@ public sealed class CrossTrackSeamIntegrationTests : IDisposable
 
         var freeReport = inspectorTransientFree.InspectVolumeOccupancy(probeVol, stagingDirectory: null, probeActiveVolumeLock: true);
         Assert.True(sawRetryForSystemOnly);
+        Assert.Equal(2, transientScanCalls);
         Assert.Equal(VolumeLockProbeStatus.Free, freeReport.LockProbeStatus);
         Assert.False(freeReport.IsInUse);
         Assert.Empty(freeReport.OccupyingProcesses);
@@ -684,6 +688,340 @@ public sealed class CrossTrackSeamIntegrationTests : IDisposable
         Assert.Equal(VolumeLockProbeStatus.InUse, lockedReport.LockProbeStatus);
         Assert.True(lockedReport.IsInUse);
         Assert.Contains(lockedReport.OccupyingProcesses, p => p.ProcessId == 12345);
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public void Seam5_RecoveryService_RollbackAndRestoreUnregisterActiveTxIndex_AndEnforceStrictV5GenerationGate()
+    {
+        var activeTxDir = Path.Combine(_tempDir, "active-tx-seam");
+        Directory.CreateDirectory(activeTxDir);
+        var prevActiveTxOverride = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = activeTxDir;
+        try
+        {
+            // Part 1: Strict v5 generation whitelist blocks RecoveryService detach/rollback on external generation,
+            // while legal transaction rollback cleanly unregisters ActiveTxIndex even if staging dir is later removed!
+            var stagingDir = Path.Combine(_tempDir, "staging-seam");
+            Directory.CreateDirectory(stagingDir);
+            var vhdxPath = Path.Combine(_tempDir, "seam5-target.vhdx");
+            new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 128UL * 1024 * 1024, Dynamic: true));
+
+            var txId = Guid.NewGuid();
+            var allowedPostFileGuid = Guid.NewGuid();
+            var allowedPostDataGuid = Guid.NewGuid();
+            FileIdentityInfo targetId;
+            ulong preSeq;
+            Guid preFileGuid;
+            Guid preDataGuid;
+            Guid preLogGuid;
+            ulong origLen;
+            using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
+            {
+                targetId = ro.FileIdentity;
+                preSeq = ro.ActiveHeader.SequenceNumber;
+                preFileGuid = ro.ActiveHeader.FileWriteGuid;
+                preDataGuid = ro.ActiveHeader.DataWriteGuid;
+                preLogGuid = ro.ActiveHeader.LogGuid;
+                origLen = ro.HostFileSizeBytes;
+            }
+
+            var undoPath = Path.Combine(stagingDir, "seam5-target.vhdx.shrink-undo");
+            var cpPath = Path.Combine(stagingDir, "seam5-target.vhdx.shrink-resume.json");
+
+            byte[] originalHeader1;
+            using (var fs = new FileStream(vhdxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                originalHeader1 = new byte[4096];
+                fs.Seek((long)VhdxRawDisk.Header1Offset, SeekOrigin.Begin);
+                fs.ReadExactly(originalHeader1);
+            }
+
+            using (var journal = UndoJournal.Create(
+                undoPath,
+                origLen,
+                targetVhdxPath: vhdxPath,
+                transactionId: txId,
+                journalKind: UndoJournalKind.Stage1Undo,
+                targetFileIdentity: targetId,
+                preSequenceNumber: preSeq,
+                preFileWriteGuid: preFileGuid,
+                preDataWriteGuid: preDataGuid,
+                preLogGuid: preLogGuid,
+                expectedPostFileWriteGuid: allowedPostFileGuid,
+                expectedPostDataWriteGuid: allowedPostDataGuid,
+                allowedMaxSequenceNumber: preSeq + 16))
+            {
+                journal.RecordPreImage(VhdxRawDisk.Header1Offset, originalHeader1);
+                journal.Flush();
+            }
+
+            FileIdentityHelper.RegisterActiveTransaction(new ActiveFileTransactionRecord(
+                Version: ActiveFileTransactionRecord.CurrentVersion,
+                TransactionId: txId,
+                VolumeSerialNumber: targetId.VolumeSerialNumber,
+                FileIdLow: targetId.FileIdLow,
+                FileIdHigh: targetId.FileIdHigh,
+                OriginalVhdxPath: vhdxPath,
+                WorkingVhdxPath: vhdxPath,
+                CheckpointPath: cpPath,
+                UndoJournalPath: undoPath,
+                MiniUndoJournalPath: null,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow));
+
+            // 1a. Simulate an external mount/write advancing FileWriteGuid outside the transaction whitelist!
+            using (var externalRw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+            {
+                externalRw.EnsurePreWriteGuidBarrier(dataContentChanging: true);
+            }
+
+            var attachedStub = new AttachedTrackingVirtualDiskService(vhdxPath);
+            var recovery = new RecoveryService(vhdx: attachedStub);
+
+            var scanBlocked = recovery.Scan(undoPath);
+            var uScan = Assert.Single(scanBlocked.UndoJournalsOrEmpty);
+            Assert.True(uScan.NeedsManualReview);
+            Assert.False(uScan.NeedsRollback);
+            Assert.Throws<InvalidOperationException>(() => recovery.RollbackUndoJournal(undoPath));
+            Assert.Equal(0, attachedStub.DetachCallCount); // Strict v5 generation gate blocked BEFORE detach!
+
+            // 1b. Now reset VHDX to an allowed transaction generation (allowedPostFileGuid / allowedPostDataGuid)
+            //     and verify RollbackUndoJournal succeeds and unregisters ActiveTxIndex!
+            var vhdxPathLegal = Path.Combine(_tempDir, "seam5-legal.vhdx");
+            new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPathLegal, 128UL * 1024 * 1024, Dynamic: true));
+            var txLegal = Guid.NewGuid();
+            var legalFileGuid = Guid.NewGuid();
+            var legalDataGuid = Guid.NewGuid();
+            FileIdentityInfo legalId;
+            ulong legalPreSeq;
+            Guid legalPreFile;
+            Guid legalPreData;
+            Guid legalPreLog;
+            ulong legalOrigLen;
+            using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPathLegal))
+            {
+                legalId = ro.FileIdentity;
+                legalPreSeq = ro.ActiveHeader.SequenceNumber;
+                legalPreFile = ro.ActiveHeader.FileWriteGuid;
+                legalPreData = ro.ActiveHeader.DataWriteGuid;
+                legalPreLog = ro.ActiveHeader.LogGuid;
+                legalOrigLen = ro.HostFileSizeBytes;
+            }
+
+            var legalUndo = Path.Combine(stagingDir, "seam5-legal.vhdx.shrink-undo");
+            var legalCp = Path.Combine(stagingDir, "seam5-legal.vhdx.shrink-resume.json");
+            byte[] preHdr1 = new byte[4096], preHdr2 = new byte[4096];
+            using (var fs = new FileStream(vhdxPathLegal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                fs.Seek((long)VhdxRawDisk.Header1Offset, SeekOrigin.Begin);
+                fs.ReadExactly(preHdr1);
+                fs.Seek((long)VhdxRawDisk.Header2Offset, SeekOrigin.Begin);
+                fs.ReadExactly(preHdr2);
+            }
+
+            using (var j = UndoJournal.Create(
+                legalUndo,
+                legalOrigLen,
+                targetVhdxPath: vhdxPathLegal,
+                transactionId: txLegal,
+                journalKind: UndoJournalKind.Stage1Undo,
+                targetFileIdentity: legalId,
+                preSequenceNumber: legalPreSeq,
+                preFileWriteGuid: legalPreFile,
+                preDataWriteGuid: legalPreData,
+                preLogGuid: legalPreLog,
+                expectedPostFileWriteGuid: legalFileGuid,
+                expectedPostDataWriteGuid: legalDataGuid,
+                allowedMaxSequenceNumber: legalPreSeq + 16))
+            {
+                j.RecordPreImage(VhdxRawDisk.Header1Offset, preHdr1);
+                j.RecordPreImage(VhdxRawDisk.Header2Offset, preHdr2);
+                j.Flush();
+            }
+
+            FileIdentityHelper.RegisterActiveTransaction(new ActiveFileTransactionRecord(
+                Version: ActiveFileTransactionRecord.CurrentVersion,
+                TransactionId: txLegal,
+                VolumeSerialNumber: legalId.VolumeSerialNumber,
+                FileIdLow: legalId.FileIdLow,
+                FileIdHigh: legalId.FileIdHigh,
+                OriginalVhdxPath: vhdxPathLegal,
+                WorkingVhdxPath: vhdxPathLegal,
+                CheckpointPath: legalCp,
+                UndoJournalPath: legalUndo,
+                MiniUndoJournalPath: null,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow));
+
+            using (var txRw = VhdxRawDisk.OpenReadWrite(vhdxPathLegal))
+            {
+                txRw.EnsurePreWriteGuidBarrier(
+                    dataContentChanging: true,
+                    explicitFileWriteGuid: legalFileGuid,
+                    explicitDataWriteGuid: legalDataGuid);
+            }
+
+            var recoveryDetached = new RecoveryService(vhdx: new DetachedStubVirtualDiskService());
+            var replayed = recoveryDetached.RollbackUndoJournal(legalUndo, deleteJournalAfterRollback: true);
+            Assert.Equal(2, replayed);
+            Assert.False(FileIdentityHelper.TryGetActiveTransaction(legalId, out _, out _));
+
+            // Part 2: RestoreIsolatedCheckpoint also unregisters ActiveTxIndex cleanly!
+            var isoOriginal = Path.Combine(_tempDir, "seam5-isolated.vhdx");
+            new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(isoOriginal, 128UL * 1024 * 1024, Dynamic: true));
+            var isoTx = Guid.NewGuid();
+            var isoWorking = Path.Combine(_tempDir, $"seam5-isolated.shrink-inprogress-{isoTx:N}.vhdx");
+            var isoCpPath = Path.Combine(stagingDir, "seam5-isolated.vhdx.shrink-resume.json");
+            File.Move(isoOriginal, isoWorking);
+
+            FileIdentityInfo isoId;
+            ShrinkResumeCheckpoint isoCp;
+            using (var ro = VhdxRawDisk.OpenReadOnly(isoWorking))
+            {
+                isoId = ro.FileIdentity;
+                isoCp = new ShrinkResumeCheckpoint(
+                    Version: ShrinkResumeCheckpoint.CurrentVersion,
+                    VhdxPath: isoOriginal,
+                    TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+                    ReclaimExcessMetadataPools: true,
+                    ReclaimFreeLowRegionVhdxBlocks: true,
+                    CompactHostVhdxFile: true,
+                    UndoJournalPath: Path.Combine(stagingDir, "seam5-isolated.vhdx.shrink-undo"),
+                    UndoJournalValidLengthBytes: 0,
+                    Phase: ShrinkResumePhase.Stage1IsolatingTarget,
+                    ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
+                    ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                    ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                    ExpectedHostFileLength: ro.HostFileSizeBytes,
+                    RelocationPlan: [],
+                    CompletedContainerCount: 0,
+                    Stage2TotalBlocksToMove: 0,
+                    Stage2CompletedBlocksMoved: 0,
+                    WasAlreadyAttached: false,
+                    OriginalMountPaths: [],
+                    WasAutoAttach: false,
+                    WasTrustedDevDrive: false,
+                    OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                    OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                    CreatedUtc: DateTimeOffset.UtcNow,
+                    UpdatedUtc: DateTimeOffset.UtcNow,
+                    TransactionId: isoTx,
+                    TargetVolumeSerial: isoId.VolumeSerialNumber,
+                    TargetFileIdLow: isoId.FileIdLow,
+                    TargetFileIdHigh: isoId.FileIdHigh,
+                    IsolatedWorkingVhdxPath: isoWorking);
+            }
+            ShrinkResumeCheckpoint.SaveAtomic(isoCpPath, isoCp);
+            FileIdentityHelper.RegisterActiveTransaction(new ActiveFileTransactionRecord(
+                Version: ActiveFileTransactionRecord.CurrentVersion,
+                TransactionId: isoTx,
+                VolumeSerialNumber: isoId.VolumeSerialNumber,
+                FileIdLow: isoId.FileIdLow,
+                FileIdHigh: isoId.FileIdHigh,
+                OriginalVhdxPath: isoOriginal,
+                WorkingVhdxPath: isoWorking,
+                CheckpointPath: isoCpPath,
+                UndoJournalPath: isoCp.UndoJournalPath,
+                MiniUndoJournalPath: null,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow));
+
+            var restored = recoveryDetached.RestoreIsolatedCheckpoint(isoCpPath);
+            Assert.Equal(Path.GetFullPath(isoOriginal), Path.GetFullPath(restored));
+            Assert.True(File.Exists(isoOriginal));
+            Assert.False(File.Exists(isoWorking));
+            Assert.False(FileIdentityHelper.TryGetActiveTransaction(isoId, out _, out _));
+        }
+        finally
+        {
+            FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = prevActiveTxOverride;
+        }
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public async Task Seam6_AppBridgeDispatcher_StampsExplicitRequestorIdentityAndBoundVolumesForTerminateAndDetach()
+    {
+        var vhdxPath = Path.Combine(_tempDir, "seam6-term.vhdx");
+        File.WriteAllBytes(vhdxPath, [0x76, 0x68, 0x64, 0x78]);
+        const string volGuid = @"\\?\Volume{66666666-6666-6666-6666-666666666666}\";
+
+        TerminateProcessTarget? capturedInProcTarget = null;
+        IpcDetachPayload? capturedWorkerDetach = null;
+        var sent = new List<BridgeOutboundMessage>();
+
+        var orch = new CapturingTerminateStubOrchestrator(vhdxPath, volGuid, t => capturedInProcTarget = t);
+        using var dispatcher = new AppBridgeDispatcher(
+            postMessageJson: json => sent.Add(JsonSerializer.Deserialize<BridgeOutboundMessage>(json, IpcFrameCodec.JsonOptions)!),
+            nativeServices: new SeamNoOpNativeServices(),
+            workerExecutablePath: null,
+            orchestrator: orch,
+            vhdxService: null,
+            volumeService: null,
+            recoveryService: null,
+            discoveryService: null,
+            workerClient: null,
+            privilegeProvider: null,
+            tokenDirectory: null,
+            workerExecutorOverride: (cmd, payload, _, _, _) =>
+            {
+                if (cmd == IpcCommand.Detach && payload is IpcDetachPayload dp)
+                {
+                    capturedWorkerDetach = dp;
+                }
+                return Task.FromResult(new WorkerExecutionOutcome(
+                    Success: true,
+                    ExitCode: 0,
+                    ErrorCode: null,
+                    ErrorMessage: null,
+                    Result: IpcFrameCodec.SerializePayloadToElement(new DetachWorkflowResult(
+                        vhdxPath, true, true, false, [volGuid], Array.Empty<OccupyingProcessInfo>(), Array.Empty<TerminatedProcessOutcome>(), ["ok"])),
+                    OccupyingProcesses: null,
+                    WorkerPrivileges: null,
+                    ProgressHistory: Array.Empty<IpcProgressPayload>(),
+                    Logs: Array.Empty<IpcLogPayload>(),
+                    TerminalState: WorkerTerminalState.Completed));
+            });
+
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest(
+            "req-locks",
+            "inspectLocks",
+            IpcFrameCodec.SerializePayloadToElement(new BridgeInspectLocksPayload(vhdxPath))), IpcFrameCodec.JsonOptions));
+
+        var lockResp = sent.Single(m => m.Type == "response" && m.RequestId == "req-locks");
+        Assert.True(lockResp.Ok);
+        var termSnapId = lockResp.Data!.Value
+            .GetProperty("terminateConfirmationSnapshots")
+            .GetProperty("7777:133812345678901237")
+            .GetProperty("snapshotId")
+            .GetString();
+        var gentleDetachSnapId = lockResp.Data!.Value
+            .GetProperty("gentleDetachConfirmationSnapshot")
+            .GetProperty("snapshotId")
+            .GetString();
+
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest(
+            "req-term",
+            "terminateProcess",
+            IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(
+                vhdxPath, 7777, "133812345678901237", "pwsh", ConfirmationSnapshotId: termSnapId))), IpcFrameCodec.JsonOptions));
+
+        Assert.NotNull(capturedInProcTarget);
+        Assert.Equal(ProcessSafetyGuard.TryGetCurrentUserOwnerSid(), capturedInProcTarget!.RequestorOwnerSid);
+        Assert.Equal(ProcessSafetyGuard.TryGetCurrentProcessSessionId(), capturedInProcTarget.RequestorSessionId);
+        Assert.NotNull(capturedInProcTarget.BoundVolumeGuidPaths);
+        Assert.Contains(volGuid, capturedInProcTarget.BoundVolumeGuidPaths!);
+
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest(
+            "req-detach",
+            "detach",
+            IpcFrameCodec.SerializePayloadToElement(new BridgeDetachPayload(
+                vhdxPath, ForceDismount: false, ConfirmationSnapshotId: gentleDetachSnapId))), IpcFrameCodec.JsonOptions));
+
+        Assert.NotNull(capturedWorkerDetach);
+        Assert.NotNull(capturedWorkerDetach!.BoundVolumeGuidPaths);
+        Assert.Contains(volGuid, capturedWorkerDetach.BoundVolumeGuidPaths!);
     }
 
     // -------------------------------------------------------------------------
@@ -876,6 +1214,47 @@ public sealed class CrossTrackSeamIntegrationTests : IDisposable
 
         public ShrinkWorkflowResult ResumeShrink(ResumeWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
             throw exceptionToThrow;
+    }
+
+    private sealed class CapturingTerminateStubOrchestrator(
+        string vhdxPath,
+        string volGuid,
+        Action<TerminateProcessTarget> onTerminate) : IShrinkOrchestrator
+    {
+        public VhdxInspectionReport Inspect(string path, bool attachReadOnlyIfDetached = false) =>
+            new(new VirtualDiskInfo(path, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic, 64UL * 1024 * 1024, 4096, 4096, 32 * 1024 * 1024, 512, 4096, Guid.Empty, Guid.Empty, true, true, null, null),
+                true, @"\\.\PhysicalDrive9", null, Array.Empty<VolumeInfo>(), null);
+
+        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null) =>
+            InspectLocks(vhdxOrVolumePath, stagingDirectory, probeActiveVolumeLock: false);
+
+        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory, bool probeActiveVolumeLock)
+        {
+            var proc = new OccupyingProcessInfo(7777, "pwsh", "PowerShell", null, "KernelHandle", IsSystemOrCritical: false, HandleCount: 1, TotalMatchedHandles: 1, CreationTimeFileTime: 133812345678901237L);
+            var volReport = new VolumeOccupancyReport(
+                TargetPath: volGuid,
+                LockProbeStatus: VolumeLockProbeStatus.InUse,
+                OccupyingProcesses: [proc],
+                DiagnosticMessage: "in use",
+                VolumeGuidPath: volGuid,
+                MountPaths: [@"Z:\"],
+                CanForceDismount: true);
+            return new VhdxLockInspectionReport(vhdxOrVolumePath, vhdxPath, true, @"\\.\PhysicalDrive9", false, false, [volReport], [proc],
+                Array.Empty<VolumeOccupancyReason>(), 0, Array.Empty<UninspectableProcessInfo>(), false, true, true, Array.Empty<string>());
+        }
+
+        public TerminatedProcessOutcome TerminateOccupyingProcess(string vhdxOrVolumePath, TerminateProcessTarget target, string? stagingDirectory = null, CancellationToken cancellationToken = default)
+        {
+            onTerminate(target);
+            return new TerminatedProcessOutcome(target.ProcessId, target.ExpectedProcessName ?? "pwsh", true, "Terminated", target.CreationTimeFileTime);
+        }
+
+        public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ShrinkPlan PlanShrink(ShrinkWorkflowOptions options, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ShrinkWorkflowResult Shrink(ShrinkWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ShrinkWorkflowResult ResumeShrink(ResumeWorkflowOptions options, IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class SeamNoOpNativeServices : IAppNativeServices

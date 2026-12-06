@@ -2385,6 +2385,23 @@ public sealed class RecoveryService : IRecoveryService
         }
         CleanupAssociatedCheckpointsAfterRollback(fullPath, originalVhdxPath);
 
+        // SR-01 cross-track seam: clear the persistent FileId-keyed active-tx index once rollback and artifact cleanup settle.
+        var rollbackTargetId = info.TargetFileIdentity.IsValid
+            ? info.TargetFileIdentity
+            : (associatedCp?.TargetFileIdentity.IsValid == true
+                ? associatedCp.TargetFileIdentity
+                : FileIdentityHelper.TryGetFromPath(originalVhdxPath));
+        var rollbackTxId = info.TransactionId != Guid.Empty
+            ? info.TransactionId
+            : (associatedCp?.TransactionId ?? Guid.Empty);
+        var journalRemoved = !File.Exists(fullPath);
+        var restoredToOriginal = string.Equals(effectiveTarget, originalVhdxPath, StringComparison.OrdinalIgnoreCase)
+            || (!File.Exists(effectiveTarget) && File.Exists(originalVhdxPath));
+        TryUnregisterActiveTransactionIfSettled(
+            rollbackTargetId,
+            rollbackTxId,
+            requireNoRemainingArtifacts: !(deleteJournalAfterRollback && journalRemoved && restoredToOriginal));
+
         return entriesReplayed;
     }
 
@@ -2496,6 +2513,7 @@ public sealed class RecoveryService : IRecoveryService
         }
 
         ShrinkResumeCheckpoint.TryDelete(fullCpPath);
+        TryUnregisterActiveTransactionIfSettled(cp.TargetFileIdentity, cp.TransactionId, requireNoRemainingArtifacts: false);
         return originalPath;
     }
 
@@ -2588,9 +2606,9 @@ public sealed class RecoveryService : IRecoveryService
             return false;
         }
 
+        var info = UndoJournal.Inspect(fullPath);
         if (!forceAllowCorruptOrPending)
         {
-            var info = UndoJournal.Inspect(fullPath);
             var isMiniWal = info.JournalKind == UndoJournalKind.Stage2MiniBatUndo
                 || fullPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase);
             if (!info.IsHeaderValid || !info.IsComplete || info.IntegrityStatus != UndoJournalIntegrityStatus.Valid
@@ -2603,6 +2621,10 @@ public sealed class RecoveryService : IRecoveryService
         }
 
         File.Delete(fullPath);
+        if (info.IsHeaderValid)
+        {
+            TryUnregisterActiveTransactionIfSettled(info.TargetFileIdentity, info.TransactionId, requireNoRemainingArtifacts: true);
+        }
         return true;
     }
 
@@ -2627,8 +2649,46 @@ public sealed class RecoveryService : IRecoveryService
             return false;
         }
 
+        ShrinkResumeCheckpoint.TryLoad(fullPath, out var loadedCp, out _);
         ShrinkResumeCheckpoint.TryDelete(fullPath);
-        return !File.Exists(fullPath);
+        var deleted = !File.Exists(fullPath);
+        if (deleted && loadedCp is not null)
+        {
+            TryUnregisterActiveTransactionIfSettled(loadedCp.TargetFileIdentity, loadedCp.TransactionId, requireNoRemainingArtifacts: true);
+        }
+        return deleted;
+    }
+
+    private static void TryUnregisterActiveTransactionIfSettled(
+        FileIdentityInfo targetIdentity,
+        Guid transactionId,
+        bool requireNoRemainingArtifacts)
+    {
+        if (!targetIdentity.IsValid)
+        {
+            return;
+        }
+
+        if (!FileIdentityHelper.TryGetActiveTransaction(targetIdentity, out var existing, out var readErr)
+            || readErr is not null
+            || existing is null)
+        {
+            return;
+        }
+
+        if (transactionId != Guid.Empty && existing.TransactionId != transactionId)
+        {
+            return;
+        }
+
+        if (requireNoRemainingArtifacts
+            && FileIdentityHelper.HasUnresolvedArtifactsForActiveTransaction(existing, out _, out _))
+        {
+            return;
+        }
+
+        var expectedTxId = transactionId != Guid.Empty ? transactionId : existing.TransactionId;
+        FileIdentityHelper.UnregisterActiveTransaction(targetIdentity, expectedTxId);
     }
 
     private static void CleanupAssociatedCheckpointsAfterRollback(string undoJournalPath, string targetVhdxPath)

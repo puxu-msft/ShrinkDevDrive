@@ -919,12 +919,21 @@ public sealed class Round2TrackBFixTests : IDisposable
             Assert.Empty(GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev)));
         }
 
-        // SR-09 (UEFI 2.10): On small disks (LastLba < 0xFFFFFFFF), SizeInLba == 0xFFFFFFFF MUST be rejected!
+        // SR-09: Windows partmgr.sys / Initialize-Disk writes 0xFFFFFFFF even on < 2 TiB GPT disks -> accepted,
+        // while arbitrary out-of-range non-sentinel values (e.g. totalSectors + 100 or 0xFFFFFFFE) MUST be rejected!
         var maxSizeBuf = (byte[])validBuf.Clone();
         BinaryPrimitives.WriteUInt32LittleEndian(maxSizeBuf.AsSpan(446 + 12, 4), 0xFFFF_FFFFu);
         using (var dev = new MemoryBlockDevice((ulong)maxSizeBuf.Length, 512, 4096))
         {
             dev.Write(0, maxSizeBuf);
+            Assert.Empty(GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev)));
+        }
+
+        var bogusSizeBuf = (byte[])validBuf.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(bogusSizeBuf.AsSpan(446 + 12, 4), (uint)totalSectors + 100u);
+        using (var dev = new MemoryBlockDevice((ulong)bogusSizeBuf.Length, 512, 4096))
+        {
+            dev.Write(0, bogusSizeBuf);
             var errs = GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev));
             Assert.Contains(errs, e => e.Contains("SizeInLba", StringComparison.OrdinalIgnoreCase));
         }

@@ -35,7 +35,8 @@ public sealed record ExecutionConfirmationSnapshot(
     DateTimeOffset CreatedUtc,
     long PlanGeneration = 0,
     bool CanForceDismount = true,
-    IReadOnlyList<RecoveryApprovedItem>? ApprovedRecoveryItems = null);
+    IReadOnlyList<RecoveryApprovedItem>? ApprovedRecoveryItems = null,
+    IReadOnlyList<string>? BoundVolumeGuidPaths = null);
 
 public sealed record ShutdownWaitResult(
     bool AllSettled,

@@ -794,7 +794,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         bool allowDirectoryOrVolumeFallback = false,
         bool canForceDismount = true,
         string? subScope = null,
-        IReadOnlyList<RecoveryApprovedItem>? approvedRecoveryItems = null)
+        IReadOnlyList<RecoveryApprovedItem>? approvedRecoveryItems = null,
+        IReadOnlyList<string>? boundVolumeGuidPaths = null)
     {
         var full = targetPath.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
             ? targetPath.Trim()
@@ -808,7 +809,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             forceDismount,
             canForceDismount,
             subScope,
-            approvedRecoveryItems);
+            approvedRecoveryItems,
+            boundVolumeGuidPaths);
     }
 
     private ExecutionConfirmationSnapshot IssueConfirmationSnapshotWithResolvedIdentity(
@@ -819,7 +821,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         bool forceDismount,
         bool canForceDismount = true,
         string? subScope = null,
-        IReadOnlyList<RecoveryApprovedItem>? approvedRecoveryItems = null)
+        IReadOnlyList<RecoveryApprovedItem>? approvedRecoveryItems = null,
+        IReadOnlyList<string>? boundVolumeGuidPaths = null)
     {
         var full = targetPath.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
             ? targetPath.Trim()
@@ -838,7 +841,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             CreatedUtc: DateTimeOffset.UtcNow,
             PlanGeneration: generation,
             CanForceDismount: canForceDismount,
-            ApprovedRecoveryItems: approvedRecoveryItems);
+            ApprovedRecoveryItems: approvedRecoveryItems,
+            BoundVolumeGuidPaths: boundVolumeGuidPaths);
 
         if (_issuedSnapshots.Count > 128)
         {
@@ -1049,6 +1053,13 @@ public sealed class AppBridgeDispatcher : IDisposable
         ExecutionConfirmationSnapshot? gentleDetachSnapshot = null;
         var terminateSnapshots = new Dictionary<string, ExecutionConfirmationSnapshot>(StringComparer.Ordinal);
 
+        var allBoundVolumeGuids = report.Volumes
+            .Select(v => v.VolumeGuidPath)
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(g => g!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         var detachTargetPath = !string.IsNullOrWhiteSpace(report.VhdxPath) ? report.VhdxPath : requestedTarget;
         if (!string.IsNullOrWhiteSpace(detachTargetPath) && File.Exists(detachTargetPath))
         {
@@ -1069,7 +1080,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                 forceDismount: false,
                 allowDirectoryOrVolumeFallback: false,
                 canForceDismount: report.CanForceDismount,
-                subScope: "gentle");
+                subScope: "gentle",
+                boundVolumeGuidPaths: allBoundVolumeGuids.Count > 0 ? allBoundVolumeGuids : null);
 
             if (report.CanForceDismount)
             {
@@ -1087,7 +1099,8 @@ public sealed class AppBridgeDispatcher : IDisposable
                     forceDismount: true,
                     allowDirectoryOrVolumeFallback: false,
                     canForceDismount: true,
-                    subScope: "force");
+                    subScope: "force",
+                    boundVolumeGuidPaths: allBoundVolumeGuids.Count > 0 ? allBoundVolumeGuids : null);
             }
         }
 
@@ -1106,13 +1119,21 @@ public sealed class AppBridgeDispatcher : IDisposable
                 var ftText = IpcFrameCodec.FormatFileTimeText(proc.CreationTimeFileTime.Value);
                 var procKey = $"{proc.ProcessId}:{ftText}";
                 var fp = HashTerminateProcessParameters(termTargetPath, termTargetId, proc.ProcessId, ftText, proc.ProcessName);
+                var procBoundVols = report.Volumes
+                    .Where(v => !string.IsNullOrWhiteSpace(v.VolumeGuidPath)
+                        && v.OccupyingProcesses.Any(op => op.ProcessId == proc.ProcessId))
+                    .Select(v => v.VolumeGuidPath!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var effectiveProcVols = procBoundVols.Count > 0 ? procBoundVols : allBoundVolumeGuids;
                 terminateSnapshots[procKey] = IssueConfirmationSnapshot(
                     action: "terminateProcess",
                     targetPath: termTargetPath,
                     paramsFingerprint: fp,
                     forceDismount: false,
                     allowDirectoryOrVolumeFallback: true,
-                    subScope: procKey);
+                    subScope: procKey,
+                    boundVolumeGuidPaths: effectiveProcVols.Count > 0 ? effectiveProcVols : null);
             }
         }
 
@@ -1450,10 +1471,23 @@ public sealed class AppBridgeDispatcher : IDisposable
                         "CONFIRMATION_SNAPSHOT_DRIFT: Force dismount was blocked by safety guardrails in the approved lock inspection snapshot.");
                 }
 
+                var reqSid = ProcessSafetyGuard.TryGetCurrentUserOwnerSid();
+                var reqSession = ProcessSafetyGuard.TryGetCurrentProcessSessionId();
+                var stampedTargets = p.ProcessTargetsToTerminate is { Count: > 0 }
+                    ? p.ProcessTargetsToTerminate
+                        .Select(t => t with
+                        {
+                            RequestorOwnerSid = string.IsNullOrWhiteSpace(t.RequestorOwnerSid) ? reqSid : t.RequestorOwnerSid,
+                            RequestorSessionId = t.RequestorSessionId ?? reqSession,
+                            BoundVolumeGuidPaths = t.BoundVolumeGuidPaths is { Count: > 0 } ? t.BoundVolumeGuidPaths : snap.BoundVolumeGuidPaths
+                        })
+                        .ToList()
+                    : p.ProcessTargetsToTerminate;
+
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,
                     IpcCommand.Detach,
-                    new IpcDetachPayload(p.VhdxPath, p.ForceDismount, p.TerminateUserProcesses, p.ProcessTargetsToTerminate, p.StagingDirectory),
+                    new IpcDetachPayload(p.VhdxPath, p.ForceDismount, p.TerminateUserProcesses, stampedTargets, p.StagingDirectory, snap.BoundVolumeGuidPaths),
                     elevated: ShouldElevateDetach(),
                     ct).ConfigureAwait(false);
                 ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, admissionHandle, leaseKeys);
@@ -1473,7 +1507,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 var targetId = ComputeCanonicalTargetKey(p.TargetVhdxOrVolumePath, allowDirectoryOrVolumeFallback: true);
                 var procKey = $"{p.ProcessId}:{canonicalFt}";
                 var fp = HashTerminateProcessParameters(p.TargetVhdxOrVolumePath, targetId, p.ProcessId, canonicalFt, p.ExpectedProcessName);
-                _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                var termSnap = ConsumeAndValidateConfirmationSnapshotOrThrow(
                     p.ConfirmationSnapshotId,
                     "terminateProcess",
                     p.TargetVhdxOrVolumePath,
@@ -1482,19 +1516,36 @@ public sealed class AppBridgeDispatcher : IDisposable
                     allowDirectoryOrVolumeFallback: true,
                     subScope: procKey);
 
+                var reqSid = ProcessSafetyGuard.TryGetCurrentUserOwnerSid();
+                var reqSession = ProcessSafetyGuard.TryGetCurrentProcessSessionId();
+
                 if (p.UseElevatedWorker)
                 {
                     var outcome = await ExecuteViaWorkerAsync(
                         request.RequestId,
                         IpcCommand.TerminateProcess,
-                        new IpcTerminateProcessPayload(p.TargetVhdxOrVolumePath, p.ProcessId, canonicalFt, p.ExpectedProcessName, p.StagingDirectory),
+                        new IpcTerminateProcessPayload(
+                            p.TargetVhdxOrVolumePath,
+                            p.ProcessId,
+                            canonicalFt,
+                            p.ExpectedProcessName,
+                            p.StagingDirectory,
+                            RequestorOwnerSid: reqSid,
+                            RequestorSessionId: reqSession,
+                            BoundVolumeGuidPaths: termSnap.BoundVolumeGuidPaths),
                         elevated: true,
                         ct).ConfigureAwait(false);
                     ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, admissionHandle, leaseKeys);
                     return;
                 }
 
-                var target = new TerminateProcessTarget(p.ProcessId, parsedFileTime, p.ExpectedProcessName);
+                var target = new TerminateProcessTarget(
+                    p.ProcessId,
+                    parsedFileTime,
+                    p.ExpectedProcessName,
+                    RequestorOwnerSid: reqSid,
+                    RequestorSessionId: reqSession,
+                    BoundVolumeGuidPaths: termSnap.BoundVolumeGuidPaths);
                 var termOutcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
                 PostSuccess(request.RequestId, termOutcome, WorkerTerminalState.Completed);
                 return;

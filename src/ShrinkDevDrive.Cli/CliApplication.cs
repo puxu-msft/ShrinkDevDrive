@@ -380,10 +380,18 @@ public sealed class CliApplication
                     .Select(g => g!)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
+                var requestorOwnerSid = ProcessSafetyGuard.TryGetCurrentUserOwnerSid();
+                var requestorSessionId = ProcessSafetyGuard.TryGetCurrentProcessSessionId();
                 var frozenKillTargets = killUsers
                     ? preLock.OccupyingProcesses
                         .Where(p => !p.IsSystemOrCritical && p.CreationTimeFileTime is > 0)
-                        .Select(p => new TerminateProcessTarget(p.ProcessId, p.CreationTimeFileTime!.Value, p.ProcessName))
+                        .Select(p => new TerminateProcessTarget(
+                            p.ProcessId,
+                            p.CreationTimeFileTime!.Value,
+                            p.ProcessName,
+                            RequestorOwnerSid: requestorOwnerSid,
+                            RequestorSessionId: requestorSessionId,
+                            BoundVolumeGuidPaths: boundVolumeGuids))
                         .ToList()
                     : new List<TerminateProcessTarget>();
 

@@ -511,6 +511,165 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var freshHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(folderMount, "post-cli-write.bin"), (int)(16 * MiB), seed: 2027);
         Assert.Equal(freshHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(folderMount, "post-cli-write.bin")));
     }
+
+    [ElevatedFact]
+    public void VhdxRedoLog_PowerLossAfterLogHeaderActivated_ReplayedCleanlyByNativeWindowsVhdmpSys()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-Vhdmp-RedoLog-Replay");
+        var prevActiveTxOverride = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = Path.Combine(sandbox.RootDirectory, "active-tx");
+        var vhdxPath = sandbox.GetVhdxPath("refs-2g-vhdmp-replay.vhdx");
+        var mountInit = sandbox.CreateFolderMountPoint("mnt-init");
+        var testStartUtc = DateTime.UtcNow;
+        const ulong targetVirtualSize = 1536 * MiB;
+
+        string hashA;
+        string hashB;
+        string activeVhdxPath = vhdxPath;
+
+        try
+        {
+            // 1. Create a real 2 GiB dynamic ReFS 3.14 (4 KiB cluster) VHDX, write verification files, and cleanly detach
+            sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2 * GiB, Dynamic: true));
+            var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+                ReadOnly: false,
+                NoDriveLetter: true,
+                PermanentLifetime: true));
+
+            try
+            {
+                var diskNum = sandbox.WaitForDiskReady(phys);
+                var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
+                    DiskNumber: diskNum,
+                    FileSystemKind: TargetFileSystemKind.ReFs,
+                    Label: "VhdmpLog",
+                    AllocationUnitSizeBytes: 4096,
+                    AssignDriveLetter: false));
+                sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
+
+                hashA = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "log_oracle_a.bin"), (int)(16 * MiB), seed: 7101);
+                hashB = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "log_oracle_b.bin"), (int)(16 * MiB), seed: 7102);
+
+                sandbox.VolumeService.RemoveMountPoint(mountInit);
+                sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
+            }
+            finally
+            {
+                sandbox.DetachAndWait(vhdxPath);
+            }
+
+            // 2. Execute real ReFS+GPT+VHDX logical shrink (2 GiB -> 1536 MiB) protected by our [MS-VHDX] Redo Log
+            //    (VirtualDiskSize metadata sector + cleared high BAT sector) and simulate immediate power loss right
+            //    at AfterVhdxLogHeaderActivated: Header.LogGuid != Empty and Redo Log is flushed, while target metadata
+            //    and BAT sectors have NOT been written yet (no rollback, no manual replay!).
+            var hitLogHeaderActivated = false;
+            var shrinker = new ReFsInPlaceShrinker();
+            Assert.Throws<SimulatedProcessCrashException>(() => shrinker.ShrinkVhdx(new ReFsInPlaceShrinkOptions(
+                VhdxPath: vhdxPath,
+                TargetVirtualDiskSizeBytes: targetVirtualSize,
+                ReclaimExcessMetadataPools: true,
+                CompactHostVhdxFile: false,
+                FaultInjectionHook: stage =>
+                {
+                    if (stage == "AfterVhdxLogHeaderActivated")
+                    {
+                        hitLogHeaderActivated = true;
+                        throw new SimulatedProcessCrashException("Simulated power loss right after [MS-VHDX] Redo Log header activation.");
+                    }
+                })));
+
+            Assert.True(hitLogHeaderActivated, "Expected AfterVhdxLogHeaderActivated fault-injection hook to fire.");
+
+            var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
+            Assert.True(File.Exists(cpPath));
+            var cp = ShrinkResumeCheckpoint.Load(cpPath);
+            activeVhdxPath = cp.EffectiveVhdxPath;
+            Assert.True(File.Exists(activeVhdxPath));
+
+            // 3. Offline verification BEFORE handing to Windows vhdmp.sys:
+            //    HasPendingLog == true, Header.LogGuid != Empty, VirtualDiskSize is STILL old 2 GiB, and tail BAT block is STILL mapped!
+            using (var roBefore = VhdxRawDisk.OpenReadOnly(activeVhdxPath))
+            {
+                Assert.True(roBefore.HasPendingLog);
+                Assert.NotEqual(Guid.Empty, roBefore.ActiveHeader.LogGuid);
+                Assert.Equal(2 * GiB, roBefore.VirtualDiskSizeBytes);
+                var lastOldPayloadBlock = (2 * GiB) / roBefore.BlockSizeBytes - 1;
+                Assert.Equal(VhdxBatPayloadState.FullyPresent, roBefore.GetPayloadBlockMapping(lastOldPayloadBlock).State);
+            }
+
+            // 4. Native Windows 11 vhdmp.sys Oracle: attach RW directly without any manual replay or rollback!
+            //    Microsoft's kernel driver vhdmp.sys MUST parse, CRC-verify, and replay our [MS-VHDX] Redo Log cleanly!
+            var mountAfter = sandbox.CreateFolderMountPoint("mnt-after-vhdmp-replay");
+            string postReplayHash;
+            var volAfter = sandbox.AttachAndWaitForVolume(activeVhdxPath, new VirtualDiskAttachOptions(
+                ReadOnly: false,
+                NoDriveLetter: true,
+                PermanentLifetime: true), queryDevDrive: false);
+            try
+            {
+                Assert.Equal("ReFS", volAfter.FileSystem);
+                Assert.Equal("VhdmpLog", volAfter.Label);
+                Assert.True(volAfter.TotalBytes <= targetVirtualSize && volAfter.TotalBytes >= 1300 * MiB,
+                    $"Expected refs.sys volume size after native vhdmp.sys Redo Log replay to match ~1536 MiB, got {volAfter.TotalBytes:N0} B.");
+
+                sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
+
+                // Verify all pre-existing files byte-for-byte via SHA-256 under real refs.sys
+                Assert.Equal(hashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "log_oracle_a.bin")));
+                Assert.Equal(hashB, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "log_oracle_b.bin")));
+
+                // Verify RW health after vhdmp.sys native log replay
+                var postPath = Path.Combine(mountAfter, "post_vhdmp_replay.bin");
+                postReplayHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(postPath, (int)(8 * MiB), seed: 7199);
+                Assert.Equal(postReplayHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(postPath));
+
+                sandbox.VolumeService.RemoveMountPoint(mountAfter);
+                sandbox.VolumeService.FlushAndDismountVolume(volAfter.VolumeGuidPath);
+            }
+            finally
+            {
+                sandbox.DetachAndWait(activeVhdxPath);
+            }
+
+            // 5. Offline verification AFTER vhdmp.sys cleanly detaches:
+            //    HasPendingLog == false, VirtualDiskSize == 1536 MiB (applied by vhdmp.sys from our Redo Log!),
+            //    old high BAT block was cleared by vhdmp.sys replay, virtdisk.dll GetInfo agrees, and 13-tree
+            //    ReFS Merkle checksum audit passes with 0 failures!
+            using (var roAfter = VhdxRawDisk.OpenReadOnly(activeVhdxPath))
+            {
+                Assert.False(roAfter.HasPendingLog);
+                Assert.Equal(Guid.Empty, roAfter.ActiveHeader.LogGuid);
+                Assert.Equal(targetVirtualSize, roAfter.VirtualDiskSizeBytes);
+                var lastOldPayloadBlockAfter = (2 * GiB) / roAfter.BlockSizeBytes - 1;
+                Assert.Equal(VhdxBatPayloadState.NotPresent, roAfter.GetPayloadBlockMapping(lastOldPayloadBlockAfter).State);
+
+                var gptAfter = GptDiskParser.Parse(roAfter);
+                Assert.Empty(GptDiskParser.ValidateForWrite(gptAfter));
+                var partAfter = gptAfter.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+                var snapAfter = new ReFsVolumeReader(
+                    roAfter,
+                    partAfter.StartingOffsetBytes(gptAfter.LogicalSectorSizeBytes),
+                    partAfter.LengthBytes(gptAfter.LogicalSectorSizeBytes)).ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+                Assert.True(snapAfter.IsValidAndComplete);
+                Assert.Equal(0, snapAfter.TotalChecksumsFailed);
+                Assert.True(snapAfter.ContainerTablesMatch);
+            }
+
+            var nativeInfoAfter = sandbox.VhdxService.GetInfo(activeVhdxPath);
+            Assert.Equal(targetVirtualSize, nativeInfoAfter.VirtualSizeBytes);
+
+            var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
+            Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
+        }
+        finally
+        {
+            if (File.Exists(activeVhdxPath))
+            {
+                sandbox.TryDetachAndWait(activeVhdxPath);
+            }
+            FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = prevActiveTxOverride;
+        }
+    }
 }
 
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
@@ -660,8 +819,10 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
             {
                 File.Delete(tp);
             }
-            // Wait until refs.sys commits extent frees into MediumAlloc/ContainerTable before clean dismount
-            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trashFiles.Count * 64 * MiB);
+            // Flush volume buffers (without TRIM so VHDX payload blocks stay FullyPresent) and wait for refs.sys
+            // asynchronous extent frees before clean dismount commits any remaining delete-queue entries.
+            VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
+            VhdxTestSandbox.TryWaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trashFiles.Count * 64 * MiB, out _, timeoutMs: 12000);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
@@ -832,9 +993,10 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
                 AssignDriveLetter: false));
             sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
-            // Fill first ~2.1 GiB with temporary filler files so subsequent files land in high region (> 2 GiB)
+            // Fill first ~1.625 GiB with temporary filler files (keeping peak utilization ~55% so refs.sys
+            // never spills user data into tail FlagSystemFixed band 62) so retained files land in high region (>= 2 GiB).
             var fillers = new List<string>();
-            for (var i = 0; i < 34; i++)
+            for (var i = 0; i < 26; i++)
             {
                 var fp = Path.Combine(mountInit, $"filler_{i:D2}.bin");
                 ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 5100 + i);
@@ -859,7 +1021,9 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
             {
                 File.Delete(fp);
             }
-            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB);
+            try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
+            VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB, timeoutMs: 15000, minReclaimedRatio: 0.95);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
@@ -1079,7 +1243,8 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
             {
                 File.Delete(tp);
             }
-            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trash.Count * 64 * MiB);
+            VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
+            VhdxTestSandbox.TryWaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trash.Count * 64 * MiB, out _, timeoutMs: 12000);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);

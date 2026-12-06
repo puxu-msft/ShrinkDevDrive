@@ -456,6 +456,36 @@ public sealed class VhdxTestSandbox : IDisposable
     }
 
     /// <summary>
+    /// Best-effort volume buffer flush (FlushFileBuffers on the volume handle, without issuing TRIM/UNMAP)
+    /// to nudge refs.sys to checkpoint queued file deletions while keeping dynamic VHDX payload blocks FullyPresent.
+    /// </summary>
+    public static bool TryFlushVolumeBuffers(string volumeGuidPath)
+    {
+        if (string.IsNullOrWhiteSpace(volumeGuidPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var devicePath = volumeGuidPath.Trim().TrimEnd('\\');
+            using var handle = Kernel32Native.CreateFileW(
+                devicePath,
+                Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+                Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+                nint.Zero,
+                Kernel32Native.OpenExisting,
+                0,
+                nint.Zero);
+            return !handle.IsInvalid && Kernel32Native.FlushFileBuffers(handle);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Non-strict polling helper for ReFS asynchronous extent deallocation (R3-06).
     /// Returns <c>true</c> if free space reached the expected reclaimed threshold within <paramref name="timeoutMs"/>;
     /// otherwise returns <c>false</c> along with the latest <paramref name="observedFreeBytes"/>.
@@ -465,14 +495,16 @@ public sealed class VhdxTestSandbox : IDisposable
         ulong freeBytesBeforeDelete,
         ulong expectedReclaimedBytes,
         out ulong observedFreeBytes,
-        int timeoutMs = 3000) =>
+        int timeoutMs = 15000,
+        double minReclaimedRatio = 0.85) =>
         TryWaitForReFsFreeSpaceCommitCore(
             volumeRoot,
             freeBytesBeforeDelete,
             expectedReclaimedBytes,
             QueryVolumeFreeBytes,
             out observedFreeBytes,
-            timeoutMs);
+            timeoutMs,
+            minReclaimedRatio: minReclaimedRatio);
 
     internal static bool TryWaitForReFsFreeSpaceCommitCore(
         string volumeRoot,
@@ -480,10 +512,11 @@ public sealed class VhdxTestSandbox : IDisposable
         ulong expectedReclaimedBytes,
         Func<string, ulong> queryFreeBytes,
         out ulong observedFreeBytes,
-        int timeoutMs = 3000,
-        int pollIntervalMs = 25)
+        int timeoutMs = 15000,
+        int pollIntervalMs = 25,
+        double minReclaimedRatio = 0.85)
     {
-        var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
+        var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * minReclaimedRatio);
         ulong latestObserved = 0;
         var reached = WaitUntil(() =>
         {
@@ -503,21 +536,24 @@ public sealed class VhdxTestSandbox : IDisposable
         string volumeRoot,
         ulong freeBytesBeforeDelete,
         ulong expectedReclaimedBytes,
-        int timeoutMs = 3000) =>
+        int timeoutMs = 15000,
+        double minReclaimedRatio = 0.85) =>
         WaitForReFsFreeSpaceCommitCore(
             volumeRoot,
             freeBytesBeforeDelete,
             expectedReclaimedBytes,
             QueryVolumeFreeBytes,
-            timeoutMs);
+            timeoutMs,
+            minReclaimedRatio: minReclaimedRatio);
 
     internal static void WaitForReFsFreeSpaceCommitCore(
         string volumeRoot,
         ulong freeBytesBeforeDelete,
         ulong expectedReclaimedBytes,
         Func<string, ulong> queryFreeBytes,
-        int timeoutMs = 3000,
-        int pollIntervalMs = 25)
+        int timeoutMs = 15000,
+        int pollIntervalMs = 25,
+        double minReclaimedRatio = 0.85)
     {
         if (!TryWaitForReFsFreeSpaceCommitCore(
                 volumeRoot,
@@ -526,9 +562,10 @@ public sealed class VhdxTestSandbox : IDisposable
                 queryFreeBytes,
                 out var observedFreeBytes,
                 timeoutMs,
-                pollIntervalMs))
+                pollIntervalMs,
+                minReclaimedRatio))
         {
-            var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
+            var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * minReclaimedRatio);
             throw new TimeoutException(
                 $"Timed out after {timeoutMs} ms waiting for ReFS free space commit on '{volumeRoot}' " +
                 $"(freeBefore={freeBytesBeforeDelete:N0} B, expectedTarget>={targetFreeBytes:N0} B, observedFree={observedFreeBytes:N0} B).");

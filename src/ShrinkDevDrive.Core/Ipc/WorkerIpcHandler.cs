@@ -706,7 +706,13 @@ public sealed class WorkerIpcHandler
                     throw new ArgumentException(
                         $"Invalid lossless 64-bit CreationTimeFileTime decimal string '{p.CreationTimeFileTime}'.");
                 }
-                var target = new TerminateProcessTarget(p.ProcessId, parsedFileTime, p.ExpectedProcessName);
+                var target = new TerminateProcessTarget(
+                    p.ProcessId,
+                    parsedFileTime,
+                    p.ExpectedProcessName,
+                    RequestorOwnerSid: p.RequestorOwnerSid,
+                    RequestorSessionId: p.RequestorSessionId,
+                    BoundVolumeGuidPaths: p.BoundVolumeGuidPaths);
                 var outcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
                 return (IpcFrameCodec.SerializePayloadToElement(outcome), WorkerTerminalState.Completed);
             }

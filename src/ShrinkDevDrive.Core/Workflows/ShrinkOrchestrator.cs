@@ -1943,7 +1943,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var notes = new List<string>();
 
         // First inspect without attaching if non-admin so detached ReFS 3.14 in-place shrink can run completely non-elevated.
-        // When the VHDX is already detached, InspectCore also captures the strict 13-tree pre-write audit in the same pass!
+        // R3-03: Never pass a cross-handle shared read-only preparedAudit into ShrinkVhdx; capture only the read-only plan
+        // for pre-flight host space checks and let ShrinkVhdx execute its authoritative strict audit under FileShare.None!
         var inspection = InspectCore(
             fullPath,
             attachReadOnlyIfDetached: isAdmin,
@@ -1952,9 +1953,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
             reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks,
             downgradeDevDrive: options.DowngradeDevDriveToStandardReFs,
-            prepareOfflineWriteAudit: true,
+            prepareOfflineWriteAudit: false,
+            out var preCapturedDetachedPlan,
             out _,
-            out var preparedOfflineAudit,
             out _);
         var beforeDisk = inspection.DiskInfo;
 
@@ -2021,7 +2022,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 notes,
                 progress,
                 cancellationToken,
-                preparedOfflineAudit);
+                preCapturedDetachedPlan);
         }
 
         if (!isAdmin)
@@ -2080,7 +2081,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         List<string> notes,
         IProgress<MigrationProgress>? progress,
         CancellationToken cancellationToken,
-        ReFsInPlaceShrinker.PreparedOfflineShrinkAudit? preCapturedDetachedAudit = null)
+        ReFsInPlaceShrinkPlan? preCapturedDetachedPlan = null)
     {
         var isDevDrive = sourceVolume?.DevDrive?.IsDevDrive == true;
         var wasTrustedDevDrive = sourceVolume?.DevDrive?.IsTrusted == true;
@@ -2155,28 +2156,26 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 Thread.Sleep(500);
             }
 
-            // Now that the VHDX is guaranteed cleanly detached (zero unflushed vhdmp log), run strict offline pre-check & Undo Journal space check!
-            // If already detached before Shrink started and InspectCore captured a valid strict 13-tree audit, reuse it directly;
-            // ShrinkVhdx will still re-verify FileIdentity + ActiveHeader + HostFileSizeBytes under its exclusive FileShare.None lock.
-            ReFsInPlaceShrinker.PreparedOfflineShrinkAudit preparedAudit;
+            // Now that the VHDX is guaranteed cleanly detached (zero unflushed vhdmp log), run pre-flight plan & Undo Journal space check.
+            // R3-03: Never pass a cross-handle shared read-only preparedAudit into ShrinkVhdx; ShrinkVhdx ALWAYS executes its
+            // authoritative strict 13-tree audit inside its continuously held exclusive FileShare.None handle.
+            ReFsInPlaceShrinkPlan prePlan;
             if (!inspection.WasAlreadyAttached
-                && preCapturedDetachedAudit is not null
-                && preCapturedDetachedAudit.Plan.CanProceed
-                && preCapturedDetachedAudit.Snapshot.IsValidAndComplete)
+                && preCapturedDetachedPlan is { CanProceed: true })
             {
-                preparedAudit = preCapturedDetachedAudit;
+                prePlan = preCapturedDetachedPlan;
             }
             else
             {
                 using var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath);
-                preparedAudit = _reFsInPlaceShrinker.PrepareOfflineShrinkAudit(
+                prePlan = _reFsInPlaceShrinker.PlanOnDevice(
                     roVhdx,
                     options.TargetVirtualSizeBytes,
                     reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
+                    allowLiveMountedSampling: false,
                     reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
             }
 
-            var prePlan = preparedAudit.Plan;
             if (!prePlan.CanProceed)
             {
                 throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
@@ -2233,8 +2232,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 PauseToken: options.PauseToken,
                 Stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
                 Stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks,
-                MountMetadata: mountMetadata),
-                preparedAudit);
+                MountMetadata: mountMetadata));
 
             notes.AddRange(shrinkRes.Notes);
 

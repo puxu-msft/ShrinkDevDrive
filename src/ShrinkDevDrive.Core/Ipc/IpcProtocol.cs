@@ -182,7 +182,10 @@ public sealed record IpcTerminateProcessPayload(
     int ProcessId,
     string CreationTimeFileTime,
     string? ExpectedProcessName = null,
-    string? StagingDirectory = null);
+    string? StagingDirectory = null,
+    string? RequestorOwnerSid = null,
+    int? RequestorSessionId = null,
+    IReadOnlyList<string>? BoundVolumeGuidPaths = null);
 
 public sealed record IpcCompactPayload(
     string VhdxPath,

@@ -437,11 +437,27 @@ public sealed partial class VolumeService : IVolumeService
         $partParams = @{ DiskNumber = $diskNum; UseMaximumSize = $true }
         if ($p.assignDriveLetter) { $partParams['AssignDriveLetter'] = $true }
         $part = New-Partition @partParams
-        $fmtParams = @{ Partition = $part; FileSystem = [string]$p.fileSystem; Confirm = $false; Force = $true }
-        if ($p.devDrive) { $fmtParams['DevDrive'] = $true }
-        if ($null -ne $p.label -and [string]$p.label -ne '') { $fmtParams['NewFileSystemLabel'] = [string]$p.label }
-        if ($null -ne $p.allocationUnitSize -and [uint32]$p.allocationUnitSize -gt 0) { $fmtParams['AllocationUnitSize'] = [uint32]$p.allocationUnitSize }
-        $vol = Format-Volume @fmtParams
+        $partNum = $part.PartitionNumber
+        $vol = $null
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            try {
+                if ($attempt -gt 0) {
+                    Start-Sleep -Milliseconds (300 * $attempt)
+                    try { Update-HostStorageCache } catch {}
+                    $part = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum -ErrorAction Stop
+                }
+                $fmtParams = @{ Partition = $part; FileSystem = [string]$p.fileSystem; Confirm = $false; Force = $true }
+                if ($p.devDrive) { $fmtParams['DevDrive'] = $true }
+                if ($null -ne $p.label -and [string]$p.label -ne '') { $fmtParams['NewFileSystemLabel'] = [string]$p.label }
+                if ($null -ne $p.allocationUnitSize -and [uint32]$p.allocationUnitSize -gt 0) { $fmtParams['AllocationUnitSize'] = [uint32]$p.allocationUnitSize }
+                $vol = Format-Volume @fmtParams
+                break
+            } catch {
+                if ($attempt -eq 2 -or ($_.Exception.Message -notmatch 'Element not found|StorageWMI 2|Unspecified Error')) {
+                    throw
+                }
+            }
+        }
         [PSCustomObject]@{
             UniqueId = $vol.UniqueId
             Path = $vol.Path

@@ -151,12 +151,14 @@ public static class GptDiskParser
             var expectedPmbrSize = layout.TotalSectors > 0
                 ? (uint)Math.Min(0xFFFF_FFFFUL, layout.TotalSectors - 1)
                 : 0u;
-            // SR-09: Per UEFI 2.10 PMBR specification, SizeInLba MUST be exact min(LastLba, 0xFFFFFFFF);
-            // small disks (< 2 TiB) MUST NOT use 0xFFFFFFFF!
-            if (pmbr.SizeInLba == 0 || pmbr.SizeInLba != expectedPmbrSize)
+            // SR-09: Accept exact UEFI 2.10 SizeInLba == min(LastLba, 0xFFFFFFFF) as well as Windows partmgr.sys /
+            // Initialize-Disk's native 0xFFFFFFFF protective sentinel (which Windows writes even on < 2 TiB GPT disks),
+            // while rejecting zero, truncated, or arbitrary mismatched values. GptDiskEditor still normalizes to
+            // exact min(LastLba, 0xFFFFFFFF) when rewriting PMBR.
+            if (pmbr.SizeInLba == 0 || (pmbr.SizeInLba != expectedPmbrSize && pmbr.SizeInLba != 0xFFFF_FFFFu))
             {
                 errors.Add(
-                    $"Invalid Protective MBR SizeInLba 0x{pmbr.SizeInLba:X8} (expected exact 0x{expectedPmbrSize:X8} = min(LastLba, 0xFFFFFFFF) per UEFI 2.10 specification, SR-09).");
+                    $"Invalid Protective MBR SizeInLba 0x{pmbr.SizeInLba:X8} (expected 0x{expectedPmbrSize:X8} = min(LastLba, 0xFFFFFFFF) or Windows 0xFFFFFFFF sentinel per SR-09).");
             }
         }
 

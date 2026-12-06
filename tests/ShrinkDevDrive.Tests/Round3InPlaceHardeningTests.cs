@@ -1059,20 +1059,30 @@ public sealed class Round3InPlaceHardeningTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public void Sr09_GptPmbrSizeInLba_Rejects0xFFFFFFFFOnSmallDisk_AndAcceptsOnOver2TiBDisk()
+    public void Sr09_GptPmbrSizeInLba_AcceptsExactAndWindowsSentinel_RejectsInvalidValues()
     {
-        // Small disk (64 MiB): SizeInLba == 0xFFFFFFFF MUST be rejected per UEFI 2.10!
+        // Small disk (64 MiB): accepts exact LastLba and Windows partmgr.sys 0xFFFFFFFF sentinel,
+        // but rejects truncated/zero/arbitrary non-sentinel values (e.g., 0xFFFFFFFE or LastLba + 1)!
         const ulong smallTotalSectors = 131_072UL;
         var smallBuf = BuildValidGptBuffer(smallTotalSectors, Guid.NewGuid());
         BinaryPrimitives.WriteUInt32LittleEndian(smallBuf.AsSpan(446 + 12, 4), 0xFFFF_FFFFu);
         using (var dev = new MemoryBlockDevice((ulong)smallBuf.Length, 512, 4096))
         {
             dev.Write(0, smallBuf);
+            Assert.Empty(GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev)));
+        }
+
+        foreach (var invalidSize in new uint[] { 0u, 1024u, (uint)smallTotalSectors, 0xFFFF_FFFEu })
+        {
+            var badBuf = (byte[])smallBuf.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(446 + 12, 4), invalidSize);
+            using var dev = new MemoryBlockDevice((ulong)badBuf.Length, 512, 4096);
+            dev.Write(0, badBuf);
             var errs = GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev));
             Assert.Contains(errs, e => e.Contains("SizeInLba", StringComparison.OrdinalIgnoreCase) && e.Contains("SR-09", StringComparison.OrdinalIgnoreCase));
         }
 
-        // Large disk (> 2 TiB, TotalSectors = 0x1_0000_0000UL + 1024): expected SizeInLba IS 0xFFFFFFFF!
+        // Large disk (> 2 TiB, TotalSectors = 0x1_0000_0000UL + 1024): accepts 0xFFFFFFFF and rejects 0xFFFFFFFE!
         const ulong largeTotalSectors = 0x1_0000_0000UL + 1024UL; // > uint.MaxValue + 1
         var largeDiskGuid = Guid.NewGuid();
         var largeLayout = new GptDiskLayout(
@@ -1093,6 +1103,13 @@ public sealed class Round3InPlaceHardeningTests : IDisposable
             Partitions: [],
             BackupPartitionArrayMatchesPrimary: true);
         Assert.Empty(GptDiskParser.ValidateForWrite(largeLayout));
+
+        var badLargeLayout = largeLayout with
+        {
+            ProtectiveMbr = largeLayout.ProtectiveMbr with { SizeInLba = 0xFFFF_FFFEu }
+        };
+        var largeErrs = GptDiskParser.ValidateForWrite(badLargeLayout);
+        Assert.Contains(largeErrs, e => e.Contains("SizeInLba", StringComparison.OrdinalIgnoreCase) && e.Contains("SR-09", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
