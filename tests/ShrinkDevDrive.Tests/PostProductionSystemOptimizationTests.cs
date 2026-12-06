@@ -107,7 +107,13 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
         File.WriteAllBytes(vhdxPath, new byte[4096]);
         var volGuid = @"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
         var events = new List<string>();
-        var vhdxStub = new SlowDetachStubVirtualDiskService(vhdxPath, @"\\.\PhysicalDrive9", detachDelayMs: 140, events: events);
+        using var heartbeatSeen = new ManualResetEventSlim(false);
+        var vhdxStub = new SlowDetachStubVirtualDiskService(
+            vhdxPath,
+            @"\\.\PhysicalDrive9",
+            detachDelayMs: 0,
+            events: events,
+            onDetach: () => heartbeatSeen.Wait(TimeSpan.FromSeconds(5)));
         var volStub = new DiskOfflineStubVolumeService(MakeReFsVolume(volGuid, @"E:\", 9), events);
 
         var orch = new ShrinkOrchestrator(
@@ -120,7 +126,14 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
         };
 
         var reported = new ConcurrentQueue<MigrationProgress>();
-        var progress = new SyncProgress<MigrationProgress>(p => reported.Enqueue(p));
+        var progress = new SyncProgress<MigrationProgress>(p =>
+        {
+            reported.Enqueue(p);
+            if (p.CurrentRelativePath.Contains("elapsed", StringComparison.OrdinalIgnoreCase))
+            {
+                heartbeatSeen.Set();
+            }
+        });
 
         var result = orch.DetachVhdx(new DetachWorkflowOptions(vhdxPath, ForceDismount: true), progress);
         Assert.True(result.Detached);
@@ -766,7 +779,8 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
         int detachDelayMs,
         List<string> events,
         bool failDetach = false,
-        ulong virtualSizeBytes = 2UL * 1024 * 1024 * 1024) : IVirtualDiskService
+        ulong virtualSizeBytes = 2UL * 1024 * 1024 * 1024,
+        Action? onDetach = null) : IVirtualDiskService
     {
         private bool _attached = true;
 
@@ -777,7 +791,7 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
 
         public void CreateVhdx(VirtualDiskCreateOptions options) => throw new NotSupportedException();
         public string Attach(string path, VirtualDiskAttachOptions? options = null) { _attached = true; return physicalPath; }
-        public void Detach(string path) { if (detachDelayMs > 0) Thread.Sleep(detachDelayMs); _attached = false; }
+        public void Detach(string path) { onDetach?.Invoke(); if (detachDelayMs > 0) Thread.Sleep(detachDelayMs); _attached = false; }
         public string? TryGetPhysicalPath(string path) => _attached ? physicalPath : null;
         public VirtualDiskAttachStatus GetAttachStatus(string path) =>
             _attached
@@ -788,7 +802,7 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
         {
             if (!_attached) return null;
             events.Add("OpenVerifiedAttachedHandle");
-            return new StubVerifiedHandle(this, vhdxPath, physicalPath, detachDelayMs, events, failDetach);
+            return new StubVerifiedHandle(this, vhdxPath, physicalPath, detachDelayMs, events, failDetach, onDetach);
         }
 
         public VirtualDiskCompactResult Compact(string path, bool zeroScan = true) => throw new NotSupportedException();
@@ -800,7 +814,8 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
             string physicalPath,
             int detachDelayMs,
             List<string> events,
-            bool failDetach) : IVerifiedVirtualDiskHandle
+            bool failDetach,
+            Action? onDetach) : IVerifiedVirtualDiskHandle
         {
             public string VhdxPath => vhdxPath;
             public string PhysicalPath => physicalPath;
@@ -810,6 +825,7 @@ public sealed class PostProductionSystemOptimizationTests : IDisposable
             public void Detach()
             {
                 events.Add("VerifiedHandle.Detach");
+                onDetach?.Invoke();
                 if (detachDelayMs > 0)
                 {
                     Thread.Sleep(detachDelayMs);
