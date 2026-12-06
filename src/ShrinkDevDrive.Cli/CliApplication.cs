@@ -825,10 +825,10 @@ public sealed class CliApplication
                     .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var staleUndoToClean = doCleanup
-                    ? scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath))).ToList()
+                    ? scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview && !protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath))).ToList()
                     : new List<DiscoveredUndoJournal>();
                 var staleCheckpointsToClean = doCleanup
-                    ? scan.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback).ToList()
+                    ? scan.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback && !cp.NeedsManualReview).ToList()
                     : new List<DiscoveredResumeCheckpoint>();
                 var initialStagingToClean = doCleanup
                     ? scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || doRollback).ToList()
@@ -910,7 +910,7 @@ public sealed class CliApplication
                         notes.AddRange(cleanupRes.Notes);
                     }
 
-                    foreach (var staleUndo in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback))
+                    foreach (var staleUndo in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
                     {
                         if (refreshedProtectedUndo.Contains(Path.GetFullPath(staleUndo.JournalPath)))
                         {
@@ -924,7 +924,7 @@ public sealed class CliApplication
                         }
                     }
 
-                    foreach (var staleCp in refreshed.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback))
+                    foreach (var staleCp in refreshed.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback && !cp.NeedsManualReview))
                     {
                         if (_recoveryService.CleanupResumeCheckpoint(staleCp.CheckpointPath))
                         {

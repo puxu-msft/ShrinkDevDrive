@@ -85,12 +85,14 @@ public static class GptDiskParser
         if (backupLba < totalSectors)
         {
             var backupBuf = new byte[sectorSize];
-            device.Read(backupLba * sectorSize, backupBuf);
+            device.Read(checked(backupLba * sectorSize), backupBuf);
             (backupHeader, backupArrayRaw) = ParseHeaderAndArray(device, backupLba, backupBuf, sectorSize);
         }
 
         var partitions = ParsePartitionEntries(primaryArrayRaw, primaryHeader.NumberOfPartitionEntries, primaryHeader.SizeOfPartitionEntry);
-        var arraysMatch = backupArrayRaw is not null && primaryArrayRaw.AsSpan().SequenceEqual(backupArrayRaw);
+        var arraysMatch = backupArrayRaw is not null
+            && primaryArrayRaw.Length > 0
+            && primaryArrayRaw.AsSpan().SequenceEqual(backupArrayRaw);
 
         return new GptDiskLayout(
             LogicalSectorSizeBytes: sectorSize,
@@ -100,6 +102,157 @@ public static class GptDiskParser
             BackupHeader: backupHeader,
             Partitions: partitions,
             BackupPartitionArrayMatchesPrimary: arraysMatch);
+    }
+
+    /// <summary>
+    /// Strict semantic validation gate required before any destructive GPT or partition shrink.
+    /// Separates CRC validity from full UEFI GPT semantic consistency between Primary &amp; Backup
+    /// headers, Protective MBR, partition array bounds, and non-overlapping partition extents.
+    /// </summary>
+    public static IReadOnlyList<string> ValidateForWrite(GptDiskLayout layout)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        var errors = new List<string>();
+
+        if (layout.LogicalSectorSizeBytes is not (512 or 4096))
+        {
+            errors.Add($"Unsupported GPT logical sector size {layout.LogicalSectorSizeBytes} (expected 512 or 4096).");
+        }
+
+        if (!layout.ProtectiveMbr.HasBootSignature || !layout.ProtectiveMbr.HasGptProtectivePartition)
+        {
+            errors.Add("Missing valid GPT Protective MBR (0xEE partition or 0x55AA boot signature).");
+        }
+        else if (layout.ProtectiveMbr.StartingLba != 1)
+        {
+            errors.Add($"Unsupported Protective MBR StartingLba {layout.ProtectiveMbr.StartingLba} (expected 1).");
+        }
+
+        var primary = layout.PrimaryHeader;
+        if (!primary.IsValid)
+        {
+            errors.Add("Primary GPT header or partition entry array CRC-32 is invalid.");
+        }
+        if (primary.Revision != 0x00010000u)
+        {
+            errors.Add($"Unsupported Primary GPT revision 0x{primary.Revision:X8} (expected 0x00010000).");
+        }
+        if (primary.HeaderSize < 92 || primary.HeaderSize > layout.LogicalSectorSizeBytes)
+        {
+            errors.Add($"Invalid Primary GPT HeaderSize {primary.HeaderSize}.");
+        }
+        if (primary.MyLba != 1)
+        {
+            errors.Add($"Primary GPT MyLba is {primary.MyLba} (expected 1).");
+        }
+        if (primary.DiskGuid == Guid.Empty)
+        {
+            errors.Add("Primary GPT DiskGuid is empty.");
+        }
+
+        var backup = layout.BackupHeader;
+        if (backup is null || !backup.IsValid)
+        {
+            errors.Add("Backup GPT header or partition entry array CRC-32 is invalid.");
+        }
+        else
+        {
+            if (backup.Revision != 0x00010000u)
+            {
+                errors.Add($"Unsupported Backup GPT revision 0x{backup.Revision:X8}.");
+            }
+            if (backup.HeaderSize < 92 || backup.HeaderSize > layout.LogicalSectorSizeBytes)
+            {
+                errors.Add($"Invalid Backup GPT HeaderSize {backup.HeaderSize}.");
+            }
+            if (backup.MyLba != layout.TotalSectors - 1)
+            {
+                errors.Add($"Backup GPT MyLba is {backup.MyLba}, expected disk last LBA {layout.TotalSectors - 1}.");
+            }
+            if (primary.AlternateLba != backup.MyLba || backup.AlternateLba != 1)
+            {
+                errors.Add($"Primary/Backup GPT cross-links inconsistent (Primary.AlternateLba={primary.AlternateLba}, Backup.MyLba={backup.MyLba}, Backup.AlternateLba={backup.AlternateLba}).");
+            }
+            if (primary.DiskGuid != backup.DiskGuid)
+            {
+                errors.Add($"Primary DiskGuid ({primary.DiskGuid}) differs from Backup DiskGuid ({backup.DiskGuid}).");
+            }
+            if (primary.FirstUsableLba != backup.FirstUsableLba || primary.LastUsableLba != backup.LastUsableLba)
+            {
+                errors.Add($"Primary usable LBA range [{primary.FirstUsableLba}..{primary.LastUsableLba}] differs from Backup [{backup.FirstUsableLba}..{backup.LastUsableLba}].");
+            }
+            if (primary.NumberOfPartitionEntries != backup.NumberOfPartitionEntries || primary.SizeOfPartitionEntry != backup.SizeOfPartitionEntry)
+            {
+                errors.Add("Primary and Backup GPT partition entry geometry differ.");
+            }
+            if (!layout.BackupPartitionArrayMatchesPrimary)
+            {
+                errors.Add("Backup GPT partition entry array does not match Primary GPT partition entry array.");
+            }
+        }
+
+        if (primary.FirstUsableLba > primary.LastUsableLba || primary.LastUsableLba >= layout.TotalSectors)
+        {
+            errors.Add($"Invalid GPT usable LBA range [{primary.FirstUsableLba}..{primary.LastUsableLba}] for TotalSectors={layout.TotalSectors}.");
+        }
+
+        if (primary.NumberOfPartitionEntries == 0 || primary.SizeOfPartitionEntry < 128 || (primary.SizeOfPartitionEntry & (primary.SizeOfPartitionEntry - 1)) != 0)
+        {
+            errors.Add($"Invalid GPT partition entry table geometry (count={primary.NumberOfPartitionEntries}, entrySize={primary.SizeOfPartitionEntry}).");
+        }
+        else if (layout.LogicalSectorSizeBytes > 0)
+        {
+            try
+            {
+                var arrayBytes = checked((ulong)primary.NumberOfPartitionEntries * primary.SizeOfPartitionEntry);
+                var arraySectors = checked((arrayBytes + layout.LogicalSectorSizeBytes - 1) / layout.LogicalSectorSizeBytes);
+                if (primary.PartitionEntryLba < 2 || checked(primary.PartitionEntryLba + arraySectors) > primary.FirstUsableLba)
+                {
+                    errors.Add($"Primary GPT partition array [LBA {primary.PartitionEntryLba}, +{arraySectors}) overlaps header or usable LBA range (FirstUsableLba={primary.FirstUsableLba}).");
+                }
+                if (backup is not null)
+                {
+                    if (backup.PartitionEntryLba <= backup.LastUsableLba || checked(backup.PartitionEntryLba + arraySectors) > backup.MyLba)
+                    {
+                        errors.Add($"Backup GPT partition array [LBA {backup.PartitionEntryLba}, +{arraySectors}) overlaps usable area or Backup header (LastUsableLba={backup.LastUsableLba}, MyLba={backup.MyLba}).");
+                    }
+                }
+            }
+            catch (OverflowException)
+            {
+                errors.Add("GPT partition array byte/sector geometry overflowed.");
+            }
+        }
+
+        var seenGuids = new HashSet<Guid>();
+        var sortedPartitions = layout.Partitions.OrderBy(p => p.StartingLba).ThenBy(p => p.EndingLba).ToList();
+        for (var i = 0; i < sortedPartitions.Count; i++)
+        {
+            var p = sortedPartitions[i];
+            if (p.UniquePartitionGuid == Guid.Empty)
+            {
+                errors.Add($"Partition slot {p.SlotIndex} has an empty UniquePartitionGuid.");
+            }
+            else if (!seenGuids.Add(p.UniquePartitionGuid))
+            {
+                errors.Add($"Duplicate UniquePartitionGuid {p.UniquePartitionGuid} in GPT partition table.");
+            }
+
+            if (p.StartingLba > p.EndingLba)
+            {
+                errors.Add($"Partition slot {p.SlotIndex} has StartingLba ({p.StartingLba}) > EndingLba ({p.EndingLba}).");
+            }
+            if (p.StartingLba < primary.FirstUsableLba || p.EndingLba > primary.LastUsableLba)
+            {
+                errors.Add($"Partition slot {p.SlotIndex} [LBA {p.StartingLba}..{p.EndingLba}] lies outside usable range [{primary.FirstUsableLba}..{primary.LastUsableLba}].");
+            }
+            if (i > 0 && sortedPartitions[i - 1].EndingLba >= p.StartingLba)
+            {
+                errors.Add($"Partitions slot {sortedPartitions[i - 1].SlotIndex} [..{sortedPartitions[i - 1].EndingLba}] and slot {p.SlotIndex} [{p.StartingLba}..] overlap.");
+            }
+        }
+
+        return errors;
     }
 
     private static ProtectiveMbrInfo ParseProtectiveMbr(ReadOnlySpan<byte> mbr)
@@ -147,13 +300,21 @@ public static class GptDiskParser
         uint computedArrayCrc = 0u;
         if (sigOk && numEntries > 0 && numEntries <= 4096 && entrySize >= 128 && entrySize <= 1024)
         {
-            var arrayLen = (ulong)numEntries * entrySize;
-            var arrayOffset = partEntryLba * sectorSize;
-            if (arrayOffset <= device.VirtualDiskSizeBytes && arrayLen <= device.VirtualDiskSizeBytes - arrayOffset)
+            try
             {
-                rawArray = new byte[arrayLen];
-                device.Read(arrayOffset, rawArray);
-                computedArrayCrc = ComputeIeeeCrc32(rawArray);
+                var arrayLen = checked((ulong)numEntries * entrySize);
+                var arrayOffset = checked(partEntryLba * sectorSize);
+                if (arrayOffset <= device.VirtualDiskSizeBytes && arrayLen <= device.VirtualDiskSizeBytes - arrayOffset)
+                {
+                    rawArray = new byte[checked((int)arrayLen)];
+                    device.Read(arrayOffset, rawArray);
+                    computedArrayCrc = ComputeIeeeCrc32(rawArray);
+                }
+            }
+            catch (OverflowException)
+            {
+                rawArray = [];
+                computedArrayCrc = 0u;
             }
         }
 

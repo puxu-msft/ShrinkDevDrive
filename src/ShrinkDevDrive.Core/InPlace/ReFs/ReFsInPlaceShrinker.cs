@@ -72,6 +72,10 @@ public sealed class ReFsInPlaceShrinker
         public void PreJournalVirtualRangeAndFlush(ulong virtualOffset, ulong length)
         {
             if (length == 0) return;
+            _vhdx.EnsurePreWriteGuidBarrier(
+                dataContentChanging: true,
+                onBeforeRawFileOverwrite: RecordRawPreImageIfWithinOriginal,
+                onWalBarrier: () => _journal.Flush());
             RecordVirtualRangePreImages(virtualOffset, length);
             _journal.Flush();
         }
@@ -82,6 +86,10 @@ public sealed class ReFsInPlaceShrinker
         /// </summary>
         public void PreJournalVirtualRangesAndFlush(IEnumerable<(ulong VirtualOffset, int Length)> ranges)
         {
+            _vhdx.EnsurePreWriteGuidBarrier(
+                dataContentChanging: true,
+                onBeforeRawFileOverwrite: RecordRawPreImageIfWithinOriginal,
+                onWalBarrier: () => _journal.Flush());
             var recordedAny = false;
             foreach (var (vOff, len) in ranges)
             {
@@ -106,6 +114,11 @@ public sealed class ReFsInPlaceShrinker
         public void Write(ulong virtualOffset, ReadOnlySpan<byte> source)
         {
             if (source.IsEmpty) return;
+
+            _vhdx.EnsurePreWriteGuidBarrier(
+                dataContentChanging: true,
+                onBeforeRawFileOverwrite: RecordRawPreImageIfWithinOriginal,
+                onWalBarrier: () => _journal.Flush());
 
             // Strict WAL invariant for non-batched writes (e.g., GPT/PMBR updates):
             // log pre-image and flush UndoJournal to disk BEFORE mutating target sectors.
@@ -228,8 +241,9 @@ public sealed class ReFsInPlaceShrinker
         ushort m16,
         ulong bandCount)
     {
-        _ = m14;
-        if (bandCount == 0 || (m12 & 0x0002) == 0)
+        // SR-12: Strictly enforce verified ReFS 3.14 short-run field invariants (m14 == 0x0200 and
+        // m12 in verified set {0x0002, 0x0006, 0x000A}); reject any unknown shape as Unknown.
+        if (bandCount == 0 || m14 != 0x0200)
         {
             return MediumShortRunKind.Unknown;
         }
@@ -243,10 +257,14 @@ public sealed class ReFsInPlaceShrinker
             return MediumShortRunKind.Unknown;
         }
 
-        // Flagged short-run variants (e.g. m12 == 0x0006 or 0x000A, analogous to bitmap m12 == 5/9).
-        if (m16 == 0 && m10 > 0) return MediumShortRunKind.FlaggedFree;
-        if ((m16 == 0 || m16 == 0xFFFF) && m10 == 0) return MediumShortRunKind.FlaggedFull;
-        if (m16 > 0 && m16 < 0xFFFF && m10 == 0 && bandCount == 1) return MediumShortRunKind.FullPinned;
+        if (m12 is 0x0006 or 0x000A)
+        {
+            if (m16 == 0 && m10 > 0) return MediumShortRunKind.FlaggedFree;
+            if ((m16 == 0 || m16 == 0xFFFF) && m10 == 0) return MediumShortRunKind.FlaggedFull;
+            if (m16 > 0 && m16 < 0xFFFF && m10 == 0 && bandCount == 1) return MediumShortRunKind.FullPinned;
+            return MediumShortRunKind.Unknown;
+        }
+
         return MediumShortRunKind.Unknown;
     }
 
@@ -619,19 +637,25 @@ public sealed class ReFsInPlaceShrinker
         var blockers = new List<string>();
 
         var gpt = GptDiskParser.Parse(device);
-        if (!gpt.PrimaryHeader.IsValid)
+        var gptErrors = GptDiskParser.ValidateForWrite(gpt);
+        if (gptErrors.Count > 0)
         {
-            blockers.Add("Primary GPT header or partition entry array CRC-32 is invalid.");
+            blockers.AddRange(gptErrors);
         }
-        if (gpt.BackupHeader is null || !gpt.BackupHeader.IsValid)
+
+        if (device is VhdxRawDisk rawVhdxGeo && !allowLiveMountedSampling)
         {
-            blockers.Add("Backup GPT header or partition entry array CRC-32 is invalid.");
+            var vhdxGeoErrors = rawVhdxGeo.ValidateGeometryForWrite();
+            if (vhdxGeoErrors.Count > 0)
+            {
+                blockers.AddRange(vhdxGeoErrors);
+            }
         }
 
         var dataPart = gpt.Partitions.FirstOrDefault(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
         if (dataPart is null)
         {
-            return EmptyBlockedPlan(device.VirtualDiskSizeBytes, targetVirtualDiskSizeBytes, ["No GPT Basic Data Partition found."]);
+            return EmptyBlockedPlan(device.VirtualDiskSizeBytes, targetVirtualDiskSizeBytes, blockers.Count > 0 ? blockers : ["No GPT Basic Data Partition found."]);
         }
 
         var sectorSize = gpt.LogicalSectorSizeBytes;
@@ -644,8 +668,8 @@ public sealed class ReFsInPlaceShrinker
             blockers.Add("Target virtual size must be 1 MiB aligned.");
         }
 
-        var arrayBytes = (ulong)gpt.PrimaryHeader.NumberOfPartitionEntries * gpt.PrimaryHeader.SizeOfPartitionEntry;
-        var arraySectors = (arrayBytes + sectorSize - 1) / sectorSize;
+        var arrayBytes = checked((ulong)gpt.PrimaryHeader.NumberOfPartitionEntries * gpt.PrimaryHeader.SizeOfPartitionEntry);
+        var arraySectors = checked((arrayBytes + sectorSize - 1) / sectorSize);
         var newTotalDiskSectors = targetVirtualDiskSizeBytes / sectorSize;
         var newLastUsableLba = newTotalDiskSectors > arraySectors + 2 ? newTotalDiskSectors - arraySectors - 2 : 0;
 
@@ -665,7 +689,11 @@ public sealed class ReFsInPlaceShrinker
         var partOffset = dataPart.StartingOffsetBytes(sectorSize);
         var partLen = dataPart.LengthBytes(sectorSize);
         var reader = new ReFsVolumeReader(device, partOffset, partLen);
-        var snap = reader.ReadSnapshot(traverseAllTrees: true, onlyRootIndices: PlanningRootIndices);
+        // SR-04, SR-07, SR-12: Offline planning traverses ALL 13 trees with strict canonical checksum verification!
+        var snap = reader.ReadSnapshot(
+            traverseAllTrees: true,
+            onlyRootIndices: allowLiveMountedSampling ? PlanningRootIndices : null,
+            strictChecksumMode: !allowLiveMountedSampling);
         var vbr = snap.PrimaryVbr;
 
         if (vbr.MajorVersion != 3 || vbr.MinorVersion != 14)
@@ -676,6 +704,10 @@ public sealed class ReFsInPlaceShrinker
         {
             blockers.Add($"Unsupported ReFS cluster size {vbr.BytesPerCluster}; currently verified for 4 KiB clusters.");
         }
+        if (vbr.BytesPerContainer != 64UL * 1024 * 1024)
+        {
+            blockers.Add($"Unsupported ReFS container size {vbr.BytesPerContainer:N0} B (expected 64 MiB).");
+        }
         if (snap.TotalChecksumsFailed > 0)
         {
             blockers.Add($"Baseline ReFS metadata checksum audit failed ({snap.TotalChecksumsFailed} mismatch(es)).");
@@ -683,6 +715,18 @@ public sealed class ReFsInPlaceShrinker
         if (!snap.ContainerTablesMatch)
         {
             blockers.Add("Container Table #7 and #8 do not match.");
+        }
+        if (!allowLiveMountedSampling)
+        {
+            if (!snap.AllSuperblocksConsistent)
+            {
+                blockers.Add("Primary/Backup Superblocks are inconsistent or have invalid/aliased Checkpoint pointers.");
+            }
+            if (snap.Completeness != ReFsAuditCompleteness.ValidComplete)
+            {
+                var treeErrSummary = string.Join("; ", snap.Trees.SelectMany(t => t.Errors).Take(5));
+                blockers.Add($"Baseline ReFS 13-tree Merkle audit is {snap.Completeness}: {treeErrSummary}");
+            }
         }
 
         var containerIndexTree = snap.Trees.FirstOrDefault(t => t.RootIndex == 10);
@@ -764,6 +808,7 @@ public sealed class ReFsInPlaceShrinker
         ulong estimatedHostReclaim = 0;
         ulong estimatedStage2HostBlocksToMove = 0;
         ulong estimatedStage2HostMoveBytes = 0;
+        ulong estimatedRequiredTargetHostBytes = 0;
         ulong estimatedUndoBytes;
 
         if (device is VhdxRawDisk vhdxDev)
@@ -831,7 +876,7 @@ public sealed class ReFsInPlaceShrinker
                 }
             }
 
-            // Compute provably-free low bands and low-region unmappable VHDX blocks
+            // Compute provably-free low bands and low-region unmappable VHDX blocks (using complete 13-tree visited set!)
             HashSet<ulong> lowBlocksToUnmapSet = [];
             if (reclaimFreeLowRegionVhdxBlocks && !vhdxDev.LeaveBlocksAllocated && blockers.Count == 0)
             {
@@ -845,7 +890,7 @@ public sealed class ReFsInPlaceShrinker
                     buildPlan.FinalChkp1Lcn / cpc,
                     finalCaBands,
                     finalSaBands,
-                    visitedSystemTreeBands: null);
+                    visitedSystemTreeBands: snap.VisitedNonRebuiltSystemBands);
 
                 var unmappableLowBlocks = FindUnmappableLowRegionVhdxBlocks(
                     partOffset,
@@ -862,6 +907,7 @@ public sealed class ReFsInPlaceShrinker
             }
 
             var newRelocHostBytesAllocated = (ulong)newlyAllocatedLowBlocks.Count * blockSize;
+            estimatedRequiredTargetHostBytes = newRelocHostBytesAllocated;
             if (!vhdxDev.LeaveBlocksAllocated)
             {
                 if (highRegionVhdxHostBytes >= newRelocHostBytesAllocated)
@@ -906,16 +952,33 @@ public sealed class ReFsInPlaceShrinker
                     estimatedStage2HostBlocksToMove = (ulong)stage2Sim.Moves.Count;
                     estimatedStage2HostMoveBytes = stage2Sim.TotalBytesToMove;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // On a live mounted VHDX with transient pending BAT updates, skip compaction simulation gracefully.
+                    // SR-10: Never swallow VHDX layout intersection errors during offline planning!
+                    if (!allowLiveMountedSampling)
+                    {
+                        blockers.Add($"VHDX host compaction geometry audit failed: {ex.Message}");
+                    }
                 }
             }
 
+            // SR-11: Accurate Stage 1 WAL budget accounting for relocation pre-images, rebuilt metadata pages,
+            // per-checkpoint header + dirty BAT sector logs, [MS-VHDX] Redo Log pre-images, and frame overhead.
             var ctPagesEst = ((targetTotalContainers + 79) / 80 + 8) * 2;
             var metadataEstBytes = (ctPagesEst + 256) * (ulong)PageSize;
-            var batAndHeaderBytes = (ulong)vhdxDev.BatRegionLength + 64UL * 1024;
-            estimatedUndoBytes = relocPreImageBytes + metadataEstBytes + batAndHeaderBytes + UndoJournalSafetyHeadroomBytes;
+            var checkpointCountEst = (ulong)Math.Max(1, buildPlan.Relocations.Count) + 4UL;
+            var dirtyBatSectorsEst = (ulong)(newlyAllocatedLowBlocks.Count + lowBlocksToUnmapSet.Count + 64) * 4096UL;
+            var perCheckpointHeaderAndLogBudget = checkpointCountEst * (ulong)(VhdxRawDisk.HeaderChecksummedSize * 2 + 65536);
+            var vhdxLogPreImageBudget = Math.Min((ulong)vhdxDev.ActiveHeader.LogLength * 2UL, 4UL * OneMiB);
+            var walFrameOverhead = (relocPreImageBytes / (4UL * OneMiB) + checkpointCountEst * 8UL + 1024UL) * 16UL;
+            estimatedUndoBytes = checked(
+                relocPreImageBytes
+                + metadataEstBytes
+                + Math.Min(dirtyBatSectorsEst, (ulong)vhdxDev.BatRegionLength * 2UL)
+                + perCheckpointHeaderAndLogBudget
+                + vhdxLogPreImageBudget
+                + walFrameOverhead
+                + UndoJournalSafetyHeadroomBytes);
         }
         else
         {
@@ -953,7 +1016,8 @@ public sealed class ReFsInPlaceShrinker
             EstimatedLowRegionHostBytesReclaimed: estimatedLowRegionHostBytesReclaimed,
             EstimatedHighRegionHostBytesReclaimed: estimatedHighRegionHostBytesReclaimed,
             EstimatedStage2HostBlocksToMove: estimatedStage2HostBlocksToMove,
-            EstimatedStage2HostMoveBytes: estimatedStage2HostMoveBytes);
+            EstimatedStage2HostMoveBytes: estimatedStage2HostMoveBytes,
+            EstimatedRequiredTargetHostBytes: estimatedRequiredTargetHostBytes);
     }
 
     /// <summary>
@@ -997,15 +1061,15 @@ public sealed class ReFsInPlaceShrinker
             pauseToken: options.PauseToken,
             preserveCheckpointOnCancel: options.PreserveCheckpointOnCancel,
             stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
-            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks);
+            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks,
+            usePersistentStage1Isolation: options.UsePersistentStage1Isolation);
     }
 
     /// <summary>
     /// Resumes an interrupted or paused offline ReFS 3.14 in-place shrink from a verified .shrink-resume.json checkpoint.
-    /// Strictly validates the VHDX header fingerprint (SequenceNumber, FileWriteGuid, DataWriteGuid, HostFileLength)
-    /// before mutating any byte, refuses half-written Stage 1B metadata commits (requiring UndoJournal rollback),
-    /// seamlessly continues Stage 1A via UndoJournal.OpenForAppend skipping already-relocated containers,
-    /// or resumes Stage 2 batched host compaction from remaining high-offset blocks.
+    /// Strictly validates target file identity + VHDX header fingerprint BEFORE mutating any byte, refuses half-written
+    /// Stage 1B metadata commits (requiring UndoJournal rollback), seamlessly handles Stage 1 persistent isolation,
+    /// Stage 1->2 handoff, Stage 2 mini-WAL recovery, and idempotent Stage 2 tail truncation.
     /// </summary>
     public ReFsInPlaceShrinkResult ResumeVhdx(ReFsInPlaceResumeOptions options)
     {
@@ -1013,10 +1077,11 @@ public sealed class ReFsInPlaceShrinker
         var fullCheckpointPath = Path.GetFullPath(options.CheckpointPath);
         var cp = ShrinkResumeCheckpoint.Load(fullCheckpointPath);
         var fullVhdxPath = Path.GetFullPath(cp.VhdxPath);
+        var effectivePath = cp.EffectiveVhdxPath;
 
-        if (!File.Exists(fullVhdxPath))
+        if (!File.Exists(effectivePath))
         {
-            throw new FileNotFoundException($"Target VHDX referenced by checkpoint not found: '{fullVhdxPath}'.", fullVhdxPath);
+            throw new FileNotFoundException($"Target VHDX referenced by checkpoint not found: '{effectivePath}'.", effectivePath);
         }
 
         if (cp.Phase == ShrinkResumePhase.Stage1CommittingMetadata)
@@ -1059,7 +1124,8 @@ public sealed class ReFsInPlaceShrinker
             pauseToken: options.PauseToken,
             preserveCheckpointOnCancel: options.PreserveCheckpointOnCancel,
             stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
-            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks);
+            stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks,
+            usePersistentStage1Isolation: !string.IsNullOrWhiteSpace(cp.IsolatedWorkingVhdxPath));
     }
 
     private ReFsInPlaceShrinkResult ExecuteShrinkOrResumeCore(
@@ -1081,7 +1147,8 @@ public sealed class ReFsInPlaceShrinker
         CancellationToken pauseToken,
         bool preserveCheckpointOnCancel,
         int stage1CheckpointIntervalContainers,
-        int stage2CompactionBatchSizeBlocks)
+        int stage2CompactionBatchSizeBlocks,
+        bool usePersistentStage1Isolation = true)
     {
         var ct = cancellationToken;
         if (!preserveCheckpointOnCancel)
@@ -1092,7 +1159,26 @@ public sealed class ReFsInPlaceShrinker
         var isResume = resumeCheckpoint is not null;
         var notes = new List<string>();
         var createdUtc = resumeCheckpoint?.CreatedUtc ?? DateTimeOffset.UtcNow;
-        var originalHostSize = resumeCheckpoint?.OriginalHostFileSizeBytes ?? (ulong)new FileInfo(fullVhdxPath).Length;
+        var transactionId = resumeCheckpoint is { TransactionId: var tid } && tid != Guid.Empty ? tid : Guid.NewGuid();
+        var miniUndoPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
+
+        // SR-01: A fresh shrink MUST NEVER overwrite or truncate any existing unfinished WAL / checkpoint / mini-WAL!
+        if (!isResume)
+        {
+            if (File.Exists(journalPath) || File.Exists(checkpointPath) || File.Exists(miniUndoPath))
+            {
+                var existingArtifacts = new List<string>();
+                if (File.Exists(checkpointPath)) existingArtifacts.Add(checkpointPath);
+                if (File.Exists(journalPath)) existingArtifacts.Add(journalPath);
+                if (File.Exists(miniUndoPath)) existingArtifacts.Add(miniUndoPath);
+                throw new InvalidOperationException(
+                    $"Refusing to start a new shrink on '{fullVhdxPath}': unfinished transaction artifact(s) already exist ({string.Join(", ", existingArtifacts)}). " +
+                    "Use '--resume' to continue or 'recover' to inspect/roll back the prior transaction before starting a new shrink.");
+            }
+        }
+
+        var workingVhdxPath = isResume ? resumeCheckpoint!.EffectiveVhdxPath : fullVhdxPath;
+        var originalHostSize = resumeCheckpoint?.OriginalHostFileSizeBytes ?? (ulong)new FileInfo(workingVhdxPath).Length;
         var rollbackEntries = 0;
 
         ShrinkResumeCheckpoint? activeCheckpoint = resumeCheckpoint;
@@ -1103,33 +1189,111 @@ public sealed class ReFsInPlaceShrinker
         var skippedAlreadyRelocatedContainers = 0;
         ulong stage2PriorCompletedBlocks = 0;
         ulong? stage2OverallTotalBlocks = null;
+        var stage2PriorCommittedBatches = resumeCheckpoint?.Stage2CommittedBatchNumber ?? 0;
+        var targetFileIdentity = resumeCheckpoint?.TargetFileIdentity ?? default;
 
-        if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2CompactingHost })
+        if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2CompactingHost or ShrinkResumePhase.Stage2TruncatingTail })
         {
-            // Self-heal any interrupted mini BAT journal (.shrink-compact-undo) BEFORE validating fingerprint!
-            var miniUndoPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
-            if (File.Exists(miniUndoPath))
+            // SR-02 & SR-03: Inspect VHDX under read-only/exclusive verification FIRST before touching any WAL!
+            var stage2VhdxPath = fullVhdxPath;
+            if (!File.Exists(stage2VhdxPath) && !string.IsNullOrWhiteSpace(resumeCheckpoint.IsolatedWorkingVhdxPath) && File.Exists(resumeCheckpoint.IsolatedWorkingVhdxPath))
             {
-                var miniInfo = UndoJournal.Inspect(miniUndoPath);
-                if (miniInfo.IsHeaderValid && miniInfo.ValidEntryCount > 0)
-                {
-                    var recovered = UndoJournal.Rollback(miniUndoPath, fullVhdxPath);
-                    notes.Add($"Recovered interrupted Stage 2 mini BAT journal '{Path.GetFileName(miniUndoPath)}' ({recovered} frame(s) replayed).");
-                }
-                try { File.Delete(miniUndoPath); } catch { /* best effort */ }
+                // Crash happened right after Stage 1 finished before isolated path was renamed back; restore now.
+                File.Move(resumeCheckpoint.IsolatedWorkingVhdxPath, stage2VhdxPath, overwrite: false);
+                notes.Add($"Restored isolated Stage 1 VHDX '{Path.GetFileName(resumeCheckpoint.IsolatedWorkingVhdxPath)}' back to '{stage2VhdxPath}'.");
             }
 
-            // Strictly validate VHDX fingerprint before resuming Stage 2
-            using (var checkVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+            // 1. Check if a superseded Stage 1 .shrink-undo remained on disk after Stage 2 checkpoint persisted (SR-03 handoff)
+            if (!string.IsNullOrWhiteSpace(resumeCheckpoint.PendingCleanupJournalPath)
+                && resumeCheckpoint.PendingCleanupJournalPath.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(resumeCheckpoint.PendingCleanupJournalPath))
+            {
+                using var checkVhdx = VhdxRawDisk.OpenReadOnly(stage2VhdxPath);
+                if (resumeCheckpoint.IsFingerprintMatch(checkVhdx, out _))
+                {
+                    File.Delete(resumeCheckpoint.PendingCleanupJournalPath);
+                    notes.Add($"Idempotently deleted superseded Stage 1 Undo Journal '{Path.GetFileName(resumeCheckpoint.PendingCleanupJournalPath)}' after Stage 2 handoff.");
+                }
+            }
+
+            // 2. Handle any leftover Stage 2 mini-WAL (.shrink-compact-undo) with STRICT pre-replay identity + generation verification (SR-02 & SR-03)!
+            var candidateMiniPath = !string.IsNullOrWhiteSpace(resumeCheckpoint.PendingCleanupJournalPath)
+                && resumeCheckpoint.PendingCleanupJournalPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(resumeCheckpoint.PendingCleanupJournalPath)
+                    ? resumeCheckpoint.PendingCleanupJournalPath
+                    : miniUndoPath;
+
+            if (File.Exists(candidateMiniPath))
+            {
+                var miniInfo = UndoJournal.Inspect(candidateMiniPath);
+                bool alreadyMatchesCheckpoint;
+                FileIdentityInfo liveIdentity;
+                using (var preCheck = VhdxRawDisk.OpenReadOnly(stage2VhdxPath))
+                {
+                    alreadyMatchesCheckpoint = resumeCheckpoint.IsFingerprintMatch(preCheck, out _);
+                    liveIdentity = preCheck.FileIdentity;
+                }
+
+                // Case A (SR-03): Crash occurred AFTER checkpoint persisted the committed batch, BEFORE mini-WAL was deleted!
+                if (alreadyMatchesCheckpoint
+                    && miniInfo.IsHeaderValid
+                    && (miniInfo.BatchNumber == 0 || miniInfo.BatchNumber <= resumeCheckpoint.Stage2CommittedBatchNumber)
+                    && (miniInfo.TransactionId == Guid.Empty || resumeCheckpoint.TransactionId == Guid.Empty || miniInfo.TransactionId == resumeCheckpoint.TransactionId))
+                {
+                    File.Delete(candidateMiniPath);
+                    notes.Add($"Idempotently deleted already-committed Stage 2 mini-WAL '{Path.GetFileName(candidateMiniPath)}' (batch #{miniInfo.BatchNumber}).");
+                }
+                else
+                {
+                    // Case B (SR-02): Crash occurred mid-batch BEFORE checkpoint updated.
+                    // Validate mini-WAL header, completeness, transaction ID, and target file identity BEFORE replaying!
+                    // NEVER silently delete a corrupted or mismatched mini-WAL!
+                    if (!miniInfo.IsHeaderValid || !miniInfo.IsComplete || miniInfo.IntegrityStatus != UndoJournalIntegrityStatus.Valid)
+                    {
+                        throw new InvalidDataException(
+                            $"Refusing to resume Stage 2: mini-WAL '{candidateMiniPath}' is corrupted or incomplete ({miniInfo.IntegrityStatus}: {miniInfo.FirstErrorMessage}). " +
+                            "Preserving mini-WAL for manual review.");
+                    }
+
+                    if (resumeCheckpoint.TransactionId != Guid.Empty && miniInfo.TransactionId != Guid.Empty && miniInfo.TransactionId != resumeCheckpoint.TransactionId)
+                    {
+                        throw new InvalidDataException(
+                            $"Refusing to resume Stage 2: mini-WAL '{candidateMiniPath}' belongs to TransactionId {miniInfo.TransactionId}, expected {resumeCheckpoint.TransactionId}.");
+                    }
+
+                    if (miniInfo.TargetFileIdentity.IsValid && liveIdentity.IsValid && !miniInfo.TargetFileIdentity.Matches(liveIdentity))
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to replay Stage 2 mini-WAL '{candidateMiniPath}': target VHDX file identity ({liveIdentity}) does not match mini-WAL identity ({miniInfo.TargetFileIdentity}).");
+                    }
+
+                    // UndoJournal.Rollback verifies file identity + VHDX DataWriteGuid/SequenceNumber batch bounds on a single exclusive handle BEFORE writing!
+                    var recovered = UndoJournal.Rollback(candidateMiniPath, stage2VhdxPath, allowManualIdentityOverride: false);
+                    notes.Add($"Verified and replayed interrupted Stage 2 mini-WAL '{Path.GetFileName(candidateMiniPath)}' ({recovered} frame(s) replayed).");
+
+                    // Verify restored VHDX matches the saved checkpoint BEFORE deleting mini-WAL!
+                    using (var postReplayCheck = VhdxRawDisk.OpenReadOnly(stage2VhdxPath))
+                    {
+                        resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, postReplayCheck);
+                    }
+
+                    File.Delete(candidateMiniPath);
+                }
+            }
+
+            // 3. Strictly validate VHDX fingerprint before resuming Stage 2 or Stage 2 tail truncation
+            using (var checkVhdx = VhdxRawDisk.OpenReadOnly(stage2VhdxPath))
             {
                 resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, checkVhdx);
+                targetFileIdentity = checkVhdx.FileIdentity;
             }
 
             stage2PriorCompletedBlocks = resumeCheckpoint.Stage2CompletedBlocksMoved;
             stage2OverallTotalBlocks = resumeCheckpoint.Stage2TotalBlocksToMove;
             notes.Add(
-                $"Resuming Stage 2 host compaction from checkpoint '{Path.GetFileName(checkpointPath)}' " +
-                $"({stage2PriorCompletedBlocks:N0}/{stage2OverallTotalBlocks:N0} host block(s) already committed).");
+                resumeCheckpoint.Phase == ShrinkResumePhase.Stage2TruncatingTail
+                    ? $"Resuming Stage 2 tail truncation from checkpoint '{Path.GetFileName(checkpointPath)}' (target host length {resumeCheckpoint.ExpectedTruncatedHostFileLength:N0} B)."
+                    : $"Resuming Stage 2 host compaction from checkpoint '{Path.GetFileName(checkpointPath)}' ({stage2PriorCompletedBlocks:N0}/{stage2OverallTotalBlocks:N0} host block(s) already committed).");
 
             stage1Result = new ReFsInPlaceShrinkResult(
                 Succeeded: true,
@@ -1161,23 +1325,29 @@ public sealed class ReFsInPlaceShrinker
         {
             // =========================================================================
             // STAGE 1: UndoJournal-protected logical shrink + refs.sys mount validation
-            //          (NO host block compaction, NO SetLength tail truncation!)
+            //          with persistent same-volume isolation (SR-08) and strict tx ownership (SR-01)
             // =========================================================================
             progress?.Report(new ReFsInPlaceShrinkProgress(
                 ReFsInPlaceShrinkPhase.PreCheck, 3, 0, 0, 0, 0,
                 isResume
-                    ? "Stage 1 (Resume): Validating VHDX header fingerprint, Undo Journal CRC, and ReFS 3.14 baseline..."
-                    : "Stage 1: Verifying VHDX, GPT, and ReFS 3.14 baseline checksums..."));
+                    ? "Stage 1 (Resume): Validating target file identity, VHDX header fingerprint, Undo Journal CRC, and ReFS 3.14 baseline..."
+                    : "Stage 1: Verifying VHDX geometry, GPT, and ReFS 3.14 baseline checksums..."));
 
             UndoJournal? journal = null;
+            var journalOwnedByThisTx = false;
+            var isolatedByThisRun = false;
+            string? activeIsolatedPath = resumeCheckpoint?.IsolatedWorkingVhdxPath;
+
             try
             {
                 if (resumeCheckpoint is not null)
                 {
-                    // Validate fingerprint strictly BEFORE opening journal or mutating anything
-                    using (var roCheck = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+                    workingVhdxPath = resumeCheckpoint.EffectiveVhdxPath;
+                    // Validate fingerprint + file identity strictly BEFORE opening journal or mutating anything
+                    using (var roCheck = VhdxRawDisk.OpenReadOnly(workingVhdxPath))
                     {
                         resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, roCheck);
+                        targetFileIdentity = roCheck.FileIdentity;
                     }
 
                     progress?.Report(new ReFsInPlaceShrinkProgress(
@@ -1188,8 +1358,11 @@ public sealed class ReFsInPlaceShrinker
 
                     journal = UndoJournal.OpenForAppend(
                         journalPath,
-                        fullVhdxPath,
-                        expectedValidLength: resumeCheckpoint.UndoJournalValidLengthBytes);
+                        workingVhdxPath,
+                        expectedValidLength: resumeCheckpoint.UndoJournalValidLengthBytes,
+                        expectedTargetFileIdentity: targetFileIdentity,
+                        expectedTransactionId: resumeCheckpoint.TransactionId);
+                    journalOwnedByThisTx = true;
 
                     if (journal.TruncatedIncompleteTailOnOpen)
                     {
@@ -1205,19 +1378,64 @@ public sealed class ReFsInPlaceShrinker
                 }
                 else
                 {
+                    // SR-01 & SR-10: Acquire exclusive handle and validate VHDX geometry + identity BEFORE creating any WAL!
+                    VhdxHeaderInfo initialHeader;
+                    using (var preVhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
+                    {
+                        targetFileIdentity = preVhdx.FileIdentity;
+                        originalHostSize = preVhdx.HostFileSizeBytes;
+                        initialHeader = preVhdx.ActiveHeader;
+                    }
+
+                    // SR-08: Persistent same-volume isolation during Stage 1 mutations so Windows AutoAttach / external tools
+                    // cannot mount a half-mutated ReFS VHDX across a crash or reboot.
+                    if (usePersistentStage1Isolation)
+                    {
+                        var candidateIsolated = FileIdentityHelper.GetIsolatedWorkingPath(fullVhdxPath, transactionId);
+                        File.Move(fullVhdxPath, candidateIsolated, overwrite: false);
+                        workingVhdxPath = candidateIsolated;
+                        activeIsolatedPath = candidateIsolated;
+                        isolatedByThisRun = true;
+                        notes.Add($"Isolated target VHDX on same volume during Stage 1 as '{Path.GetFileName(candidateIsolated)}'.");
+                    }
+                    else
+                    {
+                        workingVhdxPath = fullVhdxPath;
+                        activeIsolatedPath = null;
+                    }
+
                     progress?.Report(new ReFsInPlaceShrinkProgress(
                         ReFsInPlaceShrinkPhase.CreatingUndoJournal, 6, 0, 0, 0, 0,
                         $"Stage 1: Creating WAL-protected Undo Journal '{Path.GetFileName(journalPath)}'..."));
 
-                    journal = UndoJournal.Create(journalPath, originalHostSize, targetVhdxPath: fullVhdxPath);
+                    journal = UndoJournal.Create(
+                        journalPath,
+                        originalHostSize,
+                        targetVhdxPath: workingVhdxPath,
+                        transactionId: transactionId,
+                        journalKind: UndoJournalKind.Stage1Undo,
+                        batchNumber: 0,
+                        targetFileIdentity: targetFileIdentity,
+                        preSequenceNumber: initialHeader.SequenceNumber,
+                        preFileWriteGuid: initialHeader.FileWriteGuid,
+                        preDataWriteGuid: initialHeader.DataWriteGuid,
+                        overwriteExisting: false);
+                    journalOwnedByThisTx = true;
                 }
 
-                using (var vhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
+                using (var vhdx = VhdxRawDisk.OpenReadWrite(workingVhdxPath))
                 {
                     if (vhdx.HasPendingLog)
                     {
                         throw new InvalidOperationException("VHDX has a pending internal log (LogGuid != 0); cleanly detach first.");
                     }
+
+                    if (targetFileIdentity.IsValid && vhdx.FileIdentity.IsValid && !targetFileIdentity.Matches(vhdx.FileIdentity))
+                    {
+                        throw new InvalidOperationException(
+                            $"Target VHDX file identity changed unexpectedly ({targetFileIdentity} -> {vhdx.FileIdentity}); aborting before write.");
+                    }
+                    targetFileIdentity = vhdx.FileIdentity;
 
                     if (resumeCheckpoint is not null)
                     {
@@ -1228,6 +1446,10 @@ public sealed class ReFsInPlaceShrinker
                     var journaled = new JournaledVhdxDevice(vhdx, journal);
                     var stage1Coordinator = new Stage1CheckpointCoordinator(
                         checkpointPath: checkpointPath,
+                        logicalOriginalVhdxPath: fullVhdxPath,
+                        isolatedWorkingVhdxPath: activeIsolatedPath,
+                        transactionId: transactionId,
+                        targetFileIdentity: targetFileIdentity,
                         vhdx: vhdx,
                         journaled: journaled,
                         journal: journal,
@@ -1288,23 +1510,23 @@ public sealed class ReFsInPlaceShrinker
                         innerResult.DataBytesRelocated,
                         innerResult.DataBytesRelocated,
                         lowBlocksToUnmap is { Count: > 0 }
-                            ? $"Stage 1: Updating VHDX VirtualDiskSize, clearing high BAT, and unmapping {lowBlocksToUnmap.Count:N0} free low-region VHDX block(s)..."
-                            : "Stage 1: Updating VHDX VirtualDiskSize and clearing high BAT entries (host compaction deferred to Stage 2)..."));
+                            ? $"Stage 1: Updating VHDX VirtualDiskSize via internal redo log, clearing high BAT, and unmapping {lowBlocksToUnmap.Count:N0} free low-region VHDX block(s)..."
+                            : "Stage 1: Updating VHDX VirtualDiskSize via internal redo log and clearing high BAT entries (host compaction deferred to Stage 2)..."));
 
-                    // 3. Stage 1 VHDX logical shrink ONLY (VirtualDiskSize + high BAT clear + provably-free low BAT unmap)
-                    //    NO host block compaction and NO SetLength tail truncation -> UndoJournal stays small (~relocation + metadata)!
+                    // 3. Stage 1 VHDX logical shrink via compliant [MS-VHDX] Redo Log (VirtualDiskSize + dirty BAT sectors)
                     var logicalRes = vhdx.CommitLogicalShrinkWithoutCompaction(
                         targetVirtualDiskSizeBytes,
                         lowBlocksToUnmap,
                         onBeforeRawFileOverwrite: journaled.RecordRawPreImageIfWithinOriginal,
-                        onWalBarrier: () => journal.Flush());
+                        onWalBarrier: () => journal.Flush(),
+                        faultInjectionHook: faultInjectionHook);
 
                     unmappedLowBatBlocks = logicalRes.UnmappedLowBatBlocks;
                     lowRegionHostBytesReclaimed = unmappedLowBatBlocks * vhdx.BlockSizeBytes;
                     stage1JournalPeakBytes = journal.CurrentJournalSizeBytes;
 
                     notes.Add(
-                        $"Stage 1 logical VHDX shrink committed: virtual {logicalRes.OldVirtualDiskSizeBytes:N0} -> {logicalRes.NewVirtualDiskSizeBytes:N0}, " +
+                        $"Stage 1 logical VHDX shrink committed via [MS-VHDX] redo log: virtual {logicalRes.OldVirtualDiskSizeBytes:N0} -> {logicalRes.NewVirtualDiskSizeBytes:N0}, " +
                         $"freedHighBat={logicalRes.FreedHighBatBlocks:N0}, unmappedLowBat={logicalRes.UnmappedLowBatBlocks:N0} " +
                         $"({lowRegionHostBytesReclaimed:N0} B), Stage1UndoJournalPeak={stage1JournalPeakBytes:N0} B.");
 
@@ -1328,23 +1550,26 @@ public sealed class ReFsInPlaceShrinker
                     ct.ThrowIfCancellationRequested();
                 }
 
-                // 4. Stage 1 full 13-tree reopened read-only Merkle verification (verifies GPT + ReFS AFTER low-region BAT unmap!)
-                using (var verifyVhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
+                // 4. Stage 1 full 13-tree reopened read-only strict Merkle + GPT verification (verifies AFTER low-region BAT unmap!)
+                using (var verifyVhdx = VhdxRawDisk.OpenReadOnly(workingVhdxPath))
                 {
                     var verifyGpt = GptDiskParser.Parse(verifyVhdx);
-                    if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
+                    var verifyGptErrs = GptDiskParser.ValidateForWrite(verifyGpt);
+                    if (verifyGptErrs.Count > 0)
                     {
-                        throw new InvalidDataException("Stage 1 post-shrink GPT verification failed.");
+                        throw new InvalidDataException($"Stage 1 post-shrink GPT verification failed: {string.Join(" | ", verifyGptErrs)}");
                     }
                     var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
                     var verifyReader = new ReFsVolumeReader(
                         verifyVhdx,
                         verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
                         verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
-                    var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true);
-                    if (verifySnap.TotalChecksumsFailed != 0)
+                    var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+                    if (!verifySnap.IsValidAndComplete)
                     {
-                        throw new InvalidDataException($"Stage 1 post-shrink ReFS verification found {verifySnap.TotalChecksumsFailed} checksum failure(s).");
+                        var errDetail = string.Join("; ", verifySnap.Trees.SelectMany(t => t.Errors).Take(5));
+                        throw new InvalidDataException(
+                            $"Stage 1 post-shrink ReFS verification failed (completeness={verifySnap.Completeness}, checksumFailures={verifySnap.TotalChecksumsFailed}, ctMatch={verifySnap.ContainerTablesMatch}, supbConsistent={verifySnap.AllSuperblocksConsistent}): {errDetail}");
                     }
                     stage1Result = stage1Result with
                     {
@@ -1353,7 +1578,7 @@ public sealed class ReFsInPlaceShrinker
                     };
                 }
 
-                // 5. Optional Stage 1 real Windows refs.sys mount verification gate BEFORE committing/deleting Stage 1 Undo Journal!
+                // 5. Optional Stage 1 real Windows refs.sys mount verification gate BEFORE restoring original filename or deleting Undo Journal!
                 var mountVerified = false;
                 if (postShrinkMountValidator is not null)
                 {
@@ -1366,21 +1591,29 @@ public sealed class ReFsInPlaceShrinker
                         stage1Result.DataBytesRelocated,
                         "Stage 1: Verifying real Windows refs.sys mount before committing Undo Journal..."));
 
-                    postShrinkMountValidator(fullVhdxPath);
+                    postShrinkMountValidator(workingVhdxPath);
                     mountVerified = true;
                     notes.Add("Stage 1 refs.sys mount verification gate passed.");
                 }
 
                 stage1Result = stage1Result with { MountVerificationPassed = mountVerified };
 
-                // 6. Commit Stage 1: delete Stage 1 Undo Journal ONLY after full 13-tree Merkle audit & mount verification pass!
-                journal.CommitAndDelete();
-                journal = null;
+                // Detach read-only mount validator cleanly before restoring isolated path and capturing Stage 2 fingerprint
+                preStage2Detach?.Invoke(workingVhdxPath);
 
-                // Ensure VHDX is cleanly detached before capturing Stage 2 checkpoint fingerprint
+                // Restore isolated Stage 1 working file atomically back to original path NOW that Stage 1 is 100% verified!
+                if (!string.Equals(workingVhdxPath, fullVhdxPath, StringComparison.OrdinalIgnoreCase) && File.Exists(workingVhdxPath))
+                {
+                    File.Move(workingVhdxPath, fullVhdxPath, overwrite: false);
+                    workingVhdxPath = fullVhdxPath;
+                    activeIsolatedPath = null;
+                }
+
+                // 6. SR-03 Zero-Dead-Window Stage 1 -> Stage 2 handoff:
+                //    FIRST atomically persist Stage 2 checkpoint (with PendingCleanupJournalPath = journalPath),
+                //    ONLY THEN delete Stage 1 Undo Journal!
                 if (compactHostVhdxFile)
                 {
-                    preStage2Detach?.Invoke(fullVhdxPath);
                     using var roAfterStage1 = VhdxRawDisk.OpenReadOnly(fullVhdxPath);
                     var compPlanPreview = roAfterStage1.PlanHostCompaction();
                     stage2OverallTotalBlocks = (ulong)compPlanPreview.Moves.Count;
@@ -1388,6 +1621,8 @@ public sealed class ReFsInPlaceShrinker
                     activeCheckpoint = BuildStage2Checkpoint(
                         existing: activeCheckpoint,
                         fullVhdxPath: fullVhdxPath,
+                        transactionId: transactionId,
+                        targetFileIdentity: roAfterStage1.FileIdentity,
                         targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
                         reclaimExcessMetadataPools: reclaimExcessMetadataPools,
                         reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
@@ -1397,18 +1632,29 @@ public sealed class ReFsInPlaceShrinker
                         vhdx: roAfterStage1,
                         stage1Result: stage1Result,
                         stage2TotalBlocks: stage2OverallTotalBlocks.Value,
-                        stage2CompletedBlocks: 0);
+                        stage2CompletedBlocks: 0,
+                        stage2CommittedBatchNumber: 0,
+                        pendingCleanupJournalPath: journalPath);
 
+                    ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
+                    faultInjectionHook?.Invoke("Stage1ToStage2BeforeUndoDelete");
+
+                    journal.CommitAndDelete();
+                    journal = null;
+
+                    // Clear PendingCleanupJournalPath cleanly on next update
+                    activeCheckpoint = activeCheckpoint with { PendingCleanupJournalPath = null, UpdatedUtc = DateTimeOffset.UtcNow };
                     ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
                 }
                 else
                 {
+                    journal.CommitAndDelete();
+                    journal = null;
                     ShrinkResumeCheckpoint.TryDelete(checkpointPath);
                 }
             }
             catch (ResumeFingerprintMismatchException)
             {
-                // Fingerprint mismatch occurred before mutating any byte: NEVER auto-rollback or delete checkpoint/undo journal!
                 if (journal is not null)
                 {
                     journal.Dispose();
@@ -1418,7 +1664,6 @@ public sealed class ReFsInPlaceShrinker
             }
             catch (ResumeRequiresRollbackException)
             {
-                // Stage 1B commit window requires explicit rollback; preserve checkpoint & undo journal as-is!
                 if (journal is not null)
                 {
                     journal.Dispose();
@@ -1428,7 +1673,6 @@ public sealed class ReFsInPlaceShrinker
             }
             catch (ShrinkPausedException)
             {
-                // Graceful pause: checkpoint & undo journal are ALREADY flushed and consistent on disk — preserve both!
                 if (journal is not null)
                 {
                     try { journal.Flush(); } catch { /* ignore */ }
@@ -1439,7 +1683,6 @@ public sealed class ReFsInPlaceShrinker
             }
             catch (SimulatedProcessCrashException)
             {
-                // Fault-injection simulation of abrupt process termination: close streams WITHOUT rolling back or deleting checkpoint/journal!
                 if (journal is not null)
                 {
                     try { journal.Flush(); } catch { /* ignore */ }
@@ -1460,20 +1703,32 @@ public sealed class ReFsInPlaceShrinker
 
                 try
                 {
-                    preRollbackCleanup?.Invoke(fullVhdxPath);
+                    preRollbackCleanup?.Invoke(workingVhdxPath);
                 }
                 catch
                 {
                     // Best effort detach before rollback
                 }
 
-                if (File.Exists(journalPath))
+                // SR-01: ONLY replay & delete the Undo Journal if THIS transaction actually acquired ownership of it!
+                if (journalOwnedByThisTx && File.Exists(journalPath))
                 {
-                    rollbackEntries = UndoJournal.Rollback(journalPath, fullVhdxPath);
+                    rollbackEntries = UndoJournal.Rollback(
+                        journalPath,
+                        workingVhdxPath,
+                        allowManualIdentityOverride: false);
                     try { File.Delete(journalPath); } catch { /* best effort */ }
+                    ShrinkResumeCheckpoint.TryDelete(checkpointPath);
                 }
 
-                ShrinkResumeCheckpoint.TryDelete(checkpointPath);
+                // Restore isolated Stage 1 working file back to original filename after rollback (or pre-WAL failure)
+                if ((isolatedByThisRun || journalOwnedByThisTx)
+                    && !string.Equals(workingVhdxPath, fullVhdxPath, StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(workingVhdxPath)
+                    && !File.Exists(fullVhdxPath))
+                {
+                    File.Move(workingVhdxPath, fullVhdxPath, overwrite: false);
+                }
 
                 if (ex is OperationCanceledException oce)
                 {
@@ -1490,8 +1745,8 @@ public sealed class ReFsInPlaceShrinker
         }
 
         // =========================================================================
-        // STAGE 2: Batched crash-safe host block compaction & tail truncation
-        //          (Naturally idempotent resumability; per-batch atomic BAT commit!)
+        // STAGE 2: Batched crash-safe host block compaction & idempotent tail truncation
+        //          (Zero-dead-window checkpoint-before-miniWAL-delete + [MS-VHDX] Redo Log!)
         // =========================================================================
         ulong stage2BlocksMoved = 0;
         ulong stage2BytesMoved = 0;
@@ -1519,6 +1774,24 @@ public sealed class ReFsInPlaceShrinker
                 ShrinkResumeCheckpoint.TryDelete(checkpointPath);
                 notes.Add("Stage 2 host compaction cancelled before start; Stage 1 shrunk VHDX remains 100% valid.");
             }
+            else if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2TruncatingTail })
+            {
+                // SR-03: Idempotent tail truncation completion!
+                using (var tailVhdx = VhdxRawDisk.OpenReadWrite(fullVhdxPath))
+                {
+                    resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, tailVhdx);
+                    if (resumeCheckpoint.ExpectedTruncatedHostFileLength > 0
+                        && tailVhdx.HostFileSizeBytes > resumeCheckpoint.ExpectedTruncatedHostFileLength)
+                    {
+                        tailVhdx.TruncateHostFileTail(resumeCheckpoint.ExpectedTruncatedHostFileLength);
+                        notes.Add($"Resumed and completed Stage 2 host tail truncation to {tailVhdx.HostFileSizeBytes:N0} B.");
+                    }
+                    else
+                    {
+                        notes.Add($"Stage 2 host tail was already truncated to {tailVhdx.HostFileSizeBytes:N0} B; verified idempotently.");
+                    }
+                }
+            }
             else
             {
                 var miniBatJournalPath = GetCompactUndoPath(fullVhdxPath, checkpointPath);
@@ -1529,9 +1802,10 @@ public sealed class ReFsInPlaceShrinker
                 {
                     if (resumeCheckpoint is { Phase: ShrinkResumePhase.Stage2CompactingHost })
                     {
-                        // Re-verify fingerprint under exclusive FileShare.None lock
+                        // Re-verify fingerprint + file identity under exclusive FileShare.None lock
                         resumeCheckpoint.ValidateFingerprintOrThrow(checkpointPath, stage2Vhdx);
                     }
+                    targetFileIdentity = stage2Vhdx.FileIdentity;
 
                     var initialPlan = stage2Vhdx.PlanHostCompaction();
                     var totalBlocksPlanned = stage2OverallTotalBlocks.HasValue
@@ -1575,9 +1849,12 @@ public sealed class ReFsInPlaceShrinker
                         },
                         onBatchCommitted: batch =>
                         {
+                            // SR-03: Persist updated checkpoint (with new BatchNumber + PendingCleanupJournalPath) BEFORE deleting mini-WAL!
                             activeCheckpoint = BuildStage2Checkpoint(
                                 existing: activeCheckpoint,
                                 fullVhdxPath: fullVhdxPath,
+                                transactionId: transactionId,
+                                targetFileIdentity: stage2Vhdx.FileIdentity,
                                 targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
                                 reclaimExcessMetadataPools: reclaimExcessMetadataPools,
                                 reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
@@ -1587,13 +1864,54 @@ public sealed class ReFsInPlaceShrinker
                                 vhdx: stage2Vhdx,
                                 stage1Result: stage1Result,
                                 stage2TotalBlocks: batch.TotalBlocksToMove,
-                                stage2CompletedBlocks: batch.CumulativeBlocksMoved);
+                                stage2CompletedBlocks: batch.CumulativeBlocksMoved,
+                                stage2CommittedBatchNumber: batch.BatchNumber,
+                                pendingCleanupJournalPath: miniBatJournalPath);
 
                             ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
                         },
                         faultInjectionHook: faultInjectionHook,
                         cancellationToken: ct,
-                        pauseToken: pauseToken);
+                        pauseToken: pauseToken,
+                        transactionId: transactionId,
+                        priorCommittedBatches: stage2PriorCommittedBatches,
+                        onBeforeTailTruncate: expectedTruncLen =>
+                        {
+                            // SR-03: Persist Stage2TruncatingTail + ExpectedTruncatedHostFileLength BEFORE SetLength!
+                            activeCheckpoint = BuildStage2Checkpoint(
+                                existing: activeCheckpoint,
+                                fullVhdxPath: fullVhdxPath,
+                                transactionId: transactionId,
+                                targetFileIdentity: stage2Vhdx.FileIdentity,
+                                targetVirtualDiskSizeBytes: targetVirtualDiskSizeBytes,
+                                reclaimExcessMetadataPools: reclaimExcessMetadataPools,
+                                reclaimFreeLowRegionVhdxBlocks: reclaimFreeLowRegionVhdxBlocks,
+                                compactHostVhdxFile: compactHostVhdxFile,
+                                mountMetadata: mountMetadata,
+                                createdUtc: createdUtc,
+                                vhdx: stage2Vhdx,
+                                stage1Result: stage1Result,
+                                stage2TotalBlocks: totalBlocksPlanned,
+                                stage2CompletedBlocks: totalBlocksPlanned,
+                                stage2CommittedBatchNumber: (activeCheckpoint?.Stage2CommittedBatchNumber ?? stage2PriorCommittedBatches),
+                                pendingCleanupJournalPath: null,
+                                phaseOverride: ShrinkResumePhase.Stage2TruncatingTail,
+                                expectedTruncatedHostFileLength: expectedTruncLen);
+
+                            ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
+                        },
+                        createMiniJournalFactory: (path, hostLen, batchNum) => UndoJournal.Create(
+                            journalPath: path,
+                            originalTargetFileLength: hostLen,
+                            targetVhdxPath: fullVhdxPath,
+                            transactionId: transactionId,
+                            journalKind: UndoJournalKind.Stage2MiniBatUndo,
+                            batchNumber: batchNum,
+                            targetFileIdentity: stage2Vhdx.FileIdentity,
+                            preSequenceNumber: stage2Vhdx.ActiveHeader.SequenceNumber,
+                            preFileWriteGuid: stage2Vhdx.ActiveHeader.FileWriteGuid,
+                            preDataWriteGuid: stage2Vhdx.ActiveHeader.DataWriteGuid,
+                            overwriteExisting: false));
                 }
 
                 stage2BlocksMoved = compRes.TotalBlocksMovedThisRun;
@@ -1627,24 +1945,25 @@ public sealed class ReFsInPlaceShrinker
                 }
             }
 
-            // Lightweight Stage 2 offline verification on reopened VHDX (verifies GPT + VBR + SUPB + CHKP + CT7/8 + allocators)
+            // Stage 2 post-compaction strict verification on reopened VHDX (GPT + VBR + 3 SUPBs + CHKP + CT7/8 + allocators)
             using (var postStage2Vhdx = VhdxRawDisk.OpenReadOnly(fullVhdxPath))
             {
                 var verifyGpt = GptDiskParser.Parse(postStage2Vhdx);
-                if (!verifyGpt.PrimaryHeader.IsValid || verifyGpt.BackupHeader is null || !verifyGpt.BackupHeader.IsValid || !verifyGpt.BackupPartitionArrayMatchesPrimary)
+                var verifyGptErrs = GptDiskParser.ValidateForWrite(verifyGpt);
+                if (verifyGptErrs.Count > 0)
                 {
-                    throw new InvalidDataException("Post-Stage-2 GPT verification failed.");
+                    throw new InvalidDataException($"Post-Stage-2 GPT verification failed: {string.Join(" | ", verifyGptErrs)}");
                 }
                 var verifyPart = verifyGpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
                 var verifyReader = new ReFsVolumeReader(
                     postStage2Vhdx,
                     verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
                     verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
-                var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, onlyRootIndices: PlanningRootIndices);
-                if (verifySnap.TotalChecksumsFailed != 0 || !verifySnap.ContainerTablesMatch)
+                var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+                if (!verifySnap.IsValidAndComplete)
                 {
                     throw new InvalidDataException(
-                        $"Post-Stage-2 ReFS lightweight verification failed (checksumFailures={verifySnap.TotalChecksumsFailed}, ctMatch={verifySnap.ContainerTablesMatch}).");
+                        $"Post-Stage-2 ReFS verification failed (completeness={verifySnap.Completeness}, checksumFailures={verifySnap.TotalChecksumsFailed}, ctMatch={verifySnap.ContainerTablesMatch}, supbConsistent={verifySnap.AllSuperblocksConsistent}).");
                 }
             }
 
@@ -1704,16 +2023,14 @@ public sealed class ReFsInPlaceShrinker
     private static string GetCompactUndoPath(string fullVhdxPath, string fullCheckpointPath)
     {
         var cpDir = Path.GetDirectoryName(fullCheckpointPath);
-        if (!string.IsNullOrEmpty(cpDir))
-        {
-            return Path.Combine(cpDir, Path.GetFileName(fullVhdxPath) + UndoJournal.CompactUndoExtension);
-        }
-        return fullVhdxPath + UndoJournal.CompactUndoExtension;
+        return FileIdentityHelper.GetDisambiguatedSidecarPath(fullVhdxPath, UndoJournal.CompactUndoExtension, cpDir);
     }
 
     private static ShrinkResumeCheckpoint BuildStage2Checkpoint(
         ShrinkResumeCheckpoint? existing,
         string fullVhdxPath,
+        Guid transactionId,
+        FileIdentityInfo targetFileIdentity,
         ulong targetVirtualDiskSizeBytes,
         bool reclaimExcessMetadataPools,
         bool reclaimFreeLowRegionVhdxBlocks,
@@ -1723,7 +2040,11 @@ public sealed class ReFsInPlaceShrinker
         VhdxRawDisk vhdx,
         ReFsInPlaceShrinkResult stage1Result,
         ulong stage2TotalBlocks,
-        ulong stage2CompletedBlocks)
+        ulong stage2CompletedBlocks,
+        int stage2CommittedBatchNumber,
+        string? pendingCleanupJournalPath,
+        ShrinkResumePhase phaseOverride = ShrinkResumePhase.Stage2CompactingHost,
+        ulong expectedTruncatedHostFileLength = 0)
     {
         var h = vhdx.ActiveHeader;
         return new ShrinkResumeCheckpoint(
@@ -1735,7 +2056,7 @@ public sealed class ReFsInPlaceShrinker
             CompactHostVhdxFile: compactHostVhdxFile,
             UndoJournalPath: string.Empty,
             UndoJournalValidLengthBytes: 0,
-            Phase: ShrinkResumePhase.Stage2CompactingHost,
+            Phase: phaseOverride,
             ExpectedSequenceNumber: h.SequenceNumber,
             ExpectedFileWriteGuid: h.FileWriteGuid,
             ExpectedDataWriteGuid: h.DataWriteGuid,
@@ -1764,12 +2085,24 @@ public sealed class ReFsInPlaceShrinker
             LowRegionHostBytesReclaimed: stage1Result.LowRegionHostBytesReclaimed,
             Stage1UndoJournalPeakBytes: stage1Result.Stage1UndoJournalPeakBytes,
             PostShrinkChecksumsVerified: stage1Result.PostShrinkChecksumsVerified,
-            MountVerificationPassed: stage1Result.MountVerificationPassed);
+            MountVerificationPassed: stage1Result.MountVerificationPassed,
+            TransactionId: transactionId,
+            TargetVolumeSerial: targetFileIdentity.VolumeSerialNumber,
+            TargetFileIdLow: targetFileIdentity.FileIdLow,
+            TargetFileIdHigh: targetFileIdentity.FileIdHigh,
+            IsolatedWorkingVhdxPath: null,
+            Stage2CommittedBatchNumber: stage2CommittedBatchNumber,
+            ExpectedTruncatedHostFileLength: expectedTruncatedHostFileLength,
+            PendingCleanupJournalPath: pendingCleanupJournalPath);
     }
 
     private sealed class Stage1CheckpointCoordinator
     {
         private readonly string _checkpointPath;
+        private readonly string _logicalOriginalVhdxPath;
+        private readonly string? _isolatedWorkingVhdxPath;
+        private readonly Guid _transactionId;
+        private readonly FileIdentityInfo _targetFileIdentity;
         private readonly VhdxRawDisk _vhdx;
         private readonly JournaledVhdxDevice _journaled;
         private readonly UndoJournal _journal;
@@ -1798,6 +2131,10 @@ public sealed class ReFsInPlaceShrinker
 
         public Stage1CheckpointCoordinator(
             string checkpointPath,
+            string logicalOriginalVhdxPath,
+            string? isolatedWorkingVhdxPath,
+            Guid transactionId,
+            FileIdentityInfo targetFileIdentity,
             VhdxRawDisk vhdx,
             JournaledVhdxDevice journaled,
             UndoJournal journal,
@@ -1816,6 +2153,10 @@ public sealed class ReFsInPlaceShrinker
             bool preserveCheckpointOnCancel)
         {
             _checkpointPath = checkpointPath;
+            _logicalOriginalVhdxPath = logicalOriginalVhdxPath;
+            _isolatedWorkingVhdxPath = isolatedWorkingVhdxPath;
+            _transactionId = transactionId;
+            _targetFileIdentity = targetFileIdentity;
             _vhdx = vhdx;
             _journaled = journaled;
             _journal = journal;
@@ -1935,7 +2276,7 @@ public sealed class ReFsInPlaceShrinker
             var h = _vhdx.ActiveHeader;
             var cp = new ShrinkResumeCheckpoint(
                 Version: ShrinkResumeCheckpoint.CurrentVersion,
-                VhdxPath: _vhdx.FilePath,
+                VhdxPath: _logicalOriginalVhdxPath,
                 TargetVirtualDiskSizeBytes: _targetVirtualDiskSizeBytes,
                 ReclaimExcessMetadataPools: _reclaimExcessMetadataPools,
                 ReclaimFreeLowRegionVhdxBlocks: _reclaimFreeLowRegionVhdxBlocks,
@@ -1960,7 +2301,12 @@ public sealed class ReFsInPlaceShrinker
                 CreatedUtc: _createdUtc,
                 UpdatedUtc: DateTimeOffset.UtcNow,
                 IsDevDrive: _mountMetadata.IsDevDrive,
-                RestoreDriveLetter: _mountMetadata.RestoreDriveLetter);
+                RestoreDriveLetter: _mountMetadata.RestoreDriveLetter,
+                TransactionId: _transactionId,
+                TargetVolumeSerial: _targetFileIdentity.VolumeSerialNumber,
+                TargetFileIdLow: _targetFileIdentity.FileIdLow,
+                TargetFileIdHigh: _targetFileIdentity.FileIdHigh,
+                IsolatedWorkingVhdxPath: _isolatedWorkingVhdxPath);
 
             ShrinkResumeCheckpoint.SaveAtomic(_checkpointPath, cp);
             CurrentCheckpoint = cp;
@@ -2028,10 +2374,12 @@ public sealed class ReFsInPlaceShrinker
         var sectorSize = gpt.LogicalSectorSizeBytes;
         var partOff = plan.OldPartitionOffsetBytes;
         var reader = new ReFsVolumeReader(device, partOff, plan.OldPartitionLengthBytes);
-        var snap = reader.ReadSnapshot(traverseAllTrees: true);
-        if (snap.TotalChecksumsFailed > 0)
+        var snap = reader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+        if (!snap.IsValidAndComplete)
         {
-            throw new InvalidDataException($"Full 13-tree baseline checksum audit failed ({snap.TotalChecksumsFailed} mismatch(es)).");
+            var errDetail = string.Join("; ", snap.Trees.SelectMany(t => t.Errors).Take(5));
+            throw new InvalidDataException(
+                $"Full 13-tree baseline audit failed (completeness={snap.Completeness}, checksumFailures={snap.TotalChecksumsFailed}, ctMatch={snap.ContainerTablesMatch}, supbConsistent={snap.AllSuperblocksConsistent}): {errDetail}");
         }
         var vbr = snap.PrimaryVbr;
         var cpc = vbr.ClustersPerContainer; // 16,384
@@ -2240,15 +2588,29 @@ public sealed class ReFsInPlaceShrinker
             .Where(r => r.ContainerFlags == FlagContainerAllocPool)
             .ToDictionary(r => r.SourceBand, r => r.DestinationBand);
 
+        // SR-06: Clear old Root#1/#2/#11 pages by EVERY resolved physical LCN (all 4 individual clusters),
+        // verifying unique ownership and bounds so segmented / cross-band metadata pages never clear live neighbors!
+        var clearedCaClusters = new HashSet<ulong>();
         foreach (var oldPage in oldMedPages.Concat(oldCaPages).Concat(oldR11Pages))
         {
-            var oldBand = oldPage.ResolvedPhysicalLcn / cpc;
-            var offsetInBand = (int)(oldPage.ResolvedPhysicalLcn % cpc);
-            var mappedBand = caRelocOldBandToNewBand.TryGetValue(oldBand, out var nb) ? nb : oldBand;
-            var bandStart = mappedBand * cpc;
-            if (containerAllocBitmaps.TryGetValue(bandStart, out var bm))
+            foreach (var plcn in oldPage.AllResolvedPhysicalLcns)
             {
-                ClearBits(bm, offsetInBand, 4);
+                if (!clearedCaClusters.Add(plcn))
+                {
+                    throw new InvalidDataException($"Duplicate cluster 0x{plcn:X} claimed by multiple rebuilt ContainerAlloc metadata pages.");
+                }
+                var oldBand = plcn / cpc;
+                var offsetInBand = (int)(plcn % cpc);
+                if (offsetInBand < 0 || offsetInBand >= (int)cpc)
+                {
+                    throw new InvalidDataException($"ContainerAlloc cluster offset {offsetInBand} out of bounds for band {oldBand}.");
+                }
+                var mappedBand = caRelocOldBandToNewBand.TryGetValue(oldBand, out var nb) ? nb : oldBand;
+                var bandStart = mappedBand * cpc;
+                if (containerAllocBitmaps.TryGetValue(bandStart, out var bm))
+                {
+                    ClearBits(bm, offsetInBand, 1);
+                }
             }
         }
 
@@ -2326,7 +2688,7 @@ public sealed class ReFsInPlaceShrinker
         var caDescTemplate = (byte[])oldCaPages[0].TableDescriptorBytes.Clone();
         // Estimate pages needed for ContainerAlloc itself (with sorted bitmap rows for every retained 0x4200 band)
         var caDraftRows = BuildAllocatorBitmapLeafRows(containerAllocBitmaps, cpc, rowField14: 0x0118, out _, out _);
-        var caNeededPages = ReFsBPlusTreeBuilder.EstimateTotalPages(caDraftRows, caDescTemplate.Length);
+        var caNeededPages = ReFsBPlusTreeBuilder.EstimateTotalPages(caDraftRows, caDescTemplate.Length, ReFsTreeKind.Allocator);
         var caPreAllocatedPages = new Queue<(ulong Vlcn, ulong Plcn)>();
         for (var i = 0; i < caNeededPages; i++)
         {
@@ -2356,14 +2718,26 @@ public sealed class ReFsInPlaceShrinker
 
         var smallAllocBitmaps = computed.FinalSmallAllocBitmaps; // PLCN-start -> 2048B bitmap (only retained low 0x4001 bands)
 
-        // Clear all old CT7 / CT8 / SmallAlloc page bits from SmallAlloc bitmaps
+        // SR-06: Clear old CT7 / CT8 / SmallAlloc pages by EVERY resolved physical LCN individually with unique ownership check!
+        var clearedSaClusters = new HashSet<ulong>();
         foreach (var oldPage in oldCt7Pages.Concat(oldCt8Pages).Concat(oldSaPages))
         {
-            var bandStart = (oldPage.ResolvedPhysicalLcn / cpc) * cpc;
-            var offsetInBand = (int)(oldPage.ResolvedPhysicalLcn % cpc);
-            if (smallAllocBitmaps.TryGetValue(bandStart, out var bm))
+            foreach (var plcn in oldPage.AllResolvedPhysicalLcns)
             {
-                ClearBits(bm, offsetInBand, 4);
+                if (!clearedSaClusters.Add(plcn))
+                {
+                    throw new InvalidDataException($"Duplicate cluster 0x{plcn:X} claimed by multiple rebuilt SmallAlloc metadata pages.");
+                }
+                var bandStart = (plcn / cpc) * cpc;
+                var offsetInBand = (int)(plcn % cpc);
+                if (offsetInBand < 0 || offsetInBand >= (int)cpc)
+                {
+                    throw new InvalidDataException($"SmallAlloc cluster offset {offsetInBand} out of bounds for cluster 0x{plcn:X}.");
+                }
+                if (smallAllocBitmaps.TryGetValue(bandStart, out var bm))
+                {
+                    ClearBits(bm, offsetInBand, 1);
+                }
             }
         }
 
@@ -2414,7 +2788,7 @@ public sealed class ReFsInPlaceShrinker
         // 4B. Build Root #12 (Small Allocator, TableId = 0x22)
         var saDescTemplate = (byte[])oldSaPages[0].TableDescriptorBytes.Clone();
         var saDraftRows = BuildSmallAllocatorLeafRows(computed.SmallAllocBootShortRow, smallAllocBitmaps, cpc, out _, out _);
-        var saNeededPages = ReFsBPlusTreeBuilder.EstimateTotalPages(saDraftRows, saDescTemplate.Length);
+        var saNeededPages = ReFsBPlusTreeBuilder.EstimateTotalPages(saDraftRows, saDescTemplate.Length, ReFsTreeKind.Allocator);
         var saPreAllocated = new Queue<(ulong Plcn1, ulong Plcn2)>();
         for (var i = 0; i < saNeededPages; i++)
         {
@@ -2442,6 +2816,15 @@ public sealed class ReFsInPlaceShrinker
         // ------------------------------------------------------------------
         var chkp0Lcn = computed.FinalChkp0Lcn;
         var chkp1Lcn = computed.FinalChkp1Lcn;
+
+        // SR-05: Strict pre-write assertion that CHKP#0 and CHKP#1 are non-zero, non-overlapping, and strictly within targetClusters!
+        if (chkp0Lcn == 0 || chkp1Lcn == 0
+            || chkp0Lcn + 4 > targetClusters || chkp1Lcn + 4 > targetClusters
+            || Math.Abs((long)chkp0Lcn - (long)chkp1Lcn) < 4)
+        {
+            throw new InvalidDataException(
+                $"Invalid or overlapping Checkpoint target LCNs: CHKP#0=0x{chkp0Lcn:X}, CHKP#1=0x{chkp1Lcn:X}, targetClusters=0x{targetClusters:X}.");
+        }
 
         var chkpTemplate = (byte[])snap.ActiveCheckpoint.RawBytes.Clone();
         // Update the 6 rebuilt Root PageReferences in the Checkpoint template
@@ -2504,16 +2887,18 @@ public sealed class ReFsInPlaceShrinker
         faultInjectionHook?.Invoke("AfterReFsMetadataWrite");
 
         // ------------------------------------------------------------------
-        // STEP 6: Full Read-Back Self-Verification BEFORE updating GPT!
+        // STEP 6: Full Read-Back Self-Verification (including all 3 SUPBs & 13 trees) BEFORE updating GPT!
         // ------------------------------------------------------------------
         var verifyReader = new ReFsVolumeReader(device, partOff, plan.NewPartitionLengthBytes);
-        var postSnap = verifyReader.ReadSnapshot(traverseAllTrees: true);
-        if (postSnap.TotalChecksumsFailed != 0)
+        var postSnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+        if (!postSnap.IsValidAndComplete)
         {
-            var detail = string.Join("; ", postSnap.ChecksumFailures.Take(5).Select(f => $"{f.Context}@0x{f.Lcn:X}"));
-            throw new InvalidDataException($"Post-shrink ReFS self-audit detected {postSnap.TotalChecksumsFailed} checksum mismatch(es): {detail}");
+            var detail = string.Join("; ", postSnap.ChecksumFailures.Take(5).Select(f => $"{f.Context}@0x{f.Lcn:X}")
+                .Concat(postSnap.Trees.SelectMany(t => t.Errors).Take(5)));
+            throw new InvalidDataException(
+                $"Post-shrink ReFS self-audit failed (completeness={postSnap.Completeness}, checksumFailures={postSnap.TotalChecksumsFailed}, ctMatch={postSnap.ContainerTablesMatch}, supbConsistent={postSnap.AllSuperblocksConsistent}): {detail}");
         }
-        if (!postSnap.ContainerTablesMatch || (ulong)postSnap.ContainerTable7.Count != targetContainers)
+        if ((ulong)postSnap.ContainerTable7.Count != targetContainers)
         {
             throw new InvalidDataException(
                 $"Post-shrink Container Table invariant failed: match={postSnap.ContainerTablesMatch}, count={postSnap.ContainerTable7.Count}, expected={targetContainers}.");
@@ -2579,7 +2964,7 @@ public sealed class ReFsInPlaceShrinker
         return (result, provablyFreeBands, partOff, vbr.BytesPerContainer);
     }
 
-    private sealed record ComputedRelocationModel(
+    internal sealed record ComputedRelocationModel(
         IReadOnlyList<ReFsContainerRelocationPlan> Relocations,
         IReadOnlyList<ulong> ReclaimedContainerAllocBands,
         IReadOnlyList<ulong> ReclaimedSmallAllocBands,
@@ -2593,7 +2978,7 @@ public sealed class ReFsInPlaceShrinker
         SortedDictionary<ulong, byte[]> FinalSmallAllocBitmaps,
         ReFsBuiltLeafRow? SmallAllocBootShortRow);
 
-    private static ComputedRelocationModel ComputeRelocationPlan(
+    internal static ComputedRelocationModel ComputeRelocationPlan(
         ReFsVolumeReader reader,
         ReFsVolumeSnapshot snap,
         ReFsVbr vbr,
@@ -2608,14 +2993,24 @@ public sealed class ReFsInPlaceShrinker
         var oldLastBand = oldContainers - 1;
         var ctMap = snap.ContainerTable7.ToDictionary(c => c.ContainerId);
 
-        // 1. Load complete band map from Container Table #7 + Medium Allocator
+        // 1. Load complete band map from Container Table #7 + Medium Allocator (SR-07 & SR-12)
         var oldBands = new MutableBandState[oldContainers];
         foreach (var c in snap.ContainerTable7)
         {
+            if (c.PhysicalStartCluster % cpc != 0 || c.PhysicalLengthClusters != cpc)
+            {
+                blockers.Add($"Container 0x{c.ContainerId:X} has unaligned extent (start=0x{c.PhysicalStartCluster:X}, len=0x{c.PhysicalLengthClusters:X}, cpc={cpc}).");
+                continue;
+            }
             var band = c.PhysicalStartCluster / cpc;
             if (band >= oldContainers)
             {
                 blockers.Add($"Container 0x{c.ContainerId:X} points outside volume (band {band} >= {oldContainers}).");
+                continue;
+            }
+            if (oldBands[band] is not null)
+            {
+                blockers.Add($"Container Table collision: both CID 0x{oldBands[band].ContainerId:X} and CID 0x{c.ContainerId:X} map to physical band {band}.");
                 continue;
             }
             var f14 = BinaryPrimitives.ReadUInt32LittleEndian(c.RawValue.AsSpan(0x14, 4));
@@ -2629,11 +3024,25 @@ public sealed class ReFsInPlaceShrinker
             };
         }
 
-        // Populate MediumAlloc per-band state
+        for (ulong b = 0; b < oldContainers; b++)
+        {
+            if (oldBands[b] is null)
+            {
+                blockers.Add($"Container Table is missing physical band {b}.");
+                if (blockers.Count >= 16) break;
+            }
+        }
+
+        // Populate MediumAlloc per-band state with strict alignment, overlap, and full-coverage checks (SR-12)
         var medPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[1].PageRef, false, vbr, ctMap);
+        var medCovered = new bool[oldContainers];
         foreach (var row in medPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
         {
-            if (row.Key.Length < 16 || row.Value.Length < 24) continue;
+            if (row.Key.Length < 16 || row.Value.Length < 24)
+            {
+                blockers.Add($"Malformed MediumAlloc leaf row (keyLen={row.Key.Length}, valLen={row.Value.Length}).");
+                continue;
+            }
             var startCluster = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
             var lenClusters = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(8, 8));
             var m10 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x10, 2));
@@ -2641,17 +3050,32 @@ public sealed class ReFsInPlaceShrinker
             var m14 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x14, 2));
             var m16 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x16, 2));
 
+            if (lenClusters == 0 || startCluster % cpc != 0 || lenClusters % cpc != 0
+                || startCluster > vbr.TotalClusters || lenClusters > vbr.TotalClusters - startCluster)
+            {
+                blockers.Add($"Unaligned or out-of-range MediumAlloc row [start=0x{startCluster:X}, len=0x{lenClusters:X}] (cpc={cpc}, total=0x{vbr.TotalClusters:X}).");
+                continue;
+            }
+
             if (row.Value.Length >= 24 + 2048 && lenClusters == cpc)
             {
                 var band = startCluster / cpc;
-                if (band < oldContainers && oldBands[band] is not null)
+                if (band < oldContainers)
                 {
-                    oldBands[band].HasBitmap = true;
-                    oldBands[band].BitmapBytes = row.Value.AsSpan(24, 2048).ToArray();
-                    oldBands[band].MedRowType12 = m12;
-                    oldBands[band].MedField14 = m14;
-                    oldBands[band].MedPinned16 = m16;
-                    oldBands[band].ShortRunKind = MediumShortRunKind.None;
+                    if (medCovered[band])
+                    {
+                        blockers.Add($"Overlapping MediumAlloc coverage detected at band {band}.");
+                    }
+                    medCovered[band] = true;
+                    if (oldBands[band] is not null)
+                    {
+                        oldBands[band].HasBitmap = true;
+                        oldBands[band].BitmapBytes = row.Value.AsSpan(24, 2048).ToArray();
+                        oldBands[band].MedRowType12 = m12;
+                        oldBands[band].MedField14 = m14;
+                        oldBands[band].MedPinned16 = m16;
+                        oldBands[band].ShortRunKind = MediumShortRunKind.None;
+                    }
                 }
             }
             else
@@ -2662,21 +3086,35 @@ public sealed class ReFsInPlaceShrinker
                 for (ulong k = 0; k < bandCount; k++)
                 {
                     var b = startBand + k;
-                    if (b < oldContainers && oldBands[b] is not null)
+                    if (b < oldContainers)
                     {
-                        oldBands[b].HasBitmap = false;
-                        oldBands[b].MedRowType12 = m12;
-                        oldBands[b].MedField14 = m14;
-                        oldBands[b].MedPinned16 = m16;
-                        oldBands[b].ShortRunKind = shortKind;
+                        if (medCovered[b])
+                        {
+                            blockers.Add($"Overlapping MediumAlloc coverage detected at band {b}.");
+                        }
+                        medCovered[b] = true;
+                        if (oldBands[b] is not null)
+                        {
+                            oldBands[b].HasBitmap = false;
+                            oldBands[b].MedRowType12 = m12;
+                            oldBands[b].MedField14 = m14;
+                            oldBands[b].MedPinned16 = m16;
+                            oldBands[b].ShortRunKind = shortKind;
+                        }
                     }
                 }
             }
         }
 
-        // Reject any missing or unrecognized MediumAlloc band state before planning or mutating metadata.
+        // Reject any gap or unrecognized MediumAlloc band state before planning or mutating metadata.
         for (ulong b = 0; b < oldContainers; b++)
         {
+            if (!medCovered[b])
+            {
+                blockers.Add($"MediumAlloc is missing coverage for physical band {b}.");
+                if (blockers.Count >= 16) break;
+                continue;
+            }
             var st = oldBands[b];
             if (st is null) continue;
             if (!st.HasBitmap && (st.ShortRunKind == MediumShortRunKind.Unknown || st.ShortRunKind == MediumShortRunKind.None))
@@ -2698,13 +3136,18 @@ public sealed class ReFsInPlaceShrinker
             }
         }
 
-        // Compute effective live ContainerAlloc clusters per band (excluding old Root#1/#2/#11 which will be rebuilt)
+        // SR-06: Track exact per-cluster physical LCNs (all 4 individual clusters per page!) for rebuilt trees
         var oldR11Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[11].PageRef, false, vbr, ctMap);
         var rebuiltCaClusterSet = new HashSet<ulong>();
         foreach (var p in medPages.Concat(caPages).Concat(oldR11Pages))
         {
-            for (ulong c = 0; c < 4; c++) rebuiltCaClusterSet.Add(p.ResolvedPhysicalLcn + c);
+            foreach (var plcn in p.AllResolvedPhysicalLcns)
+            {
+                rebuiltCaClusterSet.Add(plcn);
+            }
         }
+
+        var nonRebuiltVisitedBands = snap.VisitedNonRebuiltSystemBands ?? (IReadOnlySet<ulong>)new HashSet<ulong>();
 
         var caLiveNonRebuiltBands = new HashSet<ulong>();
         var caEmptyBands = new List<ulong>();
@@ -2712,16 +3155,19 @@ public sealed class ReFsInPlaceShrinker
         {
             var bandStart = kv.Key;
             var band = bandStart / cpc;
-            var hasOtherLive = false;
-            var bm = kv.Value;
-            for (var bit = 0; bit < (int)cpc; bit++)
+            var hasOtherLive = nonRebuiltVisitedBands.Contains(band);
+            if (!hasOtherLive)
             {
-                if ((bm[bit >> 3] & (1 << (bit & 7))) != 0)
+                var bm = kv.Value;
+                for (var bit = 0; bit < (int)cpc; bit++)
                 {
-                    if (!rebuiltCaClusterSet.Contains(bandStart + (ulong)bit))
+                    if ((bm[bit >> 3] & (1 << (bit & 7))) != 0)
                     {
-                        hasOtherLive = true;
-                        break;
+                        if (!rebuiltCaClusterSet.Contains(bandStart + (ulong)bit))
+                        {
+                            hasOtherLive = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2736,7 +3182,10 @@ public sealed class ReFsInPlaceShrinker
         var rebuiltSaClusterSet = new HashSet<ulong>();
         foreach (var p in ct7Pages.Concat(ct8Pages).Concat(saPages))
         {
-            for (ulong c = 0; c < 4; c++) rebuiltSaClusterSet.Add(p.ResolvedPhysicalLcn + c);
+            foreach (var plcn in p.AllResolvedPhysicalLcns)
+            {
+                rebuiltSaClusterSet.Add(plcn);
+            }
         }
 
         var saBitmaps = new SortedDictionary<ulong, byte[]>();
@@ -2771,21 +3220,49 @@ public sealed class ReFsInPlaceShrinker
         {
             var bandStart = kv.Key;
             var band = bandStart / cpc;
-            var hasOtherLive = false;
-            var bm = kv.Value;
-            for (var bit = 0; bit < (int)cpc; bit++)
+            var hasOtherLive = nonRebuiltVisitedBands.Contains(band);
+            if (!hasOtherLive)
             {
-                if ((bm[bit >> 3] & (1 << (bit & 7))) != 0)
+                var bm = kv.Value;
+                for (var bit = 0; bit < (int)cpc; bit++)
                 {
-                    if (!rebuiltSaClusterSet.Contains(bandStart + (ulong)bit))
+                    if ((bm[bit >> 3] & (1 << (bit & 7))) != 0)
                     {
-                        hasOtherLive = true;
-                        break;
+                        if (!rebuiltSaClusterSet.Contains(bandStart + (ulong)bit))
+                        {
+                            hasOtherLive = true;
+                            break;
+                        }
                     }
                 }
             }
             if (hasOtherLive) saPinnedNonRebuiltBands.Add(band);
             else saEmptyOrRebuiltOnlyBands.Add(band);
+        }
+
+        // SR-07: Cross-validate Container Table f14=0x2000 (Free) against MediumAlloc, sub-allocators,
+        // and the full 13-tree reachability graph BEFORE choosing any destination, discard, or unmap band!
+        for (ulong b = 0; b < oldContainers; b++)
+        {
+            var st = oldBands[b];
+            if (st is null) continue;
+            if (st.Flags14 == FlagFreeContainer)
+            {
+                var medNonEmpty = st.AllocatedClusters != 0
+                    || (!st.HasBitmap && st.ShortRunKind is not (MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree));
+                if (medNonEmpty)
+                {
+                    blockers.Add($"Logical contradiction at band {b}: Container Table marks f14=0x2000 (Free) but MediumAlloc reports AllocatedClusters={st.AllocatedClusters}, ShortRunKind={st.ShortRunKind}.");
+                }
+                if (nonRebuiltVisitedBands.Contains(b))
+                {
+                    blockers.Add($"Logical contradiction at band {b}: Container Table marks f14=0x2000 (Free) but live non-rebuilt system tree/SUPB/CHKP references reside in this band.");
+                }
+                if (caLiveNonRebuiltBands.Contains(b) || saPinnedNonRebuiltBands.Contains(b))
+                {
+                    blockers.Add($"Logical contradiction at band {b}: Container Table marks f14=0x2000 (Free) but sub-allocator has live non-rebuilt pages.");
+                }
+            }
         }
 
         // 3. Determine which empty ContainerAlloc & SmallAlloc pool bands to KEEP vs RECLAIM
@@ -2838,30 +3315,35 @@ public sealed class ReFsInPlaceShrinker
 
         var reclaimedSet = new HashSet<ulong>(reclaimedCaBands.Concat(reclaimedSaBands));
 
-        // 4. Identify CHKP#0 and CHKP#1 bands
-        var origChkp0Lcn = snap.PrimarySuperblock.CheckpointLcns[0];
-        var origChkp1Lcn = snap.PrimarySuperblock.CheckpointLcns[1];
+        // 4. Identify CHKP#0 and CHKP#1 bands and validate distinctness (SR-05)
+        var origChkp0Lcn = snap.PrimarySuperblock.CheckpointLcns.Count > 0 ? snap.PrimarySuperblock.CheckpointLcns[0] : 0UL;
+        var origChkp1Lcn = snap.PrimarySuperblock.CheckpointLcns.Count > 1 ? snap.PrimarySuperblock.CheckpointLcns[1] : 0UL;
+        if (origChkp0Lcn == 0 || origChkp1Lcn == 0 || origChkp0Lcn == origChkp1Lcn)
+        {
+            blockers.Add($"Invalid or aliased Checkpoint LCNs in Primary SUPB: CHKP#0=0x{origChkp0Lcn:X}, CHKP#1=0x{origChkp1Lcn:X}.");
+        }
         var origChkp0Band = origChkp0Lcn / cpc;
         var origChkp1Band = origChkp1Lcn / cpc;
         var chkp0NeedsReloc = origChkp0Band >= newLastBand;
         var chkp1NeedsReloc = origChkp1Band >= newLastBand;
 
-        // A FlagPartialData (0x0000) container whose MediumAlloc bitmap has 0 allocated clusters is a
-        // recently emptied data container awaiting refs.sys background scrubbing; when cleanly dismounted
-        // offline it holds zero live data and can safely be reclaimed as a free slot or trimmed at the tail.
-        static bool IsEmptyDataContainer(MutableBandState st) =>
-            st.Flags14 == FlagFreeContainer
-            || (st.Flags14 == FlagPartialData && st.HasBitmap && st.AllocatedClusters == 0);
+        // SR-07: Triple-agreement empty container check:
+        // CT (f14=0x2000 or 0-alloc f14=0x0000) + MediumAlloc (0 allocated clusters) + 13-tree reachability graph (0 non-rebuilt refs)
+        bool IsProvenEmptyContainer(MutableBandState st) =>
+            !nonRebuiltVisitedBands.Contains(st.Band)
+            && !caLiveNonRebuiltBands.Contains(st.Band)
+            && !saPinnedNonRebuiltBands.Contains(st.Band)
+            && st.AllocatedClusters == 0
+            && ((st.Flags14 == FlagFreeContainer && (st.HasBitmap || st.ShortRunKind == MediumShortRunKind.AllFree))
+                || (st.Flags14 == FlagPartialData && st.HasBitmap));
 
         // 5. Build compactly-ordered low free destination bands in [1 .. newLastBand - 1]
-        //    Consumes short free runs first and packs any partial remainder contiguously at the front
-        //    of the earliest remaining free run to maximize contiguous free bands (and 32 MiB boundary BAT unmaps).
         var rawFreeLowBands = new List<ulong>();
         for (ulong b = 1; b < newLastBand; b++)
         {
             var st = oldBands[b];
             if (st is null) continue;
-            if (IsEmptyDataContainer(st) || reclaimedSet.Contains(b))
+            if (IsProvenEmptyContainer(st) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b)))
             {
                 rawFreeLowBands.Add(b);
             }
@@ -2871,14 +3353,24 @@ public sealed class ReFsInPlaceShrinker
         var hasLowCaPool = retainedCaBands.Any(b => b < newLastBand);
         var hasLowSaPool = retainedSaBands.Any(b => b < newLastBand);
         var willRelocateHighCaPool = false;
+        var chkp0InOldLast = origChkp0Band == oldLastBand;
+        var chkp1InOldLast = origChkp1Band == oldLastBand;
+        if (chkp0InOldLast) neededRelocSlots++;
+        if (chkp1InOldLast) neededRelocSlots++;
+
         for (ulong b = newLastBand; b < oldContainers; b++)
         {
             if (b == oldLastBand) continue;
             var src = oldBands[b];
             if (src is null) continue;
-            if (IsEmptyDataContainer(src) || reclaimedSet.Contains(b)) continue;
+            if (IsProvenEmptyContainer(src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
             if (b != origChkp0Band && b != origChkp1Band && saPinnedNonRebuiltBands.Contains(b)) continue;
             neededRelocSlots++;
+            if (b == origChkp0Band && b == origChkp1Band)
+            {
+                // Both checkpoints co-located in the same high band: prefer a second free band for fault-domain isolation when dedicated
+                neededRelocSlots++;
+            }
             if (src.Flags14 == FlagContainerAllocPool)
             {
                 willRelocateHighCaPool = true;
@@ -2891,14 +3383,14 @@ public sealed class ReFsInPlaceShrinker
 
         // 6. Initialize finalBands[0 .. targetContainers - 1] starting with low bands that stay in place
         var finalBands = new MutableBandState[targetContainers];
-        finalBands[0] = CloneBandState(oldBands[0]); // Band 0 fixed
+        finalBands[0] = oldBands[0] is not null ? CloneBandState(oldBands[0]) : MakeFreeBandState(0, 0, [], []); // Band 0 fixed
 
         for (ulong b = 1; b < newLastBand; b++)
         {
             var st = oldBands[b];
-            if (reclaimedSet.Contains(b) || (st.Flags14 == FlagPartialData && st.HasBitmap && st.AllocatedClusters == 0))
+            if (st is null) continue;
+            if (reclaimedSet.Contains(b) || (st.Flags14 == FlagPartialData && st.HasBitmap && st.AllocatedClusters == 0 && !nonRebuiltVisitedBands.Contains(b)))
             {
-                // Convert reclaimed low pool band or zero-allocated emptied data band into a clean free data container
                 finalBands[b] = MakeFreeBandState(b, st.ContainerId, st.RawContainerKey, st.RawContainerValue);
             }
             else
@@ -2909,10 +3401,33 @@ public sealed class ReFsInPlaceShrinker
 
         // Reserve newLastBand for the tail Backup SUPB/VBR container (reusing oldLastBand's CID!)
         var oldLastState = oldBands[oldLastBand];
-        finalBands[newLastBand] = MakeTailSystemBandState(newLastBand, oldLastState.ContainerId, oldLastState.RawContainerKey, oldLastState.RawContainerValue, cpc);
+        if (oldLastState is not null)
+        {
+            // SR-05: If oldLastBand contains any active clusters beyond the 4 tail SUPB/VBR clusters (excluding CHKP handled below),
+            // refuse to blindly discard co-resident data!
+            if (oldLastState.HasBitmap && oldLastState.BitmapBytes is not null)
+            {
+                var nonTailBits = 0;
+                var chkp0OffInLast = chkp0InOldLast ? (int)(origChkp0Lcn % cpc) : -1;
+                var chkp1OffInLast = chkp1InOldLast ? (int)(origChkp1Lcn % cpc) : -1;
+                for (var bit = 0; bit < (int)cpc - 4; bit++)
+                {
+                    if ((oldLastState.BitmapBytes[bit >> 3] & (1 << (bit & 7))) != 0)
+                    {
+                        var inChkp0 = chkp0OffInLast >= 0 && bit >= chkp0OffInLast && bit < chkp0OffInLast + 4;
+                        var inChkp1 = chkp1OffInLast >= 0 && bit >= chkp1OffInLast && bit < chkp1OffInLast + 4;
+                        if (!inChkp0 && !inChkp1) nonTailBits++;
+                    }
+                }
+                if (nonTailBits > 0)
+                {
+                    blockers.Add($"Old tail band {oldLastBand} contains {nonTailBits} active non-SUPB/non-CHKP cluster(s); cannot safely collapse to Backup SUPB/VBR-only tail band.");
+                }
+            }
+            finalBands[newLastBand] = MakeTailSystemBandState(newLastBand, oldLastState.ContainerId, oldLastState.RawContainerKey, oldLastState.RawContainerValue, cpc);
+        }
 
         // 7. Collect every band at >= newLastBand that MUST be relocated into freeLowBands
-        //    (excluding oldLastBand which already moved to newLastBand, free/emptied data containers, and reclaimed empty pool bands)
         var relocations = new List<ReFsContainerRelocationPlan>();
         var finalCaBitmaps = new SortedDictionary<ulong, byte[]>();
         foreach (var b in retainedCaBands)
@@ -2935,28 +3450,149 @@ public sealed class ReFsInPlaceShrinker
         ulong finalChkp1Lcn = origChkp1Lcn;
         ulong totalRelocBytes = 0;
 
+        // SR-05: Explicitly relocate CHKP#0 / CHKP#1 if either resided inside oldLastBand!
+        if (chkp0InOldLast || chkp1InOldLast)
+        {
+            if (chkp0InOldLast)
+            {
+                if (freeLowBands.Count == 0)
+                {
+                    blockers.Add($"Insufficient low free bands below {newLastBand} to relocate CHKP#0 from old tail band {oldLastBand}.");
+                }
+                else
+                {
+                    var dstBand = freeLowBands.Dequeue();
+                    var prevDst = finalBands[dstBand];
+                    finalChkp0Lcn = dstBand * cpc + 0x20;
+                    finalBands[dstBand] = MakeCheckpointBandState(dstBand, prevDst.ContainerId, prevDst.RawContainerKey, prevDst.RawContainerValue, 0x20);
+                }
+            }
+            if (chkp1InOldLast)
+            {
+                if (freeLowBands.Count == 0)
+                {
+                    blockers.Add($"Insufficient low free bands below {newLastBand} to relocate CHKP#1 from old tail band {oldLastBand}.");
+                }
+                else
+                {
+                    var dstBand = freeLowBands.Dequeue();
+                    var prevDst = finalBands[dstBand];
+                    finalChkp1Lcn = dstBand * cpc + 0x20;
+                    finalBands[dstBand] = MakeCheckpointBandState(dstBand, prevDst.ContainerId, prevDst.RawContainerKey, prevDst.RawContainerValue, 0x20);
+                }
+            }
+        }
+
         for (ulong b = newLastBand; b < oldContainers; b++)
         {
-            if (b == oldLastBand) continue; // Handled as newLastBand
+            if (b == oldLastBand) continue; // Handled above as newLastBand + oldLastBand CHKP relocation
             var src = oldBands[b];
             if (src is null) continue;
-            if (IsEmptyDataContainer(src) || reclaimedSet.Contains(b)) continue;
+            if (IsProvenEmptyContainer(src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
 
-            // Handle high CHKP#0 / CHKP#1 container specially (only needs 4 clusters for the CHKP page)
-            if (b == origChkp0Band || b == origChkp1Band)
+            // SR-05: Checkpoint band relocation with strict non-aliasing and co-resident data preservation!
+            var hasChkp0 = b == origChkp0Band;
+            var hasChkp1 = b == origChkp1Band;
+            if (hasChkp0 || hasChkp1)
             {
+                var off0 = hasChkp0 ? (int)(origChkp0Lcn % cpc) : -1;
+                var off1 = hasChkp1 ? (int)(origChkp1Lcn % cpc) : -1;
+
+                // Determine whether this band has ANY active clusters outside the CHKP page(s)
+                var hasCoResidentData = !src.HasBitmap || src.BitmapBytes is null || src.Flags14 != FlagSystemFixed;
+                if (!hasCoResidentData && src.BitmapBytes is not null)
+                {
+                    var chkpClusters = (hasChkp0 ? 4UL : 0UL) + (hasChkp1 ? 4UL : 0UL);
+                    if (src.AllocatedClusters > chkpClusters)
+                    {
+                        hasCoResidentData = true;
+                    }
+                    else
+                    {
+                        for (var bit = 0; bit < (int)cpc; bit++)
+                        {
+                            if ((src.BitmapBytes[bit >> 3] & (1 << (bit & 7))) != 0)
+                            {
+                                var in0 = off0 >= 0 && bit >= off0 && bit < off0 + 4;
+                                var in1 = off1 >= 0 && bit >= off1 && bit < off1 + 4;
+                                if (!in0 && !in1)
+                                {
+                                    hasCoResidentData = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (freeLowBands.Count == 0)
                 {
                     blockers.Add($"Insufficient low free bands below {newLastBand} to relocate Checkpoint band {b}.");
                     break;
                 }
-                var dstBand = freeLowBands.Dequeue();
-                var newChkpLcn = dstBand * cpc + 0x20;
-                if (b == origChkp0Band) finalChkp0Lcn = newChkpLcn;
-                if (b == origChkp1Band) finalChkp1Lcn = newChkpLcn;
 
-                finalBands[dstBand] = MakeCheckpointBandState(dstBand, src.ContainerId, src.RawContainerKey, src.RawContainerValue, 0x20);
-                relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand, 4));
+                if (hasCoResidentData)
+                {
+                    // Preserve the ENTIRE band (bitmap, CID, flags, and all non-CHKP co-resident active clusters)!
+                    // Because origChkp0Lcn != origChkp1Lcn, preserving their in-band offsets keeps them strictly disjoint!
+                    var dstBand = freeLowBands.Dequeue();
+                    var moved = CloneBandState(src);
+                    moved.Band = dstBand;
+                    finalBands[dstBand] = moved;
+                    if (hasChkp0) finalChkp0Lcn = dstBand * cpc + (ulong)off0;
+                    if (hasChkp1) finalChkp1Lcn = dstBand * cpc + (ulong)off1;
+                    totalRelocBytes += cpc * ClusterSize4K;
+                    relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand, src.AllocatedClusters));
+                }
+                else if (hasChkp0 && hasChkp1)
+                {
+                    // Both CHKP#0 and CHKP#1 live in a dedicated CHKP-only band: allocate TWO strictly disjoint locations!
+                    var dstBand0 = freeLowBands.Dequeue();
+                    if (freeLowBands.Count > 0)
+                    {
+                        var dstBand1 = freeLowBands.Dequeue();
+                        var prevDst1 = finalBands[dstBand1];
+                        finalChkp0Lcn = dstBand0 * cpc + 0x20;
+                        finalChkp1Lcn = dstBand1 * cpc + 0x20;
+                        finalBands[dstBand0] = MakeCheckpointBandState(dstBand0, src.ContainerId, src.RawContainerKey, src.RawContainerValue, 0x20);
+                        finalBands[dstBand1] = MakeCheckpointBandState(dstBand1, prevDst1.ContainerId, prevDst1.RawContainerKey, prevDst1.RawContainerValue, 0x20);
+                        relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand0, 4));
+                    }
+                    else
+                    {
+                        // Single remaining low band: place CHKP#0 at +0x20 and CHKP#1 at strictly non-overlapping +0x40
+                        finalChkp0Lcn = dstBand0 * cpc + 0x20;
+                        finalChkp1Lcn = dstBand0 * cpc + 0x40;
+                        var bm = new byte[2048];
+                        SetBits(bm, 0x20, 4);
+                        SetBits(bm, 0x40, 4);
+                        finalBands[dstBand0] = new MutableBandState
+                        {
+                            Band = dstBand0,
+                            ContainerId = src.ContainerId,
+                            Flags14 = FlagSystemFixed,
+                            RawContainerKey = (byte[])src.RawContainerKey.Clone(),
+                            RawContainerValue = (byte[])src.RawContainerValue.Clone(),
+                            HasBitmap = true,
+                            BitmapBytes = bm,
+                            MedRowType12 = 1,
+                            MedField14 = 0x0218,
+                            MedPinned16 = 8
+                        };
+                        relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand0, 8));
+                    }
+                }
+                else
+                {
+                    // Single dedicated CHKP-only band (verified zero co-resident data above)
+                    var dstBand = freeLowBands.Dequeue();
+                    var newChkpLcn = dstBand * cpc + 0x20;
+                    if (hasChkp0) finalChkp0Lcn = newChkpLcn;
+                    if (hasChkp1) finalChkp1Lcn = newChkpLcn;
+
+                    finalBands[dstBand] = MakeCheckpointBandState(dstBand, src.ContainerId, src.RawContainerKey, src.RawContainerValue, 0x20);
+                    relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand, 4));
+                }
                 continue;
             }
 
@@ -2974,9 +3610,9 @@ public sealed class ReFsInPlaceShrinker
             }
 
             var dst = freeLowBands.Dequeue();
-            var moved = CloneBandState(src);
-            moved.Band = dst;
-            finalBands[dst] = moved;
+            var movedOther = CloneBandState(src);
+            movedOther.Band = dst;
+            finalBands[dst] = movedOther;
 
             if (src.Flags14 == FlagContainerAllocPool && caBitmaps.TryGetValue(b * cpc, out var caBm))
             {
@@ -2989,6 +3625,18 @@ public sealed class ReFsInPlaceShrinker
                 totalRelocBytes += cpc * ClusterSize4K;
             }
             relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dst, allocCl));
+        }
+
+        // SR-05 final sanity validation on planned CHKP#0 & CHKP#1 locations
+        if (blockers.Count == 0)
+        {
+            var targetClustersPlanned = targetContainers * cpc;
+            if (finalChkp0Lcn == 0 || finalChkp1Lcn == 0
+                || finalChkp0Lcn + 4 > targetClustersPlanned || finalChkp1Lcn + 4 > targetClustersPlanned
+                || Math.Abs((long)finalChkp0Lcn - (long)finalChkp1Lcn) < 4)
+            {
+                blockers.Add($"Planned Checkpoint LCNs are invalid or overlapping: CHKP#0=0x{finalChkp0Lcn:X}, CHKP#1=0x{finalChkp1Lcn:X}, targetClusters=0x{targetClustersPlanned:X}.");
+            }
         }
 
         // Ensure we have at least 1 ContainerAlloc band and 1 SmallAlloc band in finalBands (< newLastBand)
@@ -3220,7 +3868,7 @@ public sealed class ReFsInPlaceShrinker
         return rows;
     }
 
-    private static byte[] BuildMediumAllocatorRootDescriptor(
+    internal static byte[] BuildMediumAllocatorRootDescriptor(
         byte[] origTemplate,
         ulong newTotalClusters,
         ulong newTotalFreeClusters,
@@ -3239,12 +3887,29 @@ public sealed class ReFsInPlaceShrinker
             BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x50, 8), scaled);
         }
 
-        // Write clean 2-entry Allocation Region Table matching native Windows 11 Build 26300 format:
-        // Entry 0 (0x60..0x71): [0, 0x8000, 0x0029]
-        // Entry 1 (0x72..0x83): [0x8000, newTotalClusters - 0x8000, 0x0129]
+        // SR-12: Verify existing Allocation Region Table shape before updating and preserve trailing bytes beyond 0x84!
         if (desc.Length >= 0x84)
         {
-            desc.AsSpan(0x60).Clear();
+            var origStart0 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x60, 8));
+            var origLen0 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x68, 8));
+            var origType0 = BinaryPrimitives.ReadUInt16LittleEndian(origTemplate.AsSpan(0x70, 2));
+            var origStart1 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x72, 8));
+            var origLen1 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x7A, 8));
+            var origType1 = BinaryPrimitives.ReadUInt16LittleEndian(origTemplate.AsSpan(0x82, 2));
+
+            var isEmptyTemplate = origLen0 == 0 && origType0 == 0 && origLen1 == 0 && origType1 == 0;
+            var isKnownTwoEntryLayout = origStart0 == 0 && origType0 == 0x0029
+                && (origLen1 == 0 || (origStart1 == origLen0 && origType1 == 0x0129));
+
+            if (!isEmptyTemplate && !isKnownTwoEntryLayout)
+            {
+                throw new InvalidDataException(
+                    $"Unrecognized MediumAlloc Root Descriptor Allocation Region Table at +0x60 " +
+                    $"(E0=[0x{origStart0:X}, len=0x{origLen0:X}, type=0x{origType0:X4}], E1=[0x{origStart1:X}, len=0x{origLen1:X}, type=0x{origType1:X4}]); refusing to overwrite unknown region layout.");
+            }
+
+            // Update ONLY the verified 36-byte Allocation Region Table [0x60..0x83], preserving any trailing bytes at >= 0x84 verbatim!
+            desc.AsSpan(0x60, 0x24).Clear();
             var region0Len = Math.Min(0x8000UL, newTotalClusters);
             BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x60, 8), 0UL);
             BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x68, 8), region0Len);

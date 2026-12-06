@@ -434,7 +434,7 @@ public sealed class WorkerIpcHandler
                             notes.AddRange(cleanup.Notes);
                         }
 
-                        foreach (var u in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback))
+                        foreach (var u in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
                         {
                             if (protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath)))
                             {
@@ -448,7 +448,7 @@ public sealed class WorkerIpcHandler
                             }
                         }
 
-                        foreach (var cp in refreshed.ResumeCheckpointsOrEmpty.Where(c => !c.CanResume && !c.CanRollback))
+                        foreach (var cp in refreshed.ResumeCheckpointsOrEmpty.Where(c => !c.CanResume && !c.CanRollback && !c.NeedsManualReview))
                         {
                             if (_recoveryService.CleanupResumeCheckpoint(cp.CheckpointPath))
                             {

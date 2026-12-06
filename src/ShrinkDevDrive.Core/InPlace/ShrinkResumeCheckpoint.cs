@@ -9,7 +9,8 @@ public enum ShrinkResumePhase
 {
     Stage1RelocatingContainers,
     Stage1CommittingMetadata,
-    Stage2CompactingHost
+    Stage2CompactingHost,
+    Stage2TruncatingTail
 }
 
 public sealed record ShrinkResumeMountMetadata(
@@ -135,10 +136,27 @@ public sealed record ShrinkResumeCheckpoint(
     ulong LowRegionHostBytesReclaimed = 0,
     ulong Stage1UndoJournalPeakBytes = 0,
     int PostShrinkChecksumsVerified = 0,
-    bool MountVerificationPassed = false)
+    bool MountVerificationPassed = false,
+    Guid TransactionId = default,
+    ulong TargetVolumeSerial = 0,
+    ulong TargetFileIdLow = 0,
+    ulong TargetFileIdHigh = 0,
+    string? IsolatedWorkingVhdxPath = null,
+    int Stage2CommittedBatchNumber = 0,
+    ulong ExpectedTruncatedHostFileLength = 0,
+    string? PendingCleanupJournalPath = null)
 {
     public const int CurrentVersion = 1;
     public const string DefaultFileExtension = ".shrink-resume.json";
+
+    [JsonIgnore]
+    public FileIdentityInfo TargetFileIdentity => new(TargetVolumeSerial, TargetFileIdLow, TargetFileIdHigh);
+
+    [JsonIgnore]
+    public string EffectiveVhdxPath =>
+        !string.IsNullOrWhiteSpace(IsolatedWorkingVhdxPath) && File.Exists(IsolatedWorkingVhdxPath)
+            ? Path.GetFullPath(IsolatedWorkingVhdxPath)
+            : Path.GetFullPath(VhdxPath);
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -148,26 +166,8 @@ public sealed record ShrinkResumeCheckpoint(
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
 
-    public static string GetDefaultPath(string vhdxPath, string? stagingDirectory = null)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
-        var fullVhdx = Path.GetFullPath(vhdxPath);
-        var targetDir = Path.GetDirectoryName(fullVhdx)!;
-
-        if (!string.IsNullOrWhiteSpace(stagingDirectory))
-        {
-            var fullStaging = Path.GetFullPath(stagingDirectory);
-            if (!string.Equals(
-                fullStaging.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                StringComparison.OrdinalIgnoreCase))
-            {
-                return Path.Combine(fullStaging, Path.GetFileName(fullVhdx) + DefaultFileExtension);
-            }
-        }
-
-        return fullVhdx + DefaultFileExtension;
-    }
+    public static string GetDefaultPath(string vhdxPath, string? stagingDirectory = null) =>
+        FileIdentityHelper.GetDisambiguatedSidecarPath(vhdxPath, DefaultFileExtension, stagingDirectory);
 
     public static string? TryFindForVhdx(string vhdxOrCheckpointPath, string? stagingDirectory = null)
     {
@@ -184,10 +184,17 @@ public sealed record ShrinkResumeCheckpoint(
 
         if (!string.IsNullOrWhiteSpace(stagingDirectory))
         {
-            var staged = GetDefaultPath(full, stagingDirectory);
-            if (File.Exists(staged))
+            var disambiguated = GetDefaultPath(full, stagingDirectory);
+            if (File.Exists(disambiguated))
             {
-                return staged;
+                return disambiguated;
+            }
+
+            // Backward compatibility with legacy non-hashed staging checkpoint names
+            var legacyStaged = Path.Combine(Path.GetFullPath(stagingDirectory), Path.GetFileName(full) + DefaultFileExtension);
+            if (File.Exists(legacyStaged))
+            {
+                return legacyStaged;
             }
         }
 
@@ -265,6 +272,10 @@ public sealed record ShrinkResumeCheckpoint(
         var diffs = new List<string>();
         var h = vhdx.ActiveHeader;
 
+        if (TargetFileIdentity.IsValid && vhdx.FileIdentity.IsValid && !TargetFileIdentity.Matches(vhdx.FileIdentity))
+        {
+            diffs.Add($"FileIdentity expected ({TargetFileIdentity}) but found ({vhdx.FileIdentity})");
+        }
         if (h.SequenceNumber != ExpectedSequenceNumber)
         {
             diffs.Add($"SequenceNumber expected {ExpectedSequenceNumber} but found {h.SequenceNumber}");
@@ -277,9 +288,18 @@ public sealed record ShrinkResumeCheckpoint(
         {
             diffs.Add($"DataWriteGuid expected {ExpectedDataWriteGuid} but found {h.DataWriteGuid}");
         }
-        if (vhdx.HostFileSizeBytes != ExpectedHostFileLength)
+
+        var lengthMatches = vhdx.HostFileSizeBytes == ExpectedHostFileLength
+            || (Phase == ShrinkResumePhase.Stage2TruncatingTail
+                && ExpectedTruncatedHostFileLength > 0
+                && vhdx.HostFileSizeBytes == ExpectedTruncatedHostFileLength);
+        if (!lengthMatches)
         {
-            diffs.Add($"HostFileLength expected {ExpectedHostFileLength:N0} B but found {vhdx.HostFileSizeBytes:N0} B");
+            diffs.Add($"HostFileLength expected {ExpectedHostFileLength:N0} B" +
+                (Phase == ShrinkResumePhase.Stage2TruncatingTail && ExpectedTruncatedHostFileLength > 0
+                    ? $" (or truncated {ExpectedTruncatedHostFileLength:N0} B)"
+                    : string.Empty) +
+                $" but found {vhdx.HostFileSizeBytes:N0} B");
         }
 
         if (diffs.Count == 0)

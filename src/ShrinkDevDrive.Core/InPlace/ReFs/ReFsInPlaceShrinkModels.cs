@@ -62,7 +62,8 @@ public sealed record ReFsInPlaceShrinkOptions(
     CancellationToken PauseToken = default,
     int Stage1CheckpointIntervalContainers = 0,
     int Stage2CompactionBatchSizeBlocks = 32,
-    ShrinkResumeMountMetadata? MountMetadata = null);
+    ShrinkResumeMountMetadata? MountMetadata = null,
+    bool UsePersistentStage1Isolation = true);
 
 public sealed record ReFsInPlaceResumeOptions(
     string CheckpointPath,
@@ -113,7 +114,8 @@ public sealed record ReFsInPlaceShrinkPlan(
     ulong EstimatedLowRegionHostBytesReclaimed = 0,
     ulong EstimatedHighRegionHostBytesReclaimed = 0,
     ulong EstimatedStage2HostBlocksToMove = 0,
-    ulong EstimatedStage2HostMoveBytes = 0);
+    ulong EstimatedStage2HostMoveBytes = 0,
+    ulong EstimatedRequiredTargetHostBytes = 0);
 
 public sealed record ReFsInPlaceShrinkResult(
     bool Succeeded,

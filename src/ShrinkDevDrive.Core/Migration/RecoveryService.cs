@@ -25,7 +25,11 @@ public sealed record DiscoveredUndoJournal(
     bool TargetExists,
     bool TargetIsAttached,
     bool NeedsRollback,
-    string RecommendedAction);
+    string RecommendedAction,
+    bool NeedsManualReview = false,
+    UndoJournalIntegrityStatus IntegrityStatus = UndoJournalIntegrityStatus.Valid,
+    long LastValidOffset = 0,
+    UndoJournalKind JournalKind = UndoJournalKind.Stage1Undo);
 
 public sealed record DiscoveredResumeCheckpoint(
     string CheckpointPath,
@@ -52,7 +56,9 @@ public sealed record DiscoveredResumeCheckpoint(
     DateTimeOffset CreatedUtc,
     DateTimeOffset UpdatedUtc,
     string DiagnosticMessage,
-    string RecommendedAction);
+    string RecommendedAction,
+    bool NeedsManualReview = false,
+    string? IsolatedWorkingVhdxPath = null);
 
 public sealed record OrphanStagingFile(
     string Path,
@@ -153,6 +159,7 @@ public sealed class RecoveryService : IRecoveryService
             singleCheckpointFilter = full;
         }
         else if ((full.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
+                  || full.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase)
                   || full.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase))
                  && File.Exists(full))
         {
@@ -163,6 +170,7 @@ public sealed class RecoveryService : IRecoveryService
                  || File.Exists(full + ".shrink-journal.json")
                  || File.Exists(full + ShrinkResumeCheckpoint.DefaultFileExtension)
                  || File.Exists(full + UndoJournal.DefaultFileExtension)
+                 || File.Exists(full + UndoJournal.CompactUndoExtension)
                  || File.Exists(full + ".shrink-undo.journal"))
         {
             scanDir = Path.GetDirectoryName(full)!;
@@ -178,10 +186,15 @@ public sealed class RecoveryService : IRecoveryService
                 singleCheckpointFilter = directCheckpoint;
             }
             var directUndo = full + UndoJournal.DefaultFileExtension;
+            var directCompactUndo = full + UndoJournal.CompactUndoExtension;
             var legacyUndo = full + ".shrink-undo.journal";
             if (File.Exists(directUndo))
             {
                 singleUndoFilter = directUndo;
+            }
+            else if (File.Exists(directCompactUndo))
+            {
+                singleUndoFilter = directCompactUndo;
             }
             else if (File.Exists(legacyUndo))
             {
@@ -249,7 +262,7 @@ public sealed class RecoveryService : IRecoveryService
                 RecommendedAction: recommended));
         }
 
-        // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal)
+        // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal) AND orphaned Stage 2 mini-WALs (*.shrink-compact-undo)
         IEnumerable<string> undoCandidates;
         if (singleUndoFilter is not null)
         {
@@ -261,15 +274,13 @@ public sealed class RecoveryService : IRecoveryService
         }
         else if (vhdxBasePrefix is not null)
         {
-            undoCandidates = Directory.EnumerateFiles(scanDir, $"{vhdxBasePrefix}*.shrink-undo*", searchOption)
-                .Where(p => p.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
-                            || p.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase));
+            undoCandidates = Directory.EnumerateFiles(scanDir, $"{vhdxBasePrefix}*.shrink-*undo*", searchOption)
+                .Where(IsUndoJournalFileName);
         }
         else
         {
-            undoCandidates = Directory.EnumerateFiles(scanDir, "*.shrink-undo*", searchOption)
-                .Where(p => p.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
-                            || p.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase));
+            undoCandidates = Directory.EnumerateFiles(scanDir, "*.shrink-*undo*", searchOption)
+                .Where(IsUndoJournalFileName);
         }
 
         foreach (var uPath in undoCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -277,16 +288,41 @@ public sealed class RecoveryService : IRecoveryService
             var info = UndoJournal.Inspect(uPath);
             var targetExists = !string.IsNullOrWhiteSpace(info.TargetVhdxPath) && File.Exists(info.TargetVhdxPath);
             var targetAttached = targetExists && !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(info.TargetVhdxPath!));
-            var needsRollback = info.IsHeaderValid && targetExists && info.ValidEntryCount > 0;
+
+            var identityMatches = true;
+            if (targetExists && info.TargetFileIdentity.IsValid)
+            {
+                var liveId = FileIdentityHelper.TryGetFromPath(info.TargetVhdxPath!);
+                if (liveId.IsValid && !info.TargetFileIdentity.Matches(liveId))
+                {
+                    identityMatches = false;
+                }
+            }
+
+            var isOrphanCompactMiniWal = info.JournalKind == UndoJournalKind.Stage2MiniBatUndo
+                || uPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase);
+
+            // SR-22 & SR-02: Corrupted, truncated, identity-mismatched, missing-target, or orphaned mini-WAL
+            // journals MUST be flagged NeedsManualReview=true and NEVER auto-deleted!
+            var isCorruptOrIncomplete = !info.IsHeaderValid || !info.IsComplete || info.IntegrityStatus != UndoJournalIntegrityStatus.Valid;
+            var needsManualReview = isCorruptOrIncomplete || !targetExists || !identityMatches || isOrphanCompactMiniWal;
+            var needsRollback = !needsManualReview && info.ValidEntryCount > 0;
+
             var advice = !info.IsHeaderValid
-                ? "Corrupted or empty undo journal header; safe to clean up after verifying target VHDX."
-                : !targetExists
-                    ? "Target VHDX file not found at recorded path; verify path before cleaning up undo journal."
-                    : info.ValidEntryCount == 0
-                        ? "Undo journal has zero recorded writes (aborted before mutating VHDX); safe to delete."
-                        : targetAttached
-                            ? "Incomplete in-place shrink detected; detach target VHDX and roll back undo journal to restore byte-identical original."
-                            : "Incomplete in-place shrink detected; roll back undo journal to restore byte-identical original VHDX.";
+                ? $"MANUAL REVIEW REQUIRED: Corrupted undo journal header ({info.FirstErrorMessage}); preserved and excluded from automatic cleanup."
+                : !info.IsComplete
+                    ? $"MANUAL REVIEW REQUIRED: Undo journal has {info.IntegrityStatus} at offset {info.FirstErrorOffset:N0} ({info.FirstErrorMessage}); preserved and excluded from automatic cleanup."
+                    : !targetExists
+                        ? "MANUAL REVIEW REQUIRED: Target VHDX not found at recorded path; preserved until manually verified."
+                        : !identityMatches
+                            ? "MANUAL REVIEW REQUIRED: Target VHDX file identity does not match journal header (file may have been replaced); refusing automatic rollback or deletion."
+                            : isOrphanCompactMiniWal
+                                ? "MANUAL REVIEW REQUIRED: Orphaned Stage 2 mini-WAL (.shrink-compact-undo) detected; resume via checkpoint or inspect VHDX manually before cleaning."
+                                : info.ValidEntryCount == 0
+                                    ? "Valid empty undo journal (aborted before mutating VHDX); safe to delete."
+                                    : targetAttached
+                                        ? "Incomplete in-place shrink detected; detach target VHDX and roll back undo journal to restore byte-identical original."
+                                        : "Incomplete in-place shrink detected; roll back undo journal to restore byte-identical original VHDX.";
 
             undoJournals.Add(new DiscoveredUndoJournal(
                 JournalPath: info.JournalPath,
@@ -299,7 +335,11 @@ public sealed class RecoveryService : IRecoveryService
                 TargetExists: targetExists,
                 TargetIsAttached: targetAttached,
                 NeedsRollback: needsRollback,
-                RecommendedAction: advice));
+                RecommendedAction: advice,
+                NeedsManualReview: needsManualReview,
+                IntegrityStatus: info.IntegrityStatus,
+                LastValidOffset: info.LastValidOffset,
+                JournalKind: info.JournalKind));
         }
 
         // 1c. Discover resumable in-place shrink checkpoints (*.shrink-resume.json)
@@ -388,12 +428,14 @@ public sealed class RecoveryService : IRecoveryService
                 CreatedUtc: fi.Exists ? fi.CreationTimeUtc : DateTimeOffset.UtcNow,
                 UpdatedUtc: fi.Exists ? fi.LastWriteTimeUtc : DateTimeOffset.UtcNow,
                 DiagnosticMessage: $"Corrupted or unreadable checkpoint file: {loadError}",
-                RecommendedAction: "Clean up this corrupted checkpoint file after verifying target VHDX and any associated .shrink-undo journal.");
+                RecommendedAction: "MANUAL REVIEW REQUIRED: Inspect target VHDX and any associated .shrink-undo journal before removing this corrupted checkpoint.",
+                NeedsManualReview: true);
         }
 
         var fullVhdx = Path.GetFullPath(cp.VhdxPath);
-        var targetExists = File.Exists(fullVhdx);
-        var targetAttached = targetExists && !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(fullVhdx));
+        var effectiveVhdx = cp.EffectiveVhdxPath;
+        var targetExists = File.Exists(effectiveVhdx);
+        var targetAttached = targetExists && !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(effectiveVhdx));
 
         var fingerprintMatches = false;
         string? fingerprintDetails = null;
@@ -401,7 +443,7 @@ public sealed class RecoveryService : IRecoveryService
         {
             try
             {
-                using var roVhdx = VhdxRawDisk.OpenReadOnly(fullVhdx);
+                using var roVhdx = VhdxRawDisk.OpenReadOnly(effectiveVhdx);
                 fingerprintMatches = cp.IsFingerprintMatch(roVhdx, out fingerprintDetails);
             }
             catch (Exception ex)
@@ -414,73 +456,117 @@ public sealed class RecoveryService : IRecoveryService
         var hasUndoPath = !string.IsNullOrWhiteSpace(cp.UndoJournalPath);
         var undoPathFull = hasUndoPath ? Path.GetFullPath(cp.UndoJournalPath) : null;
         var undoIntact = false;
+        var undoIdentityMatches = true;
         string? undoDiag = null;
         if (undoPathFull is not null && File.Exists(undoPathFull))
         {
             var undoInfo = UndoJournal.Inspect(undoPathFull);
-            var validLengthOk = (long)undoInfo.JournalFileSizeBytes >= cp.UndoJournalValidLengthBytes;
-            undoIntact = undoInfo.IsHeaderValid && validLengthOk && (undoInfo.ValidEntryCount > 0 || cp.CompletedContainerCount == 0);
+            // SR-22: Compare against verified LastValidOffset (NEVER raw JournalFileSizeBytes!)
+            var validLengthOk = undoInfo.LastValidOffset >= cp.UndoJournalValidLengthBytes;
+            var statusOk = undoInfo.IntegrityStatus == UndoJournalIntegrityStatus.Valid
+                || (undoInfo.IntegrityStatus == UndoJournalIntegrityStatus.TruncatedTail && validLengthOk);
+            if (targetExists && undoInfo.TargetFileIdentity.IsValid)
+            {
+                var liveId = FileIdentityHelper.TryGetFromPath(effectiveVhdx);
+                if (liveId.IsValid && !undoInfo.TargetFileIdentity.Matches(liveId))
+                {
+                    undoIdentityMatches = false;
+                }
+            }
+            undoIntact = undoInfo.IsHeaderValid && statusOk && validLengthOk && undoIdentityMatches
+                && (undoInfo.ValidEntryCount > 0 || cp.CompletedContainerCount == 0);
             if (!undoIntact)
             {
                 undoDiag = !undoInfo.IsHeaderValid
                     ? "Associated .shrink-undo journal header is corrupted."
-                    : "Associated .shrink-undo journal is truncated or missing recorded pre-images.";
+                    : !undoIdentityMatches
+                        ? "Associated .shrink-undo file identity does not match current target VHDX."
+                        : $"Associated .shrink-undo failed integrity check ({undoInfo.IntegrityStatus}, validOffset={undoInfo.LastValidOffset:N0} < expected={cp.UndoJournalValidLengthBytes:N0}).";
             }
         }
-        else if (cp.Phase != ShrinkResumePhase.Stage2CompactingHost)
+        else if (cp.Phase is ShrinkResumePhase.Stage1RelocatingContainers or ShrinkResumePhase.Stage1CommittingMetadata)
         {
             undoDiag = "Associated .shrink-undo journal file is missing.";
         }
 
         var cpDir = Path.GetDirectoryName(fullCpPath);
-        var miniCompactUndoPath = !string.IsNullOrEmpty(cpDir)
-            ? Path.Combine(cpDir, Path.GetFileName(fullVhdx) + UndoJournal.CompactUndoExtension)
-            : fullVhdx + UndoJournal.CompactUndoExtension;
-        var hasRecoverableCompactUndo = cp.Phase == ShrinkResumePhase.Stage2CompactingHost
-            && File.Exists(miniCompactUndoPath)
-            && UndoJournal.Inspect(miniCompactUndoPath).IsHeaderValid;
+        var miniCompactUndoPath = !string.IsNullOrWhiteSpace(cp.PendingCleanupJournalPath)
+            && cp.PendingCleanupJournalPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFullPath(cp.PendingCleanupJournalPath)
+            : FileIdentityHelper.GetDisambiguatedSidecarPath(fullVhdx, UndoJournal.CompactUndoExtension, cpDir);
+        if (!File.Exists(miniCompactUndoPath) && !string.IsNullOrEmpty(cpDir))
+        {
+            var legacyMini = Path.Combine(cpDir, Path.GetFileName(fullVhdx) + UndoJournal.CompactUndoExtension);
+            if (File.Exists(legacyMini)) miniCompactUndoPath = legacyMini;
+        }
+
+        // SR-02: Validate mini-WAL identity + complete integrity + batch generation BEFORE allowing Stage 2 recovery!
+        var hasRecoverableCompactUndo = false;
+        if (cp.Phase == ShrinkResumePhase.Stage2CompactingHost && File.Exists(miniCompactUndoPath) && targetExists)
+        {
+            var miniInfo = UndoJournal.Inspect(miniCompactUndoPath);
+            var liveId = FileIdentityHelper.TryGetFromPath(effectiveVhdx);
+            var miniIdOk = !miniInfo.TargetFileIdentity.IsValid || !liveId.IsValid || miniInfo.TargetFileIdentity.Matches(liveId);
+            var miniTxOk = cp.TransactionId == Guid.Empty || miniInfo.TransactionId == Guid.Empty || miniInfo.TransactionId == cp.TransactionId;
+            hasRecoverableCompactUndo = miniInfo.IsHeaderValid && miniInfo.IsComplete && miniIdOk && miniTxOk
+                && miniInfo.ValidEntryCount > 0;
+        }
 
         var totalContainers = cp.RelocationPlan.Count;
-        var completedSteps = cp.Phase == ShrinkResumePhase.Stage2CompactingHost
+        var isStage2Phase = cp.Phase is ShrinkResumePhase.Stage2CompactingHost or ShrinkResumePhase.Stage2TruncatingTail;
+        var completedSteps = isStage2Phase
             ? (int)Math.Min(int.MaxValue, cp.Stage2CompletedBlocksMoved)
             : cp.CompletedContainerCount;
-        var totalSteps = cp.Phase == ShrinkResumePhase.Stage2CompactingHost
+        var totalSteps = isStage2Phase
             ? (int)Math.Min(int.MaxValue, cp.Stage2TotalBlocksToMove)
             : totalContainers;
 
         bool canResume;
         bool canRollback;
+        bool needsManualReview = false;
         string diag;
         string advice;
 
         switch (cp.Phase)
         {
             case ShrinkResumePhase.Stage1RelocatingContainers:
-                canRollback = targetExists && undoIntact;
+                // Allow rollback whenever the exact same target file still exists and the .shrink-undo journal is intact,
+                // even if a mid-container crash mutated the VHDX header after the last checkpoint (making resume unsafe).
+                canRollback = targetExists && undoIntact && undoIdentityMatches;
                 canResume = targetExists && !targetAttached && fingerprintMatches && undoIntact;
                 if (!targetExists)
                 {
-                    diag = $"Target VHDX not found at '{fullVhdx}'.";
-                    advice = "Verify VHDX path before cleaning up this stale checkpoint.";
+                    needsManualReview = true;
+                    diag = $"Target VHDX not found at '{effectiveVhdx}'.";
+                    advice = "MANUAL REVIEW REQUIRED: Verify VHDX path before cleaning up this checkpoint.";
                 }
                 else if (targetAttached)
                 {
                     diag = $"Target VHDX is currently attached. Progress saved at {cp.CompletedContainerCount}/{totalContainers} container(s); fingerprint {(fingerprintMatches ? "matches" : "MISMATCH (" + fingerprintDetails + ")")}.";
                     advice = fingerprintMatches
                         ? "Detach the VHDX first, then resume from checkpoint or roll back via .shrink-undo."
-                        : "VHDX was externally mounted/modified (fingerprint mismatch); detach and roll back via .shrink-undo or inspect manually.";
+                        : "MANUAL REVIEW REQUIRED: VHDX header changed since last checkpoint; detach and inspect or roll back via .shrink-undo.";
+                    if (!fingerprintMatches) needsManualReview = true;
+                }
+                else if (!undoIdentityMatches)
+                {
+                    needsManualReview = true;
+                    diag = $"Target VHDX file identity does not match the undo journal header (file may have been replaced).";
+                    advice = "MANUAL REVIEW REQUIRED: Refusing automatic resume or rollback onto a different file.";
                 }
                 else if (!fingerprintMatches)
                 {
-                    diag = $"VHDX header fingerprint mismatch ({fingerprintDetails}). External mount or write detected; resuming is blocked.";
+                    needsManualReview = true;
+                    diag = $"VHDX header fingerprint mismatch ({fingerprintDetails}). Mid-step interruption or external write detected; resume is blocked.";
                     advice = canRollback
-                        ? "Do not resume; roll back via .shrink-undo to restore the original disk, or inspect manually."
-                        : "Inspect target VHDX manually before cleaning up this checkpoint.";
+                        ? "Resume is blocked; roll back via .shrink-undo to restore the byte-identical pre-shrink disk (inspect first if externally mounted)."
+                        : "MANUAL REVIEW REQUIRED: Inspect target VHDX manually before any recovery or cleanup.";
                 }
                 else if (!undoIntact)
                 {
+                    needsManualReview = true;
                     diag = $"Stage 1 checkpoint cannot safely resume: {undoDiag}";
-                    advice = "Locate the original .shrink-undo journal or inspect the target VHDX before cleaning up.";
+                    advice = "MANUAL REVIEW REQUIRED: Locate or verify the original .shrink-undo journal; do not delete automatically.";
                 }
                 else
                 {
@@ -491,15 +577,16 @@ public sealed class RecoveryService : IRecoveryService
 
             case ShrinkResumePhase.Stage1CommittingMetadata:
                 canResume = false;
-                canRollback = targetExists && undoIntact;
+                canRollback = targetExists && undoIntact && undoIdentityMatches;
+                if (!canRollback) needsManualReview = true;
                 diag = !targetExists
-                    ? $"Interrupted during Stage 1B metadata commit; target VHDX not found at '{fullVhdx}'."
+                    ? $"Interrupted during Stage 1B metadata commit; target VHDX not found at '{effectiveVhdx}'."
                     : undoIntact
                         ? "Interrupted during Stage 1B atomic metadata commit window; direct resume is forbidden to prevent half-written metadata."
                         : $"Interrupted during Stage 1B metadata commit and .shrink-undo is unavailable ({undoDiag}).";
                 advice = canRollback
                     ? "Roll back via .shrink-undo to atomically restore the byte-identical original VHDX."
-                    : "Inspect target VHDX manually; do not resume a half-committed Stage 1B metadata window.";
+                    : "MANUAL REVIEW REQUIRED: Inspect target VHDX manually; do not resume a half-committed Stage 1B metadata window.";
                 break;
 
             case ShrinkResumePhase.Stage2CompactingHost:
@@ -507,8 +594,9 @@ public sealed class RecoveryService : IRecoveryService
                 canResume = targetExists && !targetAttached && (fingerprintMatches || hasRecoverableCompactUndo);
                 if (!targetExists)
                 {
-                    diag = $"Stage 2 compaction checkpoint references missing VHDX '{fullVhdx}'.";
-                    advice = "Clean up this stale checkpoint if the VHDX was moved or deleted.";
+                    needsManualReview = true;
+                    diag = $"Stage 2 compaction checkpoint references missing VHDX '{effectiveVhdx}'.";
+                    advice = "MANUAL REVIEW REQUIRED: Verify if the VHDX was moved or deleted.";
                 }
                 else if (targetAttached)
                 {
@@ -517,13 +605,14 @@ public sealed class RecoveryService : IRecoveryService
                 }
                 else if (!fingerprintMatches && hasRecoverableCompactUndo)
                 {
-                    diag = $"Interrupted during Stage 2 mini BAT journal commit ({cp.Stage2CompletedBlocksMoved}/{cp.Stage2TotalBlocksToMove} block(s)); mini journal will auto-recover on resume.";
-                    advice = "Resume to automatically replay the Stage 2 mini BAT journal and finish compacting remaining host blocks.";
+                    diag = $"Interrupted during Stage 2 mini BAT journal commit ({cp.Stage2CompletedBlocksMoved}/{cp.Stage2TotalBlocksToMove} block(s)); verified mini-WAL will auto-recover on resume.";
+                    advice = "Resume to verify generation, replay the Stage 2 mini BAT journal, and finish compacting remaining host blocks.";
                 }
                 else if (!fingerprintMatches)
                 {
+                    needsManualReview = true;
                     diag = $"Stage 2 VHDX header fingerprint mismatch ({fingerprintDetails}). The disk was already externally mounted or modified after Stage 1 committed.";
-                    advice = "VHDX already contains the committed Stage 1 shrunk volume; verify health and clean up this stale checkpoint.";
+                    advice = "MANUAL REVIEW REQUIRED: Verify VHDX health before manually cleaning this checkpoint.";
                 }
                 else
                 {
@@ -532,11 +621,26 @@ public sealed class RecoveryService : IRecoveryService
                 }
                 break;
 
+            case ShrinkResumePhase.Stage2TruncatingTail:
+                canRollback = false;
+                canResume = targetExists && !targetAttached && fingerprintMatches;
+                if (!canResume) needsManualReview = true;
+                diag = !targetExists
+                    ? $"Stage 2 tail truncation checkpoint references missing VHDX '{effectiveVhdx}'."
+                    : fingerprintMatches
+                        ? "Stage 2 block compaction committed; interrupted around final host tail truncation (idempotently resumable)."
+                        : $"Stage 2 tail truncation fingerprint mismatch ({fingerprintDetails}).";
+                advice = canResume
+                    ? "Resume to idempotently finish tail truncation, verify ReFS/GPT integrity, and remove checkpoint."
+                    : "MANUAL REVIEW REQUIRED: Inspect target VHDX manually.";
+                break;
+
             default:
                 canResume = false;
                 canRollback = false;
+                needsManualReview = true;
                 diag = $"Unknown checkpoint phase '{cp.Phase}'.";
-                advice = "Inspect manually.";
+                advice = "MANUAL REVIEW REQUIRED: Inspect manually.";
                 break;
         }
 
@@ -565,7 +669,9 @@ public sealed class RecoveryService : IRecoveryService
             CreatedUtc: cp.CreatedUtc,
             UpdatedUtc: cp.UpdatedUtc,
             DiagnosticMessage: diag,
-            RecommendedAction: advice);
+            RecommendedAction: advice,
+            NeedsManualReview: needsManualReview,
+            IsolatedWorkingVhdxPath: cp.IsolatedWorkingVhdxPath);
     }
 
     public SwapJournal RollbackJournal(string journalPath, bool deleteJournalAfterRollback = false)
@@ -594,7 +700,13 @@ public sealed class RecoveryService : IRecoveryService
         return rolledBack;
     }
 
-    public int RollbackUndoJournal(string undoJournalPath, bool deleteJournalAfterRollback = true)
+    public int RollbackUndoJournal(string undoJournalPath, bool deleteJournalAfterRollback = true) =>
+        RollbackUndoJournal(undoJournalPath, deleteJournalAfterRollback, allowDifferentFileIdentityOverride: false);
+
+    public int RollbackUndoJournal(
+        string undoJournalPath,
+        bool deleteJournalAfterRollback,
+        bool allowDifferentFileIdentityOverride)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(undoJournalPath);
         var fullPath = Path.GetFullPath(undoJournalPath);
@@ -603,42 +715,124 @@ public sealed class RecoveryService : IRecoveryService
         {
             throw new InvalidDataException($"Undo journal header is corrupted: '{fullPath}'.");
         }
-        if (string.IsNullOrWhiteSpace(info.TargetVhdxPath) || !File.Exists(info.TargetVhdxPath))
+        if (info.IntegrityStatus is UndoJournalIntegrityStatus.CorruptedFrame or UndoJournalIntegrityStatus.InvalidFrameBounds)
         {
-            throw new FileNotFoundException($"Target VHDX recorded in undo journal not found: '{info.TargetVhdxPath}'.", info.TargetVhdxPath);
+            throw new InvalidDataException($"Undo journal '{fullPath}' is corrupted ({info.IntegrityStatus}: {info.FirstErrorMessage}).");
+        }
+        if (string.IsNullOrWhiteSpace(info.TargetVhdxPath))
+        {
+            throw new InvalidOperationException($"Undo journal '{fullPath}' does not record a target VHDX path.");
         }
 
-        if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(info.TargetVhdxPath)))
+        // Check if an associated checkpoint recorded an isolated working path during Stage 1 (SR-08)
+        var (associatedCp, associatedCpPath) = FindAssociatedCheckpointForUndo(fullPath, info.TargetVhdxPath);
+        var originalVhdxPath = associatedCp is not null ? Path.GetFullPath(associatedCp.VhdxPath) : Path.GetFullPath(info.TargetVhdxPath);
+        var effectiveTarget = File.Exists(info.TargetVhdxPath)
+            ? Path.GetFullPath(info.TargetVhdxPath)
+            : associatedCp is not null && File.Exists(associatedCp.EffectiveVhdxPath)
+                ? associatedCp.EffectiveVhdxPath
+                : throw new FileNotFoundException($"Target VHDX recorded in undo journal not found: '{info.TargetVhdxPath}'.", info.TargetVhdxPath);
+
+        if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(effectiveTarget)))
         {
-            _vhdx.Detach(info.TargetVhdxPath);
+            _vhdx.Detach(effectiveTarget);
             Thread.Sleep(300);
         }
 
-        var entriesReplayed = UndoJournal.Rollback(fullPath, info.TargetVhdxPath);
+        var entriesReplayed = UndoJournal.Rollback(
+            fullPath,
+            effectiveTarget,
+            allowManualIdentityOverride: allowDifferentFileIdentityOverride,
+            expectedMinValidLength: associatedCp?.UndoJournalValidLengthBytes,
+            allowTruncatedTailAfterExpectedLength: associatedCp is not null);
+
+        // If target was isolated under a temporary Stage 1 working filename, atomically restore it to originalVhdxPath!
+        if (!string.Equals(effectiveTarget, originalVhdxPath, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(effectiveTarget)
+            && !File.Exists(originalVhdxPath))
+        {
+            File.Move(effectiveTarget, originalVhdxPath, overwrite: false);
+        }
+
         if (deleteJournalAfterRollback && File.Exists(fullPath))
         {
             File.Delete(fullPath);
         }
 
         // Clean up any associated .shrink-resume.json checkpoint now that the VHDX has been restored to pre-shrink state
-        CleanupAssociatedCheckpointsAfterRollback(fullPath, info.TargetVhdxPath);
+        if (associatedCpPath is not null)
+        {
+            ShrinkResumeCheckpoint.TryDelete(associatedCpPath);
+        }
+        CleanupAssociatedCheckpointsAfterRollback(fullPath, originalVhdxPath);
 
         return entriesReplayed;
     }
 
-    public bool CleanupUndoJournal(string undoJournalPath)
+    private static (ShrinkResumeCheckpoint? Checkpoint, string? CheckpointPath) FindAssociatedCheckpointForUndo(string fullUndoPath, string targetVhdxPath)
+    {
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var undoDir = Path.GetDirectoryName(fullUndoPath);
+        if (!string.IsNullOrEmpty(undoDir)) dirs.Add(undoDir);
+        var targetDir = Path.GetDirectoryName(targetVhdxPath);
+        if (!string.IsNullOrEmpty(targetDir)) dirs.Add(targetDir);
+
+        foreach (var dir in dirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (var cpFile in Directory.EnumerateFiles(dir, $"*{ShrinkResumeCheckpoint.DefaultFileExtension}", SearchOption.TopDirectoryOnly))
+            {
+                if (ShrinkResumeCheckpoint.TryLoad(cpFile, out var cp, out _) && cp is not null
+                    && !string.IsNullOrWhiteSpace(cp.UndoJournalPath)
+                    && string.Equals(Path.GetFullPath(cp.UndoJournalPath), fullUndoPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (cp, cpFile);
+                }
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static bool IsUndoJournalFileName(string p) =>
+        p.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
+        || p.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase)
+        || p.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase);
+
+    public bool CleanupUndoJournal(string undoJournalPath) =>
+        CleanupUndoJournal(undoJournalPath, forceAllowCorruptOrPending: false);
+
+    /// <summary>
+    /// Deletes an undo journal ONLY when it is verified intact, complete, empty (0 valid pre-image records),
+    /// and NOT an orphaned Stage 2 mini-WAL (SR-22). Corrupted, truncated, non-empty, or orphaned mini-WAL
+    /// journals are preserved and rejected unless <paramref name="forceAllowCorruptOrPending"/> is explicitly true.
+    /// </summary>
+    public bool CleanupUndoJournal(string undoJournalPath, bool forceAllowCorruptOrPending)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(undoJournalPath);
         var fullPath = Path.GetFullPath(undoJournalPath);
-        if (!fullPath.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
-            && !fullPath.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase))
+        if (!IsUndoJournalFileName(fullPath))
         {
-            throw new ArgumentException($"Refusing to delete file that does not match '.shrink-undo' pattern: '{fullPath}'.", nameof(undoJournalPath));
+            throw new ArgumentException($"Refusing to delete file that does not match undo journal pattern: '{fullPath}'.", nameof(undoJournalPath));
         }
 
         if (!File.Exists(fullPath))
         {
             return false;
+        }
+
+        if (!forceAllowCorruptOrPending)
+        {
+            var info = UndoJournal.Inspect(fullPath);
+            var isMiniWal = info.JournalKind == UndoJournalKind.Stage2MiniBatUndo
+                || fullPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase);
+            if (!info.IsHeaderValid || !info.IsComplete || info.IntegrityStatus != UndoJournalIntegrityStatus.Valid
+                || info.ValidEntryCount > 0 || isMiniWal)
+            {
+                throw new InvalidOperationException(
+                    $"MANUAL REVIEW REQUIRED: Refusing to auto-delete undo journal '{fullPath}' " +
+                    $"(headerValid={info.IsHeaderValid}, complete={info.IsComplete}, status={info.IntegrityStatus}, entries={info.ValidEntryCount}, kind={info.JournalKind}).");
+            }
         }
 
         File.Delete(fullPath);

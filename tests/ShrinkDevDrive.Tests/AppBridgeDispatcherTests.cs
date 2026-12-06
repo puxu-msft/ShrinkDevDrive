@@ -181,6 +181,7 @@ public sealed class AppBridgeDispatcherTests : IDisposable
     }
 
     [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
     public async Task AppBridgeDispatcher_ResumeElevationPolicy_And_FingerprintMismatchAndPauseHandling()
     {
         // Detached & no mount restoration -> NO elevation (zero UAC!)

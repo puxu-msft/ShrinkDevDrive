@@ -254,6 +254,7 @@ public sealed class CliApplicationTests : IDisposable
     }
 
     [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
     public async Task Cli_ShrinkResume_RecoverResume_AndPauseOnCancel_WorkEndToEndWithJson()
     {
         var vhdxPath = Path.Combine(_tempDir, "resumable.vhdx");

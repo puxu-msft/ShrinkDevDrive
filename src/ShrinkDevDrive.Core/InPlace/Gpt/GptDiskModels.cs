@@ -33,9 +33,9 @@ public sealed record GptPartitionEntry(
     string Name)
 {
     public bool IsUnused => PartitionTypeGuid == Guid.Empty;
-    public ulong SectorCount => IsUnused || EndingLba < StartingLba ? 0 : EndingLba - StartingLba + 1;
-    public ulong StartingOffsetBytes(uint sectorSize) => StartingLba * sectorSize;
-    public ulong LengthBytes(uint sectorSize) => SectorCount * sectorSize;
+    public ulong SectorCount => IsUnused || EndingLba < StartingLba ? 0 : checked(EndingLba - StartingLba + 1);
+    public ulong StartingOffsetBytes(uint sectorSize) => checked(StartingLba * sectorSize);
+    public ulong LengthBytes(uint sectorSize) => checked(SectorCount * sectorSize);
 }
 
 public sealed record ProtectiveMbrInfo(

@@ -129,3 +129,18 @@ public sealed record VhdxHostCompactionResult(
     ulong HostFileSizeAfterBytes,
     bool TruncatedHostTail,
     bool PausedOrCancelled);
+
+public sealed record VhdxLogSectorUpdate(
+    ulong FileOffset,
+    byte[] Sector4K);
+
+public sealed record VhdxParsedLogEntry(
+    ulong LogRegionOffset,
+    uint EntryLength,
+    uint Tail,
+    ulong SequenceNumber,
+    Guid LogGuid,
+    ulong FlushedFileOffset,
+    ulong LastFileOffset,
+    bool IsChecksumValid,
+    IReadOnlyList<VhdxLogSectorUpdate> Sectors);

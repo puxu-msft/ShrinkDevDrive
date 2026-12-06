@@ -83,8 +83,9 @@ public sealed class ReFsVolumeReader
 
     public ReFsVolumeSnapshot ReadSnapshot(
         bool traverseAllTrees = true,
-        int maxPagesPerTree = 200_000,
-        IReadOnlySet<int>? onlyRootIndices = null)
+        int maxPagesPerTree = int.MaxValue,
+        IReadOnlySet<int>? onlyRootIndices = null,
+        bool strictChecksumMode = false)
     {
         var diagnostics = new List<string>();
         var failures = new List<ReFsChecksumFailure>();
@@ -101,37 +102,79 @@ public sealed class ReFsVolumeReader
         TrackVbrChecksum("BackupVBR", backupVbr, ref verifiedCount, failures);
 
         var totalClusters = primaryVbr.TotalClusters;
-        var primarySupb = ReadSuperblock("PrimarySUPB", PrimarySuperblockLcn, primaryVbr);
-        var backupSupb1 = ReadSuperblock("BackupSUPB1", totalClusters - 2, primaryVbr);
-        var backupSupb2 = ReadSuperblock("BackupSUPB2", totalClusters - 3, primaryVbr);
+        var primarySupb = ReadSuperblock("PrimarySUPB", PrimarySuperblockLcn, primaryVbr, strictChecksumMode);
+        var backupSupb1 = ReadSuperblock("BackupSUPB1", totalClusters - 2, primaryVbr, strictChecksumMode);
+        var backupSupb2 = ReadSuperblock("BackupSUPB2", totalClusters - 3, primaryVbr, strictChecksumMode);
 
         TrackSuperblockChecksum(primarySupb, ref verifiedCount, failures);
         TrackSuperblockChecksum(backupSupb1, ref verifiedCount, failures);
         TrackSuperblockChecksum(backupSupb2, ref verifiedCount, failures);
 
+        // SR-05: Independently cross-verify all three Superblocks agree on their Checkpoint LCN pointers
+        var allSupbsConsistent = primarySupb.IsSelfChecksumValid
+            && backupSupb1.IsSelfChecksumValid
+            && backupSupb2.IsSelfChecksumValid
+            && primarySupb.CheckpointLcns.Count >= 2
+            && primarySupb.CheckpointLcns.SequenceEqual(backupSupb1.CheckpointLcns)
+            && primarySupb.CheckpointLcns.SequenceEqual(backupSupb2.CheckpointLcns);
+
+        if (!allSupbsConsistent)
+        {
+            diagnostics.Add(
+                $"Superblock checkpoint pointer mismatch or invalid SUPB checksum: " +
+                $"Primary=[{string.Join(",", primarySupb.CheckpointLcns.Select(x => $"0x{x:X}"))}], " +
+                $"Backup1=[{string.Join(",", backupSupb1.CheckpointLcns.Select(x => $"0x{x:X}"))}], " +
+                $"Backup2=[{string.Join(",", backupSupb2.CheckpointLcns.Select(x => $"0x{x:X}"))}].");
+        }
+
+        // Verify distinct non-zero CHKP#0 and CHKP#1 LCNs within volume bounds
+        if (primarySupb.CheckpointLcns.Count >= 2)
+        {
+            var c0 = primarySupb.CheckpointLcns[0];
+            var c1 = primarySupb.CheckpointLcns[1];
+            if (c0 == 0 || c1 == 0 || c0 == c1 || c0 >= totalClusters || c1 >= totalClusters)
+            {
+                allSupbsConsistent = false;
+                diagnostics.Add($"Invalid or aliased Checkpoint LCNs in SUPB: CHKP#0=0x{c0:X}, CHKP#1=0x{c1:X} (TotalClusters=0x{totalClusters:X}).");
+            }
+        }
+
         var visitedSystemTreeBands = new HashSet<ulong>();
+        var visitedNonRebuiltBands = new HashSet<ulong>();
         var cpc = primaryVbr.ClustersPerContainer;
         if (cpc > 0)
         {
+            visitedSystemTreeBands.Add(0); // Primary VBR / Band 0
+            visitedNonRebuiltBands.Add(0);
             visitedSystemTreeBands.Add(primarySupb.PhysicalLcn / cpc);
             visitedSystemTreeBands.Add(backupSupb1.PhysicalLcn / cpc);
             visitedSystemTreeBands.Add(backupSupb2.PhysicalLcn / cpc);
+            visitedNonRebuiltBands.Add(primarySupb.PhysicalLcn / cpc);
+            visitedNonRebuiltBands.Add(backupSupb1.PhysicalLcn / cpc);
+            visitedNonRebuiltBands.Add(backupSupb2.PhysicalLcn / cpc);
         }
 
+        // Read & independently verify all Checkpoints referenced across all 3 SUPBs
         var checkpoints = new List<ReFsCheckpoint>();
-        for (var i = 0; i < primarySupb.CheckpointLcns.Count; i++)
+        var seenChkpLcns = new HashSet<ulong>();
+        var allSupbChkpRefs = primarySupb.CheckpointLcns
+            .Concat(backupSupb1.CheckpointLcns)
+            .Concat(backupSupb2.CheckpointLcns);
+
+        var slotCounter = 0;
+        foreach (var lcn in allSupbChkpRefs)
         {
-            var lcn = primarySupb.CheckpointLcns[i];
-            if (lcn == 0)
+            if (lcn == 0 || lcn >= totalClusters || !seenChkpLcns.Add(lcn))
             {
                 continue;
             }
-            var chkp = ReadCheckpoint(i, lcn, primaryVbr);
+            var chkp = ReadCheckpoint(slotCounter++, lcn, primaryVbr, strictChecksumMode);
             TrackCheckpointChecksum(chkp, ref verifiedCount, failures);
             checkpoints.Add(chkp);
             if (cpc > 0)
             {
                 visitedSystemTreeBands.Add(chkp.PhysicalLcn / cpc);
+                visitedNonRebuiltBands.Add(chkp.PhysicalLcn / cpc);
             }
         }
 
@@ -151,7 +194,6 @@ public sealed class ReFsVolumeReader
         var containerTable8 = new List<ReFsContainerMapping>();
         var treeAudits = new List<ReFsTreeAudit>();
 
-        // Identify roots that are physically addressed vs virtually addressed
         var containerRootIndices = new List<int>();
         for (var i = 0; i < activeChkp.Roots.Count; i++)
         {
@@ -161,7 +203,6 @@ public sealed class ReFsVolumeReader
             }
         }
 
-        // Parse Container Tables #7 and #8 first
         foreach (var rootIdx in containerRootIndices)
         {
             var root = activeChkp.Roots[rootIdx];
@@ -178,10 +219,13 @@ public sealed class ReFsVolumeReader
                 primaryVbr,
                 containerMap,
                 pages,
+                collectPages: true,
                 visitedSystemTreeBands,
+                visitedNonRebuiltBands: null,
                 ref verifiedCount,
                 failures,
-                maxPagesPerTree);
+                maxPagesPerTree,
+                strictChecksumMode);
             treeAudits.Add(audit);
 
             var parsed = ParseContainerMappingsFromPages(pages, primaryVbr);
@@ -195,7 +239,6 @@ public sealed class ReFsVolumeReader
             }
         }
 
-        // Build active VLCN translation map from Table 7 (fallback Table 8)
         var primaryContainerList = containerTable7.Count > 0 ? containerTable7 : containerTable8;
         foreach (var entry in primaryContainerList)
         {
@@ -205,8 +248,11 @@ public sealed class ReFsVolumeReader
         var tablesMatch = CompareContainerTables(containerTable7, containerTable8);
         if (!tablesMatch)
         {
-            diagnostics.Add($"Container Table #7 ({containerTable7.Count} rows) and #8 ({containerTable8.Count} rows) differ.");
+            diagnostics.Add($"Container Table #7 ({containerTable7.Count} rows) and #8 ({containerTable8.Count} rows) differ in entries or critical flags.");
         }
+
+        // Rebuilt roots are #1, #2, #7, #8, #11, #12; all other roots (#0, #3, #4, #5, #6, #9, #10, ...) are non-rebuilt live trees!
+        static bool IsRebuiltSystemRoot(int rootIndex) => rootIndex is 1 or 2 or 7 or 8 or 11 or 12;
 
         if (traverseAllTrees)
         {
@@ -221,24 +267,42 @@ public sealed class ReFsVolumeReader
                     continue;
                 }
 
-                var isPhysical = root.RootIndex == 12; // Small Allocator is physically addressed; check header tableId too
-                var pages = new List<ReFsBPlusPage>();
+                var isPhysical = root.RootIndex == 12;
+                // Stream non-rebuilt trees without keeping every 16 KiB page in RAM (SR-04 bounded memory traversal!)
                 var audit = TraverseTree(
                     root.RootIndex,
                     root.PageRef,
                     isPhysical,
                     primaryVbr,
                     containerMap,
-                    pages,
+                    collectedPages: null,
+                    collectPages: false,
                     visitedSystemTreeBands,
+                    visitedNonRebuiltBands: IsRebuiltSystemRoot(root.RootIndex) ? null : visitedNonRebuiltBands,
                     ref verifiedCount,
                     failures,
-                    maxPagesPerTree);
+                    maxPagesPerTree,
+                    strictChecksumMode);
                 treeAudits.Add(audit);
             }
         }
 
         treeAudits.Sort((a, b) => a.RootIndex.CompareTo(b.RootIndex));
+
+        var completeness = ReFsAuditCompleteness.ValidComplete;
+        if (failures.Count > 0
+            || !tablesMatch
+            || !allSupbsConsistent
+            || treeAudits.Any(t => t.Completeness == ReFsAuditCompleteness.Invalid))
+        {
+            completeness = ReFsAuditCompleteness.Invalid;
+        }
+        else if (!traverseAllTrees
+            || onlyRootIndices is not null
+            || treeAudits.Any(t => t.Completeness == ReFsAuditCompleteness.Incomplete))
+        {
+            completeness = ReFsAuditCompleteness.Incomplete;
+        }
 
         return new ReFsVolumeSnapshot(
             PartitionOffsetBytes: _partitionOffsetBytes,
@@ -258,15 +322,18 @@ public sealed class ReFsVolumeReader
             TotalChecksumsFailed: failures.Count,
             ChecksumFailures: failures,
             DiagnosticNotes: diagnostics,
-            VisitedSystemTreeBands: visitedSystemTreeBands);
+            VisitedSystemTreeBands: visitedSystemTreeBands,
+            Completeness: completeness,
+            VisitedNonRebuiltSystemBands: visitedNonRebuiltBands,
+            AllSuperblocksConsistent: allSupbsConsistent);
     }
 
-    public ReFsSuperblock ReadSuperblock(string role, ulong physicalLcn, ReFsVbr vbr)
+    public ReFsSuperblock ReadSuperblock(string role, ulong physicalLcn, ReFsVbr vbr, bool strictChecksumMode = false)
     {
         // Superblock occupies 1 cluster (4 KiB on 4K-cluster volumes, 64 KiB on 64K-cluster volumes).
         var supbSize = (int)vbr.BytesPerCluster;
         var raw = new byte[supbSize];
-        ReadVolumeBytes(physicalLcn * vbr.BytesPerCluster, raw);
+        ReadVolumeBytes(checked(physicalLcn * vbr.BytesPerCluster), raw);
 
         var header = ParsePageHeader(raw);
         var guid = new Guid(raw.AsSpan(0x50, 16));
@@ -287,7 +354,7 @@ public sealed class ReFsVolumeReader
         }
 
         var selfDesc = ParsePageReference(raw, (int)selfOff, (int)selfLen);
-        var (ok, algo, skip) = VerifySelfChecksum(raw, (int)selfOff, (int)selfLen, selfDesc);
+        var (ok, algo, skip) = VerifySelfChecksum(raw, (int)selfOff, (int)selfLen, selfDesc, allowDiagnosticProbeFallback: !strictChecksumMode);
 
         return new ReFsSuperblock(
             Role: role,
@@ -309,18 +376,14 @@ public sealed class ReFsVolumeReader
             RawBytes: raw);
     }
 
-    public ReFsCheckpoint ReadCheckpoint(int slotIndex, ulong physicalLcn, ReFsVbr vbr)
+    public ReFsCheckpoint ReadCheckpoint(int slotIndex, ulong physicalLcn, ReFsVbr vbr, bool strictChecksumMode = false)
     {
         // In ReFS 3.14 (4K clusters), CHKP occupies 1 cluster (4 KiB; Lcn1..Lcn3 are 0).
         var chkpSize = (int)vbr.BytesPerCluster;
         var raw = new byte[chkpSize];
-        ReadVolumeBytes(physicalLcn * vbr.BytesPerCluster, raw);
+        ReadVolumeBytes(checked(physicalLcn * vbr.BytesPerCluster), raw);
 
         var header = ParsePageHeader(raw);
-        // ReFS 3.14 CHKP layout:
-        // 0x50: MinMajor (u16), 0x52: MinMinor (u16), 0x54: Major (u16), 0x56: Minor (u16)
-        // 0x58: SelfDescriptorOffset (u32), 0x5C: SelfDescriptorLength (u32)
-        // 0x60: VirtualClock (u64), 0x68: AllocatorClock (u64)
         var major = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(0x54, 2));
         var minor = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(0x56, 2));
         var selfOff = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(0x58, 4));
@@ -330,7 +393,7 @@ public sealed class ReFsVolumeReader
 
         var absSelfOff = ResolveChkpSelfDescriptorOffset(raw, selfOff, physicalLcn);
         var selfDesc = ParsePageReference(raw, absSelfOff, (int)selfLen);
-        var (ok, algo, skip) = VerifySelfChecksum(raw, absSelfOff, (int)selfLen, selfDesc);
+        var (ok, algo, skip) = VerifySelfChecksum(raw, absSelfOff, (int)selfLen, selfDesc, allowDiagnosticProbeFallback: !strictChecksumMode);
 
         var roots = ParseCheckpointRoots(raw);
 
@@ -369,7 +432,8 @@ public sealed class ReFsVolumeReader
         bool isPhysicalAddressed,
         ReFsVbr vbr,
         IReadOnlyDictionary<ulong, ReFsContainerMapping> containerMap,
-        out ReFsChecksumFailure? failure)
+        out ReFsChecksumFailure? failure,
+        bool strictChecksumMode = false)
     {
         failure = null;
         var clustersPerPage = (int)vbr.ClustersPerMetadataPage;
@@ -378,6 +442,7 @@ public sealed class ReFsVolumeReader
         var raw = new byte[pageSize];
 
         var refLcns = new[] { pageRef.Lcn0, pageRef.Lcn1, pageRef.Lcn2, pageRef.Lcn3 };
+        var resolvedPlcns = new ulong[clustersPerPage];
         ulong firstPlcn = 0;
 
         for (var i = 0; i < clustersPerPage; i++)
@@ -385,25 +450,40 @@ public sealed class ReFsVolumeReader
             var lcn = refLcns[i];
             if (lcn == 0 && i > 0)
             {
-                lcn = refLcns[0] + (ulong)i;
+                lcn = checked(refLcns[0] + (ulong)i);
             }
             var plcn = isPhysicalAddressed ? lcn : TranslateVlcnToPlcn(lcn, vbr, containerMap);
+            if (plcn >= vbr.TotalClusters)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(pageRef),
+                    $"Resolved physical LCN 0x{plcn:X} (cluster slot {i} of page 0x{pageRef.Lcn0:X}) exceeds volume TotalClusters 0x{vbr.TotalClusters:X}.");
+            }
+            resolvedPlcns[i] = plcn;
             if (i == 0)
             {
                 firstPlcn = plcn;
             }
-            ReadVolumeBytes(plcn * vbr.BytesPerCluster, raw.AsSpan(i * clusterSize, clusterSize));
+            ReadVolumeBytes(checked(plcn * vbr.BytesPerCluster), raw.AsSpan(i * clusterSize, clusterSize));
         }
 
         var header = ParsePageHeader(raw);
-        var (ckValid, ckNote, ckFailure) = VerifyExternalChecksum($"MSB+@{pageRef.Lcn0:X}", pageRef.Lcn0, raw, pageRef);
+        var (ckValid, ckNote, ckFailure) = VerifyExternalChecksum(
+            $"MSB+@{pageRef.Lcn0:X}",
+            pageRef.Lcn0,
+            raw,
+            pageRef,
+            allowDiagnosticProbeFallback: !strictChecksumMode);
         failure = ckFailure;
+
+        var structuralErrors = new List<string>();
 
         // Table Descriptor Header starts at 0x50
         var headerDataOffset = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(0x50, 4));
-        var nodeBase = 0x50 + (int)headerDataOffset;
-        if (nodeBase < 0x50 || nodeBase + 0x20 > raw.Length)
+        var nodeBaseLong = 0x50L + headerDataOffset;
+        if (nodeBaseLong < 0x50 || nodeBaseLong + 0x28 > raw.Length)
         {
+            structuralErrors.Add($"Invalid B+ page nodeBase=0x{nodeBaseLong:X} (headerDataOffset=0x{headerDataOffset:X}, pageSize={raw.Length}).");
             return new ReFsBPlusPage(
                 VirtualOrPhysicalLcn: pageRef.Lcn0,
                 ResolvedPhysicalLcn: firstPlcn,
@@ -420,10 +500,13 @@ public sealed class ReFsVolumeReader
                 RowCount: 0,
                 RowOffsetsEnd: 0,
                 IsChecksumValid: ckValid,
-                ChecksumNote: ckNote ?? $"Invalid nodeBase=0x{nodeBase:X}",
-                Rows: []);
+                ChecksumNote: ckNote ?? structuralErrors[0],
+                Rows: [],
+                ResolvedPhysicalLcns: resolvedPlcns,
+                StructuralErrors: structuralErrors);
         }
 
+        var nodeBase = (int)nodeBaseLong;
         var tableDesc = raw.AsSpan(0x50, (int)headerDataOffset).ToArray();
         var dataAreaStart = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x00, 4));
         var dataAreaEnd = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x04, 4));
@@ -432,25 +515,36 @@ public sealed class ReFsVolumeReader
         var nodeFlags = raw[nodeBase + 0x0D];
         var rowOffsetsStart = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x10, 4));
         var rowCount = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x14, 4));
-        var rowOffsetsEnd = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x18, 4));
+        // SR-13 fix: ReFS 3.14 NodeHeader stores RowOffsetsEnd at nodeBase + 0x20 (bytes +0x18..+0x1F are reserved u64).
+        var rowOffsetsEnd = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(nodeBase + 0x20, 4));
 
-        var rows = new List<ReFsBPlusRow>();
-        var maxRowCount = (uint)Math.Max(0, (raw.Length - (nodeBase + (int)rowOffsetsStart)) / 4);
+        var nodeSpanLen = (uint)(raw.Length - nodeBase);
+        if (rowOffsetsStart > nodeSpanLen)
+        {
+            structuralErrors.Add($"Invalid RowOffsetsStart=0x{rowOffsetsStart:X} exceeding node size 0x{nodeSpanLen:X} at LCN 0x{pageRef.Lcn0:X}.");
+        }
+        var maxRowCount = rowOffsetsStart <= nodeSpanLen ? (nodeSpanLen - rowOffsetsStart) / 4 : 0u;
+        if (rowCount > maxRowCount)
+        {
+            structuralErrors.Add($"RowCount={rowCount} exceeds maxRowCount={maxRowCount} at LCN 0x{pageRef.Lcn0:X}.");
+        }
         var safeRowCount = Math.Min(rowCount, maxRowCount);
+        var rows = new List<ReFsBPlusRow>((int)safeRowCount);
 
         for (var i = 0; i < (int)safeRowCount; i++)
         {
             var entryPos = nodeBase + (int)rowOffsetsStart + i * 4;
             if (entryPos + 4 > raw.Length)
             {
+                structuralErrors.Add($"RowOffset entry {i} out of page bounds at LCN 0x{pageRef.Lcn0:X}.");
                 break;
             }
             var rawEntry = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(entryPos, 4));
             var rowRelOffset = (int)(rawEntry & 0xFFFFu);
-            var entryFlags = (rawEntry >> 16) & 0xFFFFu;
             var rowAbs = nodeBase + rowRelOffset;
-            if (rowAbs + 0x0E > raw.Length)
+            if (rowAbs < nodeBase + 0x20 || rowAbs + 0x0E > raw.Length)
             {
+                structuralErrors.Add($"Row {i} offset 0x{rowRelOffset:X} out of bounds at LCN 0x{pageRef.Lcn0:X}.");
                 continue;
             }
 
@@ -463,15 +557,31 @@ public sealed class ReFsVolumeReader
 
             var isDeleted = (rowFlags & 0x0004u) != 0;
 
-            byte[] keyBytes = [];
-            if (keyLen > 0 && rowAbs + keyOff + keyLen <= raw.Length)
+            if (rowLen == 0 || rowAbs + rowLen > (uint)raw.Length)
             {
+                structuralErrors.Add($"Row {i} length 0x{rowLen:X} exceeds page bounds at LCN 0x{pageRef.Lcn0:X}.");
+                continue;
+            }
+
+            byte[] keyBytes = [];
+            if (keyLen > 0)
+            {
+                if (rowAbs + keyOff + keyLen > raw.Length)
+                {
+                    structuralErrors.Add($"Row {i} key [0x{keyOff:X}+0x{keyLen:X}] exceeds page bounds at LCN 0x{pageRef.Lcn0:X}.");
+                    continue;
+                }
                 keyBytes = raw.AsSpan(rowAbs + keyOff, keyLen).ToArray();
             }
 
             byte[] valBytes = [];
-            if (valLen > 0 && rowAbs + valOff + valLen <= raw.Length)
+            if (valLen > 0)
             {
+                if (rowAbs + valOff + valLen > raw.Length)
+                {
+                    structuralErrors.Add($"Row {i} value [0x{valOff:X}+0x{valLen:X}] exceeds page bounds at LCN 0x{pageRef.Lcn0:X}.");
+                    continue;
+                }
                 valBytes = raw.AsSpan(rowAbs + valOff, valLen).ToArray();
             }
 
@@ -503,25 +613,35 @@ public sealed class ReFsVolumeReader
             RowOffsetsEnd: rowOffsetsEnd,
             IsChecksumValid: ckValid,
             ChecksumNote: ckNote,
-            Rows: rows);
+            Rows: rows,
+            ResolvedPhysicalLcns: resolvedPlcns,
+            StructuralErrors: structuralErrors);
     }
 
-    private ReFsTreeAudit TraverseTree(
+    internal ReFsTreeAudit TraverseTree(
         int rootIndex,
         ReFsPageReference rootRef,
         bool isPhysicalAddressed,
         ReFsVbr vbr,
         IReadOnlyDictionary<ulong, ReFsContainerMapping> containerMap,
-        List<ReFsBPlusPage> collectedPages,
+        List<ReFsBPlusPage>? collectedPages,
+        bool collectPages,
         HashSet<ulong> visitedSystemTreeBands,
+        HashSet<ulong>? visitedNonRebuiltBands,
         ref int verifiedCount,
         List<ReFsChecksumFailure> globalFailures,
-        int maxPages)
+        int maxPages,
+        bool strictChecksumMode)
     {
         var errors = new List<string>();
-        var queue = new Queue<ReFsPageReference>();
+        var queue = new Queue<(ReFsPageReference Ref, int? ParentLevel)>();
         var visited = new HashSet<ulong>();
-        queue.Enqueue(rootRef);
+        var enqueued = new HashSet<ulong>();
+        if (!rootRef.IsEmpty)
+        {
+            queue.Enqueue((rootRef, null));
+            enqueued.Add(rootRef.Lcn0);
+        }
 
         var totalPages = 0;
         var internalPages = 0;
@@ -534,29 +654,39 @@ public sealed class ReFsVolumeReader
         ulong tableIdHigh = 0;
         byte[] rootDesc = [];
         var cpc = vbr.ClustersPerContainer;
-        var clustersPerPage = (int)vbr.ClustersPerMetadataPage;
+        var hitCap = false;
 
-        while (queue.Count > 0 && totalPages < maxPages)
+        while (queue.Count > 0)
         {
-            var currentRef = queue.Dequeue();
-            if (currentRef.IsEmpty || !visited.Add(currentRef.Lcn0))
+            if (maxPages > 0 && totalPages >= maxPages)
             {
+                hitCap = true;
+                break;
+            }
+
+            var (currentRef, parentLevel) = queue.Dequeue();
+            if (currentRef.IsEmpty)
+            {
+                errors.Add($"Root #{rootIndex}: encountered empty child page reference.");
+                continue;
+            }
+            if (!visited.Add(currentRef.Lcn0))
+            {
+                errors.Add($"Root #{rootIndex}: cycle or duplicate page reference to LCN 0x{currentRef.Lcn0:X}.");
                 continue;
             }
 
             ReFsBPlusPage page;
             try
             {
-                page = ReadBPlusPage(currentRef, isPhysicalAddressed, vbr, containerMap, out var failure);
+                page = ReadBPlusPage(currentRef, isPhysicalAddressed, vbr, containerMap, out var failure, strictChecksumMode);
                 if (cpc > 0)
                 {
-                    var refLcns = new[] { currentRef.Lcn0, currentRef.Lcn1, currentRef.Lcn2, currentRef.Lcn3 };
-                    for (var ci = 0; ci < clustersPerPage; ci++)
+                    foreach (var plcn in page.AllResolvedPhysicalLcns)
                     {
-                        var lcn = refLcns[ci];
-                        if (lcn == 0 && ci > 0) lcn = refLcns[0] + (ulong)ci;
-                        var plcn = isPhysicalAddressed ? lcn : TranslateVlcnToPlcn(lcn, vbr, containerMap);
-                        visitedSystemTreeBands.Add(plcn / cpc);
+                        var band = plcn / cpc;
+                        visitedSystemTreeBands.Add(band);
+                        visitedNonRebuiltBands?.Add(band);
                     }
                 }
                 if (failure is not null)
@@ -572,8 +702,21 @@ public sealed class ReFsVolumeReader
             }
             catch (Exception ex)
             {
-                errors.Add($"Failed reading LCN 0x{currentRef.Lcn0:X}: {ex.Message}");
+                errors.Add($"Root #{rootIndex}: failed reading LCN 0x{currentRef.Lcn0:X}: {ex.Message}");
                 continue;
+            }
+
+            if (page.StructuralErrors is { Count: > 0 })
+            {
+                foreach (var se in page.StructuralErrors)
+                {
+                    errors.Add($"Root #{rootIndex}: {se}");
+                }
+            }
+
+            if (parentLevel.HasValue && page.TreeLevel >= parentLevel.Value)
+            {
+                errors.Add($"Root #{rootIndex}: child LCN 0x{currentRef.Lcn0:X} TreeLevel ({page.TreeLevel}) >= parent TreeLevel ({parentLevel.Value}).");
             }
 
             if (totalPages == 0)
@@ -584,7 +727,10 @@ public sealed class ReFsVolumeReader
             }
 
             totalPages++;
-            collectedPages.Add(page);
+            if (collectPages && collectedPages is not null)
+            {
+                collectedPages.Add(page);
+            }
 
             if (page.TreeLevel == 0)
             {
@@ -606,21 +752,43 @@ public sealed class ReFsVolumeReader
                         continue;
                     }
                     liveRows++;
-                    if (row.Value.Length >= 0x28)
+                    if (row.Value.Length < 0x28)
                     {
-                        var childRef = ParsePageReference(row.Value, 0, row.Value.Length);
-                        if (!childRef.IsEmpty)
-                        {
-                            queue.Enqueue(childRef);
-                        }
+                        errors.Add($"Root #{rootIndex}: internal page LCN 0x{currentRef.Lcn0:X} row {row.RowIndex} has short child value length ({row.Value.Length} < 40).");
+                        continue;
                     }
+
+                    var childRef = ParsePageReference(row.Value, 0, row.Value.Length);
+                    if (childRef.IsEmpty)
+                    {
+                        errors.Add($"Root #{rootIndex}: internal page LCN 0x{currentRef.Lcn0:X} row {row.RowIndex} has empty child page reference.");
+                        continue;
+                    }
+
+                    if (!enqueued.Add(childRef.Lcn0))
+                    {
+                        errors.Add($"Root #{rootIndex}: duplicate/aliased child reference to LCN 0x{childRef.Lcn0:X} from parent 0x{currentRef.Lcn0:X}.");
+                        continue;
+                    }
+
+                    queue.Enqueue((childRef, page.TreeLevel));
                 }
             }
         }
 
-        if (queue.Count > 0)
+        ReFsAuditCompleteness treeCompleteness;
+        if (ckFailed > 0 || errors.Count > 0)
         {
-            errors.Add($"Tree traversal capped at {maxPages} pages ({queue.Count} remaining).");
+            treeCompleteness = ReFsAuditCompleteness.Invalid;
+        }
+        else if (hitCap && queue.Count > 0)
+        {
+            errors.Add($"Root #{rootIndex}: tree traversal incomplete (capped at {maxPages} pages with {queue.Count} queued).");
+            treeCompleteness = ReFsAuditCompleteness.Incomplete;
+        }
+        else
+        {
+            treeCompleteness = ReFsAuditCompleteness.ValidComplete;
         }
 
         return new ReFsTreeAudit(
@@ -637,7 +805,8 @@ public sealed class ReFsVolumeReader
             ChecksumPassed: ckPassed,
             ChecksumFailed: ckFailed,
             RootTableDescriptorBytes: rootDesc,
-            Errors: errors);
+            Errors: errors,
+            Completeness: treeCompleteness);
     }
 
     public static ReFsPageHeader ParsePageHeader(ReadOnlySpan<byte> page)
@@ -773,7 +942,8 @@ public sealed class ReFsVolumeReader
         ReadOnlySpan<byte> page,
         int selfDescriptorOffset,
         int selfDescriptorLength,
-        ReFsPageReference selfDesc)
+        ReFsPageReference selfDesc,
+        bool allowDiagnosticProbeFallback = true)
     {
         if (selfDesc.StoredChecksum.Length == 0 || selfDescriptorOffset < 0 || selfDescriptorOffset + selfDescriptorLength > page.Length)
         {
@@ -798,12 +968,15 @@ public sealed class ReFsVolumeReader
             }
         }
 
-        // Fallback diagnostic probe over checksum bytes only if a different ReFS revision is encountered
-        var ckAbsOffset = selfDescriptorOffset + 0x28;
-        var probe = ReFsChecksums.ProbeMatchingVariant(page, selfDesc.StoredChecksum, ckAbsOffset, selfDesc.StoredChecksum.Length);
-        if (probe is not null)
+        // Only allow diagnostic probe fallback in non-destructive read-only probe mode (SR-12).
+        if (allowDiagnosticProbeFallback)
         {
-            return (true, probe.Algorithm, probe.SkipRangeInsteadOfZeroFill);
+            var ckAbsOffset = selfDescriptorOffset + 0x28;
+            var probe = ReFsChecksums.ProbeMatchingVariant(page, selfDesc.StoredChecksum, ckAbsOffset, selfDesc.StoredChecksum.Length);
+            if (probe is not null)
+            {
+                return (true, probe.Algorithm, probe.SkipRangeInsteadOfZeroFill);
+            }
         }
 
         return (false, defaultAlgo, false);
@@ -813,7 +986,8 @@ public sealed class ReFsVolumeReader
         string context,
         ulong lcn,
         ReadOnlySpan<byte> page,
-        ReFsPageReference pageRef)
+        ReFsPageReference pageRef,
+        bool allowDiagnosticProbeFallback = true)
     {
         if (pageRef.StoredChecksum.Length == 0)
         {
@@ -830,10 +1004,13 @@ public sealed class ReFsVolumeReader
                 return (true, null, null);
             }
 
-            var probe = ReFsChecksums.ProbeMatchingVariant(page, pageRef.StoredChecksum);
-            if (probe is not null)
+            if (allowDiagnosticProbeFallback)
             {
-                return (true, $"Matched alternate variant {probe.Algorithm}", null);
+                var probe = ReFsChecksums.ProbeMatchingVariant(page, pageRef.StoredChecksum);
+                if (probe is not null)
+                {
+                    return (true, $"Matched alternate variant {probe.Algorithm}", null);
+                }
             }
 
             return (false, "Checksum mismatch", new ReFsChecksumFailure(
@@ -845,10 +1022,13 @@ public sealed class ReFsVolumeReader
                 null));
         }
 
-        var probeFallback = ReFsChecksums.ProbeMatchingVariant(page, pageRef.StoredChecksum);
-        if (probeFallback is not null)
+        if (allowDiagnosticProbeFallback)
         {
-            return (true, $"Matched variant {probeFallback.Algorithm}", null);
+            var probeFallback = ReFsChecksums.ProbeMatchingVariant(page, pageRef.StoredChecksum);
+            if (probeFallback is not null)
+            {
+                return (true, $"Matched variant {probeFallback.Algorithm}", null);
+            }
         }
 
         return (false, "Unknown checksum type", new ReFsChecksumFailure(
@@ -898,7 +1078,7 @@ public sealed class ReFsVolumeReader
         return results;
     }
 
-    private static bool CompareContainerTables(
+    internal static bool CompareContainerTables(
         IReadOnlyList<ReFsContainerMapping> t7,
         IReadOnlyList<ReFsContainerMapping> t8)
     {
@@ -906,13 +1086,31 @@ public sealed class ReFsVolumeReader
         {
             return false;
         }
+        var seenCids = new HashSet<ulong>(t7.Count);
+        var seenStarts = new HashSet<ulong>(t7.Count);
         for (var i = 0; i < t7.Count; i++)
         {
-            if (t7[i].ContainerId != t8[i].ContainerId
-                || t7[i].PhysicalStartCluster != t8[i].PhysicalStartCluster
-                || t7[i].PhysicalLengthClusters != t8[i].PhysicalLengthClusters)
+            var a = t7[i];
+            var b = t8[i];
+            if (!seenCids.Add(a.ContainerId) || !seenStarts.Add(a.PhysicalStartCluster))
             {
                 return false;
+            }
+            if (a.ContainerId != b.ContainerId
+                || a.PhysicalStartCluster != b.PhysicalStartCluster
+                || a.PhysicalLengthClusters != b.PhysicalLengthClusters
+                || a.RowValueLength != b.RowValueLength)
+            {
+                return false;
+            }
+            if (a.RawValue.Length >= 0x18 && b.RawValue.Length >= 0x18)
+            {
+                var f14a = BinaryPrimitives.ReadUInt32LittleEndian(a.RawValue.AsSpan(0x14, 4));
+                var f14b = BinaryPrimitives.ReadUInt32LittleEndian(b.RawValue.AsSpan(0x14, 4));
+                if (f14a != f14b)
+                {
+                    return false;
+                }
             }
         }
         return true;

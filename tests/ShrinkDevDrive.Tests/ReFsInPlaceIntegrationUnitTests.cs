@@ -228,6 +228,7 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
     }
 
     [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
     public void RecoveryService_ScansResumeCheckpoints_ValidatesFingerprints_AndProtectsUndoJournalsOnCleanup()
     {
         var vhdxPath = Path.Combine(_tempDir, "cp-scan.vhdx");

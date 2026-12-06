@@ -121,6 +121,13 @@ public sealed record ReFsBPlusRow(
     byte[] Key,
     byte[] Value);
 
+public enum ReFsAuditCompleteness
+{
+    ValidComplete,
+    Invalid,
+    Incomplete
+}
+
 public sealed record ReFsBPlusPage(
     ulong VirtualOrPhysicalLcn,
     ulong ResolvedPhysicalLcn,
@@ -138,7 +145,15 @@ public sealed record ReFsBPlusPage(
     uint RowOffsetsEnd,
     bool IsChecksumValid,
     string? ChecksumNote,
-    IReadOnlyList<ReFsBPlusRow> Rows);
+    IReadOnlyList<ReFsBPlusRow> Rows,
+    IReadOnlyList<ulong>? ResolvedPhysicalLcns = null,
+    IReadOnlyList<string>? StructuralErrors = null)
+{
+    public IReadOnlyList<ulong> AllResolvedPhysicalLcns =>
+        ResolvedPhysicalLcns is { Count: > 0 }
+            ? ResolvedPhysicalLcns
+            : [ResolvedPhysicalLcn, ResolvedPhysicalLcn + 1, ResolvedPhysicalLcn + 2, ResolvedPhysicalLcn + 3];
+}
 
 public sealed record ReFsContainerMapping(
     ulong ContainerId,
@@ -163,7 +178,8 @@ public sealed record ReFsTreeAudit(
     int ChecksumPassed,
     int ChecksumFailed,
     byte[] RootTableDescriptorBytes,
-    IReadOnlyList<string> Errors);
+    IReadOnlyList<string> Errors,
+    ReFsAuditCompleteness Completeness = ReFsAuditCompleteness.ValidComplete);
 
 public sealed record ReFsChecksumFailure(
     string Context,
@@ -198,4 +214,14 @@ public sealed record ReFsVolumeSnapshot(
     int TotalChecksumsFailed,
     IReadOnlyList<ReFsChecksumFailure> ChecksumFailures,
     IReadOnlyList<string> DiagnosticNotes,
-    IReadOnlySet<ulong>? VisitedSystemTreeBands = null);
+    IReadOnlySet<ulong>? VisitedSystemTreeBands = null,
+    ReFsAuditCompleteness Completeness = ReFsAuditCompleteness.ValidComplete,
+    IReadOnlySet<ulong>? VisitedNonRebuiltSystemBands = null,
+    bool AllSuperblocksConsistent = true)
+{
+    public bool IsValidAndComplete =>
+        Completeness == ReFsAuditCompleteness.ValidComplete
+        && TotalChecksumsFailed == 0
+        && ContainerTablesMatch
+        && AllSuperblocksConsistent;
+}

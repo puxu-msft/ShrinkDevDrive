@@ -1033,7 +1033,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         EstimatedLowRegionHostBytesReclaimed: inPlacePlan.EstimatedLowRegionHostBytesReclaimed,
                         EstimatedHighRegionHostBytesReclaimed: inPlacePlan.EstimatedHighRegionHostBytesReclaimed,
                         EstimatedStage2HostBlocksToMove: inPlacePlan.EstimatedStage2HostBlocksToMove,
-                        EstimatedStage2HostMoveBytes: inPlacePlan.EstimatedStage2HostMoveBytes);
+                        EstimatedStage2HostMoveBytes: inPlacePlan.EstimatedStage2HostMoveBytes,
+                        EstimatedRequiredTargetHostBytes: inPlacePlan.EstimatedRequiredTargetHostBytes);
 
                     if (inPlacePlan.IsLiveMountedSampling)
                     {
@@ -1071,13 +1072,17 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         }
                     }
 
-                    // Host storage check for Undo Journal (.shrink-undo) only — no full-disk duplicate copy needed!
+                    // Dual-volume host storage check (SR-11): target VHDX volume (newly allocated low blocks)
+                    // AND staging volume (Stage 1 WAL pre-images + BAT/redo-log/checkpoint framing).
                     var targetFree = _freeSpaceProvider(targetDir);
                     var stagingFree = isCrossVolume ? _freeSpaceProvider(stagingDir) : targetFree;
                     var requiredUndoBytes = inPlacePlan.EstimatedUndoJournalBytes > 0
                         ? inPlacePlan.EstimatedUndoJournalBytes
                         : 512UL * 1024 * 1024;
-                    var hasEnough = stagingFree >= requiredUndoBytes;
+                    var requiredTargetBytes = inPlacePlan.EstimatedRequiredTargetHostBytes;
+                    var hasEnough = isCrossVolume
+                        ? (stagingFree >= requiredUndoBytes && targetFree >= requiredTargetBytes)
+                        : (targetFree >= checked(requiredUndoBytes + requiredTargetBytes));
 
                     hostStorageCheck = new HostStorageCheck(
                         TargetDirectory: targetDir,
@@ -1087,14 +1092,16 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         TargetDriveFreeBytes: targetFree,
                         StagingDriveFreeBytes: stagingFree,
                         EstimatedRequiredStagingBytes: requiredUndoBytes,
-                        EstimatedRequiredTargetBytes: 0,
+                        EstimatedRequiredTargetBytes: requiredTargetBytes,
                         HasSufficientSpace: hasEnough);
 
                     if (!hasEnough)
                     {
                         blockers.Add(new PlanBlocker(
                             "INSUFFICIENT_HOST_SPACE",
-                            $"Insufficient free space on '{stagingDir}' for crash-safe Undo Journal: {FormatBytes(stagingFree)} free, ~{FormatBytes(requiredUndoBytes)} required (relocation span + 512 MiB metadata overhead).",
+                            isCrossVolume
+                                ? $"Insufficient host free space: staging drive '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredUndoBytes)} WAL), target drive '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTargetBytes)} for newly allocated low blocks)."
+                                : $"Insufficient free space on '{stagingDir}' for crash-safe Undo Journal + low-slot allocations: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredUndoBytes + requiredTargetBytes))} required.",
                             "Free up space or specify --staging-dir on another host drive to hold the temporary .shrink-undo journal."));
                     }
                 }
@@ -1562,10 +1569,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             stagingDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             StringComparison.OrdinalIgnoreCase);
-        var undoJournalPath = isDifferentStagingDir
-            ? Path.Combine(stagingDir, Path.GetFileName(fullPath) + UndoJournal.DefaultFileExtension)
-            : fullPath + UndoJournal.DefaultFileExtension;
-        var checkpointPath = ShrinkResumeCheckpoint.GetDefaultPath(fullPath, isDifferentStagingDir ? stagingDir : null);
+        var stagingOpt = isDifferentStagingDir ? stagingDir : null;
+        var undoJournalPath = FileIdentityHelper.GetDisambiguatedSidecarPath(fullPath, UndoJournal.DefaultFileExtension, stagingOpt);
+        var checkpointPath = ShrinkResumeCheckpoint.GetDefaultPath(fullPath, stagingOpt);
 
         var detachedSource = false;
         try
@@ -1611,11 +1617,20 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
                 }
 
-                var stagingFree = _freeSpaceProvider(stagingDir);
-                if (stagingFree < prePlan.EstimatedUndoJournalBytes)
+                var isCrossVol = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
+                var targetFree = _freeSpaceProvider(targetDir);
+                var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
+                var requiredTarget = prePlan.EstimatedRequiredTargetHostBytes;
+                var requiredWal = prePlan.EstimatedUndoJournalBytes;
+                var enoughSpace = isCrossVol
+                    ? (stagingFree >= requiredWal && targetFree >= requiredTarget)
+                    : (targetFree >= checked(requiredWal + requiredTarget));
+                if (!enoughSpace)
                 {
                     throw new IOException(
-                        $"Insufficient free space on '{stagingDir}' for Undo Journal: {FormatBytes(stagingFree)} free, ~{FormatBytes(prePlan.EstimatedUndoJournalBytes)} required.");
+                        isCrossVol
+                            ? $"Insufficient free space: staging '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredWal)} WAL), target '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTarget)} low blocks)."
+                            : $"Insufficient free space on '{stagingDir}' for Undo Journal + low blocks: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredWal + requiredTarget))} required.");
                 }
             }
 
@@ -1710,17 +1725,18 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
         var checkpoint = ShrinkResumeCheckpoint.Load(checkpointPath);
         var fullPath = Path.GetFullPath(checkpoint.VhdxPath);
-        if (!File.Exists(fullPath))
+        var effectivePath = checkpoint.EffectiveVhdxPath;
+        if (!File.Exists(effectivePath))
         {
-            throw new FileNotFoundException($"Target VHDX referenced by checkpoint does not exist: '{fullPath}'.", fullPath);
+            throw new FileNotFoundException($"Target VHDX referenced by checkpoint does not exist: '{effectivePath}'.", effectivePath);
         }
 
         // Strict dirty-resume guard #1: target VHDX MUST be detached before resuming!
-        var attachedPhys = _vhdx.TryGetPhysicalPath(fullPath);
+        var attachedPhys = _vhdx.TryGetPhysicalPath(effectivePath) ?? _vhdx.TryGetPhysicalPath(fullPath);
         if (!string.IsNullOrEmpty(attachedPhys))
         {
             throw new InvalidOperationException(
-                $"Target VHDX '{fullPath}' is currently attached ({attachedPhys}). Detach the disk before resuming to prevent dirty writes or fingerprint corruption.");
+                $"Target VHDX '{effectivePath}' is currently attached ({attachedPhys}). Detach the disk before resuming to prevent dirty writes or fingerprint corruption.");
         }
 
         if (checkpoint.Phase == ShrinkResumePhase.Stage1CommittingMetadata)

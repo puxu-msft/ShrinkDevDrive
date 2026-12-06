@@ -32,12 +32,13 @@ public static class GptDiskEditor
         }
 
         var layout = GptDiskParser.Parse(device);
-        var primary = layout.PrimaryHeader;
-        if (!primary.IsValid)
+        var validationErrors = GptDiskParser.ValidateForWrite(layout);
+        if (validationErrors.Count > 0)
         {
-            throw new InvalidDataException("Primary GPT header or partition entry array checksum is invalid.");
+            throw new InvalidDataException($"GPT pre-write validation failed: {string.Join(" | ", validationErrors)}");
         }
 
+        var primary = layout.PrimaryHeader;
         var sectorSize = layout.LogicalSectorSizeBytes;
         var target = layout.Partitions.FirstOrDefault(p => p.UniquePartitionGuid == targetUniquePartitionGuid)
             ?? throw new KeyNotFoundException($"Partition with UniquePartitionGuid {targetUniquePartitionGuid} not found.");
@@ -47,7 +48,7 @@ public static class GptDiskEditor
             throw new ArgumentOutOfRangeException(nameof(newPartitionSectorCount), "New partition sector count must be positive.");
         }
 
-        var newEndingLba = target.StartingLba + newPartitionSectorCount - 1;
+        var newEndingLba = checked(target.StartingLba + newPartitionSectorCount - 1);
         if (newEndingLba > target.EndingLba)
         {
             throw new ArgumentOutOfRangeException(
@@ -55,9 +56,9 @@ public static class GptDiskEditor
                 $"New EndingLba {newEndingLba} exceeds current EndingLba {target.EndingLba}.");
         }
 
-        var arrayBytesLen = (ulong)primary.NumberOfPartitionEntries * primary.SizeOfPartitionEntry;
-        var arraySectors = (arrayBytesLen + sectorSize - 1) / sectorSize;
-        if (newTotalDiskSectors <= primary.FirstUsableLba + arraySectors + 2)
+        var arrayBytesLen = checked((ulong)primary.NumberOfPartitionEntries * primary.SizeOfPartitionEntry);
+        var arraySectors = checked((arrayBytesLen + sectorSize - 1) / sectorSize);
+        if (newTotalDiskSectors <= checked(primary.FirstUsableLba + arraySectors + 2))
         {
             throw new ArgumentOutOfRangeException(nameof(newTotalDiskSectors), "New disk sector count is too small for GPT overhead.");
         }
@@ -101,15 +102,15 @@ public static class GptDiskEditor
         device.Write(0, mbrBuf);
 
         // 2. Load and update Partition Entry Array
-        var arrayBuf = new byte[arrayBytesLen];
-        device.Read(primary.PartitionEntryLba * sectorSize, arrayBuf);
-        var entryOff = target.SlotIndex * (int)primary.SizeOfPartitionEntry;
+        var arrayBuf = new byte[checked((int)arrayBytesLen)];
+        device.Read(checked(primary.PartitionEntryLba * sectorSize), arrayBuf);
+        var entryOff = checked(target.SlotIndex * (int)primary.SizeOfPartitionEntry);
         BinaryPrimitives.WriteUInt64LittleEndian(arrayBuf.AsSpan(entryOff + 40, 8), newEndingLba);
         var newArrayCrc = GptDiskParser.ComputeIeeeCrc32(arrayBuf);
 
         // Write Primary and Backup Partition Entry Arrays
-        device.Write(primary.PartitionEntryLba * sectorSize, arrayBuf);
-        device.Write(newBackupArrayLba * sectorSize, arrayBuf);
+        device.Write(checked(primary.PartitionEntryLba * sectorSize), arrayBuf);
+        device.Write(checked(newBackupArrayLba * sectorSize), arrayBuf);
 
         // 3. Read Primary Header template, update Primary Header (LBA 1)
         var primaryBuf = new byte[sectorSize];
@@ -133,7 +134,7 @@ public static class GptDiskEditor
         BinaryPrimitives.WriteUInt32LittleEndian(backupBuf.AsSpan(88, 4), newArrayCrc);
         var newBackupCrc = GptDiskParser.ComputeGptHeaderCrc32(backupBuf, primary.HeaderSize);
         BinaryPrimitives.WriteUInt32LittleEndian(backupBuf.AsSpan(16, 4), newBackupCrc);
-        device.Write(newBackupHeaderLba * sectorSize, backupBuf);
+        device.Write(checked(newBackupHeaderLba * sectorSize), backupBuf);
 
         return new GptShrinkResult(
             OldPartitionEndingLba: target.EndingLba,
