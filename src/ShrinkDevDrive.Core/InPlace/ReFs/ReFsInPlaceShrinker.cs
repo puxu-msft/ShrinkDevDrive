@@ -164,7 +164,19 @@ public sealed class ReFsInPlaceShrinker
         public void Dispose() { }
     }
 
-    private sealed class MutableBandState
+    internal enum MediumShortRunKind
+    {
+        None = 0,
+        AllFree = 1,
+        Delegated = 2,
+        FullData = 3,
+        FullPinned = 4,
+        FlaggedFree = 5,
+        FlaggedFull = 6,
+        Unknown = 7
+    }
+
+    internal sealed class MutableBandState
     {
         public ulong Band;
         public ulong ContainerId;
@@ -175,16 +187,67 @@ public sealed class ReFsInPlaceShrinker
         // MediumAlloc state for this physical band
         public bool HasBitmap;
         public byte[]? BitmapBytes; // 2048 bytes when HasBitmap == true
-        public ushort MedRowType12; // 1 = normal bitmap, 5/9 = MLog bitmap, 2 = short run
+        public ushort MedRowType12; // 1 = normal bitmap, 5/9 = MLog bitmap, 2 = short run, 6/10 = flagged short run
         public ushort MedField14;   // 0x0218 for bitmap, 0x0200 for short run
-        public ushort MedPinned16;  // m16 (pinned clusters for bitmap, 0xFFFF for delegated short run, 0 for free/full data)
-        public bool IsFullDataShortRun;
-        public bool IsDelegatedShortRun;
-        public bool IsAllFreeShortRun;
+        public ushort MedPinned16;  // m16 (pinned clusters for bitmap/FullPinned, 0xFFFF for delegated short run, 0 for free/full data)
+        public MediumShortRunKind ShortRunKind;
+
+        public bool IsFullDataShortRun => ShortRunKind == MediumShortRunKind.FullData;
+        public bool IsDelegatedShortRun => ShortRunKind == MediumShortRunKind.Delegated;
+        public bool IsAllFreeShortRun => ShortRunKind == MediumShortRunKind.AllFree;
 
         public ulong AllocatedClusters => HasBitmap && BitmapBytes is not null
             ? CountSetBits(BitmapBytes)
-            : (IsFullDataShortRun || IsDelegatedShortRun ? 16384UL : 0UL);
+            : ShortRunKind switch
+            {
+                MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree => 0UL,
+                MediumShortRunKind.Delegated
+                    or MediumShortRunKind.FullData
+                    or MediumShortRunKind.FullPinned
+                    or MediumShortRunKind.FlaggedFull => 16384UL,
+                _ => 16384UL // Conservative default: never treat an unclassified band as empty/reclaimable.
+            };
+    }
+
+    /// <summary>
+    /// Classifies a 24-byte (non-bitmap) ReFS 3.14 MediumAlloc short-run leaf row.
+    /// Empirically verified against Windows 11 Build 26300 ReFS 3.14:
+    /// - m12 == 0x0002, m10 == 0, m16 == 0xFFFF -> Delegated sub-allocator band(s) (sysReserved += bandCount * cpc)
+    /// - m12 == 0x0002, m10 &gt; 0, m16 == 0      -> AllFree band(s) (totalFree += bandCount * cpc)
+    /// - m12 == 0x0002, m10 == 0, m16 == 0      -> FullData band(s) (f14=0x4000)
+    /// - (m12 &amp; 0x0002) != 0, m10 == 0, 0 &lt; m16 &lt; 0xFFFF, bandCount == 1
+    ///                                          -> FullPinned single band (e.g. f14=0x4001 with m16=0x0074; sysReserved += m16)
+    /// - m12 != 0x0002 &amp;&amp; (m12 &amp; 0x0002) != 0 (e.g. m12=0x0006/0x000A)
+    ///                                          -> FlaggedFree (m10 &gt; 0, m16 == 0) or FlaggedFull (m10 == 0, m16 in {0, 0xFFFF})
+    /// Any other encoding returns Unknown so pre-check blocks safely and BuildMediumAllocatorLeafRows fails loudly.
+    /// </summary>
+    internal static MediumShortRunKind ClassifyMediumShortRun(
+        ushort m10,
+        ushort m12,
+        ushort m14,
+        ushort m16,
+        ulong bandCount)
+    {
+        _ = m14;
+        if (bandCount == 0 || (m12 & 0x0002) == 0)
+        {
+            return MediumShortRunKind.Unknown;
+        }
+
+        if (m12 == 0x0002)
+        {
+            if (m16 == 0xFFFF && m10 == 0) return MediumShortRunKind.Delegated;
+            if (m16 == 0 && m10 > 0) return MediumShortRunKind.AllFree;
+            if (m16 == 0 && m10 == 0) return MediumShortRunKind.FullData;
+            if (m16 > 0 && m16 < 0xFFFF && m10 == 0 && bandCount == 1) return MediumShortRunKind.FullPinned;
+            return MediumShortRunKind.Unknown;
+        }
+
+        // Flagged short-run variants (e.g. m12 == 0x0006 or 0x000A, analogous to bitmap m12 == 5/9).
+        if (m16 == 0 && m10 > 0) return MediumShortRunKind.FlaggedFree;
+        if ((m16 == 0 || m16 == 0xFFFF) && m10 == 0) return MediumShortRunKind.FlaggedFull;
+        if (m16 > 0 && m16 < 0xFFFF && m10 == 0 && bandCount == 1) return MediumShortRunKind.FullPinned;
+        return MediumShortRunKind.Unknown;
     }
 
     /// <summary>
@@ -428,8 +491,10 @@ public sealed class ReFsInPlaceShrinker
                 {
                     var m10 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x10, 2));
                     var m12 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x12, 2));
+                    var m14 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x14, 2));
                     var m16 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x16, 2));
-                    if (m12 == 2 && m16 == 0 && m10 == 0)
+                    var shortKind = ClassifyMediumShortRun(m10, m12, m14, m16, lenCl / cpc);
+                    if (shortKind == MediumShortRunKind.FullData || (shortKind == MediumShortRunKind.FlaggedFull && m16 == 0))
                     {
                         allocatedDataClusters += lenCl;
                     }
@@ -2586,15 +2651,14 @@ public sealed class ReFsInPlaceShrinker
                     oldBands[band].MedRowType12 = m12;
                     oldBands[band].MedField14 = m14;
                     oldBands[band].MedPinned16 = m16;
+                    oldBands[band].ShortRunKind = MediumShortRunKind.None;
                 }
             }
             else
             {
                 var startBand = startCluster / cpc;
                 var bandCount = lenClusters / cpc;
-                var isDelegated = m12 == 2 && m16 == 0xFFFF;
-                var isFullData = m12 == 2 && m16 == 0 && m10 == 0;
-                var isAllFree = m12 == 2 && m16 == 0 && m10 > 0;
+                var shortKind = ClassifyMediumShortRun(m10, m12, m14, m16, bandCount);
                 for (ulong k = 0; k < bandCount; k++)
                 {
                     var b = startBand + k;
@@ -2604,11 +2668,21 @@ public sealed class ReFsInPlaceShrinker
                         oldBands[b].MedRowType12 = m12;
                         oldBands[b].MedField14 = m14;
                         oldBands[b].MedPinned16 = m16;
-                        oldBands[b].IsDelegatedShortRun = isDelegated;
-                        oldBands[b].IsFullDataShortRun = isFullData;
-                        oldBands[b].IsAllFreeShortRun = isAllFree;
+                        oldBands[b].ShortRunKind = shortKind;
                     }
                 }
+            }
+        }
+
+        // Reject any missing or unrecognized MediumAlloc band state before planning or mutating metadata.
+        for (ulong b = 0; b < oldContainers; b++)
+        {
+            var st = oldBands[b];
+            if (st is null) continue;
+            if (!st.HasBitmap && (st.ShortRunKind == MediumShortRunKind.Unknown || st.ShortRunKind == MediumShortRunKind.None))
+            {
+                blockers.Add(
+                    $"Unsupported or unclassified MediumAlloc row at band {b} (ShortRunKind={st.ShortRunKind}, m12=0x{st.MedRowType12:X4}, m14=0x{st.MedField14:X4}, m16=0x{st.MedPinned16:X4}, f14=0x{st.Flags14:X4}).");
             }
         }
 
@@ -2963,7 +3037,7 @@ public sealed class ReFsInPlaceShrinker
             SmallAllocBootShortRow: saBootRow);
     }
 
-    private static List<ReFsBuiltLeafRow> BuildMediumAllocatorLeafRows(
+    internal static List<ReFsBuiltLeafRow> BuildMediumAllocatorLeafRows(
         MutableBandState[] bands,
         ulong targetContainers,
         uint cpc,
@@ -2977,9 +3051,16 @@ public sealed class ReFsInPlaceShrinker
         ulong i = 0;
         while (i < targetContainers)
         {
-            var b = bands[i];
-            if (b.HasBitmap && b.BitmapBytes is not null)
+            var iterStart = i;
+            var b = bands[i] ?? throw new InvalidDataException($"Missing MediumAlloc band state at band {i}.");
+
+            if (b.HasBitmap)
             {
+                if (b.BitmapBytes is null || b.BitmapBytes.Length != 2048)
+                {
+                    throw new InvalidDataException($"Invalid MediumAlloc bitmap length ({b.BitmapBytes?.Length ?? 0}) at band {i}.");
+                }
+
                 var startCluster = i * cpc;
                 var ones = CountSetBits(b.BitmapBytes);
                 var zeros = cpc - ones;
@@ -3000,11 +3081,11 @@ public sealed class ReFsInPlaceShrinker
                 rows.Add(new ReFsBuiltLeafRow(key, val));
                 i++;
             }
-            else if (b.IsAllFreeShortRun)
+            else if (b.ShortRunKind == MediumShortRunKind.AllFree)
             {
                 // Coalesce contiguous all-free bands into a single run row
                 var runStart = i;
-                while (i < targetContainers && !bands[i].HasBitmap && bands[i].IsAllFreeShortRun) i++;
+                while (i < targetContainers && bands[i] is { HasBitmap: false, ShortRunKind: MediumShortRunKind.AllFree }) i++;
                 var runLen = (i - runStart) * cpc;
                 totalFreeClusters += runLen;
 
@@ -3018,11 +3099,11 @@ public sealed class ReFsInPlaceShrinker
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), 0x0000);
                 rows.Add(new ReFsBuiltLeafRow(key, val));
             }
-            else if (b.IsDelegatedShortRun)
+            else if (b.ShortRunKind == MediumShortRunKind.Delegated)
             {
-                // Coalesce contiguous delegated sub-allocator bands (SmallAlloc / ContainerAlloc)
+                // Coalesce contiguous delegated sub-allocator bands (SmallAlloc / ContainerAlloc / Redo Log)
                 var runStart = i;
-                while (i < targetContainers && !bands[i].HasBitmap && bands[i].IsDelegatedShortRun) i++;
+                while (i < targetContainers && bands[i] is { HasBitmap: false, ShortRunKind: MediumShortRunKind.Delegated }) i++;
                 var runLen = (i - runStart) * cpc;
                 totalSystemReservedClusters += runLen;
 
@@ -3035,11 +3116,11 @@ public sealed class ReFsInPlaceShrinker
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), 0xFFFF);
                 rows.Add(new ReFsBuiltLeafRow(key, val));
             }
-            else
+            else if (b.ShortRunKind == MediumShortRunKind.FullData)
             {
                 // All-full user data short run (f14=0x4000)
                 var runStart = i;
-                while (i < targetContainers && !bands[i].HasBitmap && bands[i].IsFullDataShortRun) i++;
+                while (i < targetContainers && bands[i] is { HasBitmap: false, ShortRunKind: MediumShortRunKind.FullData }) i++;
                 var runLen = (i - runStart) * cpc;
 
                 var key = MakeRangeKey(runStart * cpc, runLen);
@@ -3050,6 +3131,89 @@ public sealed class ReFsInPlaceShrinker
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x14, 2), 0x0200);
                 BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), 0x0000);
                 rows.Add(new ReFsBuiltLeafRow(key, val));
+            }
+            else if (b.ShortRunKind == MediumShortRunKind.FullPinned)
+            {
+                // Single-band short run with explicit non-zero pinned/system-reserved count (0 < m16 < 0xFFFF),
+                // e.g. ReFS 3.14 Band 6 (f14=0x4001, m12=0x0002, m14=0x0200, m16=0x0074). Preserve verbatim!
+                totalSystemReservedClusters += b.MedPinned16;
+
+                var key = MakeRangeKey(i * cpc, cpc);
+                var val = new byte[24];
+                key.CopyTo(val, 0);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x10, 2), 0x0000);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x12, 2), b.MedRowType12 != 0 ? b.MedRowType12 : (ushort)0x0002);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x14, 2), b.MedField14 != 0 ? b.MedField14 : (ushort)0x0200);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), b.MedPinned16);
+                rows.Add(new ReFsBuiltLeafRow(key, val));
+                i++;
+            }
+            else if (b.ShortRunKind == MediumShortRunKind.FlaggedFree)
+            {
+                // Flagged all-free short run (e.g. m12 == 0x0006): coalesce only bands with identical (m12, m14)
+                var runStart = i;
+                var rowType12 = b.MedRowType12;
+                var field14 = b.MedField14 != 0 ? b.MedField14 : (ushort)0x0200;
+                while (i < targetContainers
+                    && bands[i] is { HasBitmap: false, ShortRunKind: MediumShortRunKind.FlaggedFree } cur
+                    && cur.MedRowType12 == rowType12
+                    && (cur.MedField14 != 0 ? cur.MedField14 : (ushort)0x0200) == field14)
+                {
+                    i++;
+                }
+                var runLen = (i - runStart) * cpc;
+                totalFreeClusters += runLen;
+
+                var key = MakeRangeKey(runStart * cpc, runLen);
+                var val = new byte[24];
+                key.CopyTo(val, 0);
+                var satFree = (ushort)Math.Min(0xFFFFUL, runLen);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x10, 2), satFree);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x12, 2), rowType12);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x14, 2), field14);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), 0x0000);
+                rows.Add(new ReFsBuiltLeafRow(key, val));
+            }
+            else if (b.ShortRunKind == MediumShortRunKind.FlaggedFull)
+            {
+                // Flagged full/delegated short run (e.g. m12 == 0x0006 with m16 in {0, 0xFFFF})
+                var runStart = i;
+                var rowType12 = b.MedRowType12;
+                var field14 = b.MedField14 != 0 ? b.MedField14 : (ushort)0x0200;
+                var pinned16 = b.MedPinned16;
+                while (i < targetContainers
+                    && bands[i] is { HasBitmap: false, ShortRunKind: MediumShortRunKind.FlaggedFull } cur
+                    && cur.MedRowType12 == rowType12
+                    && (cur.MedField14 != 0 ? cur.MedField14 : (ushort)0x0200) == field14
+                    && cur.MedPinned16 == pinned16)
+                {
+                    i++;
+                }
+                var runLen = (i - runStart) * cpc;
+                if (pinned16 == 0xFFFF)
+                {
+                    totalSystemReservedClusters += runLen;
+                }
+
+                var key = MakeRangeKey(runStart * cpc, runLen);
+                var val = new byte[24];
+                key.CopyTo(val, 0);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x10, 2), 0x0000);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x12, 2), rowType12);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x14, 2), field14);
+                BinaryPrimitives.WriteUInt16LittleEndian(val.AsSpan(0x16, 2), pinned16);
+                rows.Add(new ReFsBuiltLeafRow(key, val));
+            }
+            else
+            {
+                throw new InvalidDataException(
+                    $"Unclassified or unsupported MediumAlloc short-run band state at band {i} (HasBitmap={b.HasBitmap}, ShortRunKind={b.ShortRunKind}, m12=0x{b.MedRowType12:X4}, m14=0x{b.MedField14:X4}, m16=0x{b.MedPinned16:X4}, f14=0x{b.Flags14:X4}).");
+            }
+
+            if (i <= iterStart)
+            {
+                throw new InvalidDataException(
+                    $"Internal invariant violation in BuildMediumAllocatorLeafRows: cursor failed to advance at band {iterStart} (ShortRunKind={b.ShortRunKind}).");
             }
         }
 
@@ -3424,9 +3588,7 @@ public sealed class ReFsInPlaceShrinker
         MedRowType12 = src.MedRowType12,
         MedField14 = src.MedField14,
         MedPinned16 = src.MedPinned16,
-        IsFullDataShortRun = src.IsFullDataShortRun,
-        IsDelegatedShortRun = src.IsDelegatedShortRun,
-        IsAllFreeShortRun = src.IsAllFreeShortRun
+        ShortRunKind = src.ShortRunKind
     };
 
     private static MutableBandState MakeFreeBandState(ulong band, ulong cid, byte[] rawKey, byte[] rawVal) => new()
@@ -3437,7 +3599,7 @@ public sealed class ReFsInPlaceShrinker
         RawContainerKey = (byte[])rawKey.Clone(),
         RawContainerValue = (byte[])rawVal.Clone(),
         HasBitmap = false,
-        IsAllFreeShortRun = true,
+        ShortRunKind = MediumShortRunKind.AllFree,
         MedRowType12 = 2,
         MedField14 = 0x0200,
         MedPinned16 = 0
@@ -3451,7 +3613,7 @@ public sealed class ReFsInPlaceShrinker
         RawContainerKey = (byte[])rawKey.Clone(),
         RawContainerValue = (byte[])rawVal.Clone(),
         HasBitmap = false,
-        IsDelegatedShortRun = true,
+        ShortRunKind = MediumShortRunKind.Delegated,
         MedRowType12 = 2,
         MedField14 = 0x0200,
         MedPinned16 = 0xFFFF

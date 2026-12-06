@@ -1117,4 +1117,157 @@ public sealed class InPlaceParserUnitTests
         BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(16, 4), crc);
         dev.Write(myLba * 512, hdr);
     }
+
+    [Fact]
+    public void MediumAllocShortRun_Classify_CoversStandardFlaggedPinnedAndUnknownVariants()
+    {
+        // Standard m12 == 0x0002 variants
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Delegated,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0002, m14: 0x0200, m16: 0xFFFF, bandCount: 5));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.AllFree,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0x4000, m12: 0x0002, m14: 0x0200, m16: 0, bandCount: 1));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.AllFree,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0xFFFF, m12: 0x0002, m14: 0x0200, m16: 0, bandCount: 10));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FullData,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0002, m14: 0x0200, m16: 0, bandCount: 2));
+
+        // Real Windows 11 ReFS 3.14 Band 6 variant: m12=0x0002, m10=0, m16=0x0074 (116 pinned clusters), bandCount=1
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FullPinned,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0002, m14: 0x0200, m16: 0x0074, bandCount: 1));
+        // Multi-band FullPinned is rejected conservatively as Unknown so m16 is never mis-split across bands
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0002, m14: 0x0200, m16: 0x0074, bandCount: 2));
+        // Contradictory m10 > 0 && m16 > 0 -> Unknown
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 100, m12: 0x0002, m14: 0x0200, m16: 4, bandCount: 1));
+
+        // Flagged short-run variants (m12 == 0x0006 / 0x000A, bit 1 set + extra ReFS flags)
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFree,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0x4000, m12: 0x0006, m14: 0x0200, m16: 0, bandCount: 2));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFull,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0006, m14: 0x0200, m16: 0, bandCount: 1));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFull,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0006, m14: 0x0200, m16: 0xFFFF, bandCount: 3));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.FullPinned,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0006, m14: 0x0200, m16: 0x0020, bandCount: 1));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 10, m12: 0x0006, m14: 0x0200, m16: 0xFFFF, bandCount: 1));
+
+        // Non-short-run m12 (bit 1 clear) or bandCount == 0 -> Unknown
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0000, m14: 0x0200, m16: 0, bandCount: 1));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0001, m14: 0x0200, m16: 0, bandCount: 1));
+        Assert.Equal(ReFsInPlaceShrinker.MediumShortRunKind.Unknown,
+            ReFsInPlaceShrinker.ClassifyMediumShortRun(m10: 0, m12: 0x0002, m14: 0x0200, m16: 0, bandCount: 0));
+    }
+
+    [Fact]
+    public void BuildMediumAllocatorLeafRows_PreservesFullPinnedAndFlaggedVariants_AndThrowsInsteadOfLoopingOnInvalidStates()
+    {
+        const uint cpc = 16384;
+        var bm0 = new byte[2048];
+        bm0[0] = 0xFF; // 8 allocated bits -> 16376 free
+        var bmTail = new byte[2048];
+        bmTail[2047] = 0xF0; // 4 allocated bits -> 16380 free
+
+        // Layout mirrors real refs-4g-lowreclaim.vhdx including Band 6 FullPinned (m16=0x0074),
+        // plus FlaggedFree (m12=0x0006), FlaggedFull (m12=0x0006, m16=0xFFFF / 0), FullData, and >3-band AllFree saturation.
+        var bands = new ReFsInPlaceShrinker.MutableBandState[]
+        {
+            // Band 0: system bitmap (m16=172)
+            new() { Band = 0, Flags14 = 0x0001, HasBitmap = true, BitmapBytes = bm0, MedRowType12 = 1, MedField14 = 0x0218, MedPinned16 = 172 },
+            // Bands 1..2: Delegated short run (m16=0xFFFF)
+            new() { Band = 1, Flags14 = 0x4001, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.Delegated, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0xFFFF },
+            new() { Band = 2, Flags14 = 0x4001, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.Delegated, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0xFFFF },
+            // Band 3: FullPinned single band (EXACT Band 6 bug trigger: m12=2, m14=0x0200, m16=0x0074!)
+            new() { Band = 3, Flags14 = 0x4001, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FullPinned, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0x0074 },
+            // Band 4..5: FullData short run
+            new() { Band = 4, Flags14 = 0x4000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FullData, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 5, Flags14 = 0x4000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FullData, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            // Bands 6..7: FlaggedFree (m12=0x0006)
+            new() { Band = 6, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFree, MedRowType12 = 6, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 7, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFree, MedRowType12 = 6, MedField14 = 0x0200, MedPinned16 = 0 },
+            // Band 8: FlaggedFull delegated (m12=0x0006, m16=0xFFFF)
+            new() { Band = 8, Flags14 = 0x4200, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFull, MedRowType12 = 6, MedField14 = 0x0200, MedPinned16 = 0xFFFF },
+            // Band 9: FlaggedFull non-delegated (m12=0x0006, m16=0) -> MUST NOT coalesce with Band 8!
+            new() { Band = 9, Flags14 = 0x4000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.FlaggedFull, MedRowType12 = 6, MedField14 = 0x0200, MedPinned16 = 0 },
+            // Bands 10..14 (5 bands): AllFree -> m10 saturates at 0xFFFF
+            new() { Band = 10, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.AllFree, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 11, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.AllFree, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 12, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.AllFree, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 13, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.AllFree, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            new() { Band = 14, Flags14 = 0x2000, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.AllFree, MedRowType12 = 2, MedField14 = 0x0200, MedPinned16 = 0 },
+            // Band 15: Tail system bitmap (m16=4)
+            new() { Band = 15, Flags14 = 0x0001, HasBitmap = true, BitmapBytes = bmTail, MedRowType12 = 1, MedField14 = 0x0218, MedPinned16 = 4 },
+        };
+
+        // Check AllocatedClusters semantics across every variant
+        Assert.Equal(8UL, bands[0].AllocatedClusters);
+        Assert.Equal(16384UL, bands[1].AllocatedClusters);
+        Assert.Equal(16384UL, bands[3].AllocatedClusters); // FullPinned MUST report 16384 (non-empty!)
+        Assert.Equal(16384UL, bands[4].AllocatedClusters);
+        Assert.Equal(0UL, bands[6].AllocatedClusters);
+        Assert.Equal(0UL, bands[10].AllocatedClusters);
+
+        var rows = ReFsInPlaceShrinker.BuildMediumAllocatorLeafRows(
+            bands,
+            (ulong)bands.Length,
+            cpc,
+            out var totalFree,
+            out var totalSysReserved);
+
+        // Expect exactly 9 distinct leaf rows:
+        // [0]=Band0 bitmap, [1]=Bands 1..2 Delegated, [2]=Band 3 FullPinned(0x0074), [3]=Bands 4..5 FullData,
+        // [4]=Bands 6..7 FlaggedFree(m12=6), [5]=Band 8 FlaggedFull(m12=6,0xFFFF), [6]=Band 9 FlaggedFull(m12=6,0),
+        // [7]=Bands 10..14 AllFree(5 bands, sat m10=0xFFFF), [8]=Band 15 tail bitmap
+        Assert.Equal(9, rows.Count);
+
+        // Verify Band 3 FullPinned row verbatim
+        var pinnedRow = rows[2];
+        Assert.Equal(24, pinnedRow.Value.Length);
+        Assert.Equal(3UL * cpc, BinaryPrimitives.ReadUInt64LittleEndian(pinnedRow.Key.AsSpan(0, 8)));
+        Assert.Equal((ulong)cpc, BinaryPrimitives.ReadUInt64LittleEndian(pinnedRow.Key.AsSpan(8, 8)));
+        Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16LittleEndian(pinnedRow.Value.AsSpan(0x10, 2)));
+        Assert.Equal((ushort)2, BinaryPrimitives.ReadUInt16LittleEndian(pinnedRow.Value.AsSpan(0x12, 2)));
+        Assert.Equal((ushort)0x0200, BinaryPrimitives.ReadUInt16LittleEndian(pinnedRow.Value.AsSpan(0x14, 2)));
+        Assert.Equal((ushort)0x0074, BinaryPrimitives.ReadUInt16LittleEndian(pinnedRow.Value.AsSpan(0x16, 2)));
+
+        // Verify FlaggedFree (m12=6) & FlaggedFull separation
+        Assert.Equal((ushort)6, BinaryPrimitives.ReadUInt16LittleEndian(rows[4].Value.AsSpan(0x12, 2)));
+        Assert.Equal(2UL * cpc, BinaryPrimitives.ReadUInt64LittleEndian(rows[4].Key.AsSpan(8, 8)));
+        Assert.Equal((ushort)0xFFFF, BinaryPrimitives.ReadUInt16LittleEndian(rows[5].Value.AsSpan(0x16, 2)));
+        Assert.Equal((ushort)0x0000, BinaryPrimitives.ReadUInt16LittleEndian(rows[6].Value.AsSpan(0x16, 2)));
+
+        // Verify >3-band AllFree m10 saturation at 0xFFFF
+        Assert.Equal((ushort)0xFFFF, BinaryPrimitives.ReadUInt16LittleEndian(rows[7].Value.AsSpan(0x10, 2)));
+        Assert.Equal(5UL * cpc, BinaryPrimitives.ReadUInt64LittleEndian(rows[7].Key.AsSpan(8, 8)));
+
+        // Verify exact arithmetic totals:
+        // Free = 16376 (Band0) + 2*16384 (FlaggedFree) + 5*16384 (AllFree) + 16380 (Band15)
+        Assert.Equal(16376UL + 7UL * cpc + 16380UL, totalFree);
+        // SysReserved = 172 (Band0) + 2*16384 (Delegated) + 116 (FullPinned Band3) + 1*16384 (FlaggedFull 0xFFFF Band8) + 4 (Band15)
+        Assert.Equal(172UL + 2UL * cpc + 0x0074UL + cpc + 4UL, totalSysReserved);
+
+        // Anti-infinite-loop guarantees: every invalid/unclassified state throws InvalidDataException immediately!
+        Assert.Throws<InvalidDataException>(() => ReFsInPlaceShrinker.BuildMediumAllocatorLeafRows(
+            [new() { Band = 0, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.Unknown, MedRowType12 = 0x99 }],
+            1, cpc, out _, out _));
+
+        Assert.Throws<InvalidDataException>(() => ReFsInPlaceShrinker.BuildMediumAllocatorLeafRows(
+            [new() { Band = 0, HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.None }],
+            1, cpc, out _, out _));
+
+        Assert.Throws<InvalidDataException>(() => ReFsInPlaceShrinker.BuildMediumAllocatorLeafRows(
+            [new() { Band = 0, HasBitmap = true, BitmapBytes = new byte[1024] }],
+            1, cpc, out _, out _));
+
+        Assert.Throws<InvalidDataException>(() => ReFsInPlaceShrinker.BuildMediumAllocatorLeafRows(
+            [null!],
+            1, cpc, out _, out _));
+
+        // Unknown short run conservatively reports AllocatedClusters == 16384 so it can never be mistaken for free
+        var unknownState = new ReFsInPlaceShrinker.MutableBandState { HasBitmap = false, ShortRunKind = ReFsInPlaceShrinker.MediumShortRunKind.Unknown };
+        Assert.Equal(16384UL, unknownState.AllocatedClusters);
+    }
 }
