@@ -20,15 +20,21 @@ namespace ShrinkDevDrive.Tests;
 public sealed class Wave1StorageHardeningTests : IDisposable
 {
     private readonly string _tempDir;
+    private readonly string? _prevActiveTxDir;
 
     public Wave1StorageHardeningTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-W1-{Guid.NewGuid():N}");
+        var activeTxDir = Path.Combine(_tempDir, "active-tx-index");
         Directory.CreateDirectory(_tempDir);
+        Directory.CreateDirectory(activeTxDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = activeTxDir;
     }
 
     public void Dispose()
     {
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
         try
         {
             if (Directory.Exists(_tempDir))

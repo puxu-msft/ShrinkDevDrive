@@ -22,15 +22,21 @@ public sealed class Round2TrackBFixTests : IDisposable
 {
     private const ulong OneMiB = 1024UL * 1024UL;
     private readonly string _tempDir;
+    private readonly string? _prevActiveTxDir;
 
     public Round2TrackBFixTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-R2B-{Guid.NewGuid():N}");
+        var activeTxDir = Path.Combine(_tempDir, "active-tx-index");
         Directory.CreateDirectory(_tempDir);
+        Directory.CreateDirectory(activeTxDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = activeTxDir;
     }
 
     public void Dispose()
     {
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
         try
         {
             if (Directory.Exists(_tempDir))

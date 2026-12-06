@@ -384,6 +384,9 @@ public static class FileIdentityHelper
     private static readonly AsyncLocal<Func<string, (PathExistenceProbeResult Result, int Win32Error)>?> PathExistenceProbeOverrideLocal = new();
     private static readonly AsyncLocal<Func<string, ulong>?> StrictFreeSpaceOverrideLocal = new();
     private static readonly AsyncLocal<Func<string, (bool Ok, string? VolumeGuidRoot, ulong VolumeSerial)>?> VolumeIdentityOverrideLocal = new();
+    internal static readonly TimeSpan DefaultStaleActiveTransactionGracePeriod = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan ThrottledPruneInterval = TimeSpan.FromMinutes(5);
+    private static long _lastDefaultDirPruneUtcTicks;
 
     internal static string? ActiveTransactionIndexDirectoryOverrideForTest
     {
@@ -779,6 +782,237 @@ public static class FileIdentityHelper
         {
             TryFlushDirectoryMetadata(dir);
         }
+    }
+
+    /// <summary>
+    /// Safely prunes stale active-transaction index files (<c>tx-*.json</c>) whose recorded target VHDX and all
+    /// sidecar artifact paths (<c>OriginalVhdxPath</c>, <c>WorkingVhdxPath</c>, <c>CheckpointPath</c>,
+    /// <c>UndoJournalPath</c>, <c>MiniUndoJournalPath</c>) are ALL provably absent
+    /// (<c>ERROR_FILE_NOT_FOUND</c> / <c>ERROR_PATH_NOT_FOUND</c> on an online, accessible volume root),
+    /// AND whose record either exceeds <paramref name="gracePeriod"/> or points into an explicitly deleted
+    /// subdirectory beneath the OS temporary folder.
+    /// Fail-closed: NEVER deletes corrupt/unreadable records, filename-mismatched records, records whose drive
+    /// root is offline/inaccessible, records where any probe returns access/IO error, or records where any
+    /// single referenced path still exists on disk (SR-01).
+    /// </summary>
+    public static int PruneStaleActiveTransactionRecords(
+        TimeSpan? gracePeriod = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        var dir = GetActiveTransactionIndexDirectory();
+        if (ProbePathExistence(dir, out _) != PathExistenceProbeResult.ExistsDirectory)
+        {
+            return 0;
+        }
+
+        string[] indexFiles;
+        try
+        {
+            indexFiles = Directory.GetFiles(dir, "tx-*.json", SearchOption.TopDirectoryOnly);
+        }
+        catch
+        {
+            return 0;
+        }
+
+        if (indexFiles.Length == 0)
+        {
+            return 0;
+        }
+
+        var effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
+        var effectiveGrace = gracePeriod ?? DefaultStaleActiveTransactionGracePeriod;
+        var pruned = 0;
+
+        foreach (var indexPath in indexFiles)
+        {
+            if (!CanSafelyPruneActiveTransactionIndex(indexPath, effectiveNow, effectiveGrace))
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(indexPath);
+                pruned++;
+            }
+            catch
+            {
+                // Best-effort cleanup: never fail caller if file was concurrently deleted or locked.
+            }
+        }
+
+        if (pruned > 0)
+        {
+            TryFlushDirectoryMetadata(dir);
+        }
+
+        return pruned;
+    }
+
+    /// <summary>
+    /// Low-frequency best-effort wrapper invoked before transaction startup and after clean completion
+    /// so stale active-transaction index entries do not accumulate unboundedly in %LOCALAPPDATA%.
+    /// </summary>
+    internal static int TryPruneStaleActiveTransactionRecordsThrottled()
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(ActiveTransactionIndexDirectoryOverrideForTest))
+            {
+                var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+                var lastTicks = Volatile.Read(ref _lastDefaultDirPruneUtcTicks);
+                if (lastTicks != 0 && (nowTicks - lastTicks) < ThrottledPruneInterval.Ticks)
+                {
+                    return 0;
+                }
+                if (Interlocked.CompareExchange(ref _lastDefaultDirPruneUtcTicks, nowTicks, lastTicks) != lastTicks)
+                {
+                    return 0;
+                }
+            }
+
+            return PruneStaleActiveTransactionRecords();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static bool CanSafelyPruneActiveTransactionIndex(
+        string indexPath,
+        DateTimeOffset nowUtc,
+        TimeSpan gracePeriod)
+    {
+        ActiveFileTransactionRecord? parsed;
+        DateTimeOffset fileLastWriteUtc;
+        try
+        {
+            if (ProbePathExistence(indexPath, out _) != PathExistenceProbeResult.ExistsFile)
+            {
+                return false;
+            }
+
+            fileLastWriteUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(indexPath), TimeSpan.Zero);
+            var json = File.ReadAllText(indexPath);
+            parsed = JsonSerializer.Deserialize<ActiveFileTransactionRecord>(json, ActiveTxJsonOptions);
+        }
+        catch
+        {
+            // Preserve unreadable/corrupt active-tx records fail-closed for manual inspection (SR-01).
+            return false;
+        }
+
+        if (parsed is null
+            || parsed.Version != ActiveFileTransactionRecord.CurrentVersion
+            || parsed.TransactionId == Guid.Empty
+            || !parsed.TargetFileIdentity.IsValid
+            || string.IsNullOrWhiteSpace(parsed.OriginalVhdxPath))
+        {
+            return false;
+        }
+
+        var expectedFileName = $"tx-{ComputeFullIdentityHash(parsed.TargetFileIdentity)}.json";
+        if (!string.Equals(Path.GetFileName(indexPath), expectedFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var recordTimestamp = parsed.UpdatedUtc != default
+            ? parsed.UpdatedUtc
+            : parsed.CreatedUtc;
+        var latestTimestamp = recordTimestamp > fileLastWriteUtc ? recordTimestamp : fileLastWriteUtc;
+        var pastGrace = gracePeriod <= TimeSpan.Zero || (nowUtc - latestTimestamp) >= gracePeriod;
+        var deletedTempDir = IsInExplicitlyDeletedTempSubdirectory(parsed.OriginalVhdxPath);
+        if (!pastGrace && !deletedTempDir)
+        {
+            return false;
+        }
+
+        return IsPathProvablyAbsentOnOnlineVolume(parsed.OriginalVhdxPath)
+            && IsOptionalPathProvablyAbsentOnOnlineVolume(parsed.WorkingVhdxPath)
+            && IsOptionalPathProvablyAbsentOnOnlineVolume(parsed.CheckpointPath)
+            && IsOptionalPathProvablyAbsentOnOnlineVolume(parsed.UndoJournalPath)
+            && IsOptionalPathProvablyAbsentOnOnlineVolume(parsed.MiniUndoJournalPath);
+    }
+
+    private static bool IsInExplicitlyDeletedTempSubdirectory(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var tempRoot = Path.GetFullPath(Path.GetTempPath())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            if (ProbePathExistence(tempRoot, out _) != PathExistenceProbeResult.ExistsDirectory)
+            {
+                return false;
+            }
+
+            var fullPath = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                return false;
+            }
+
+            // Must reside inside a dedicated subdirectory strictly beneath %TEMP% (never %TEMP% itself).
+            if (!dir.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) || dir.Length <= tempRoot.Length)
+            {
+                return false;
+            }
+
+            var probe = ProbePathExistence(dir, out var err);
+            return probe == PathExistenceProbeResult.NotFound
+                && err is ErrorFileNotFound or ErrorPathNotFound;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsOptionalPathProvablyAbsentOnOnlineVolume(string? path)
+        => string.IsNullOrWhiteSpace(path) || IsPathProvablyAbsentOnOnlineVolume(path);
+
+    private static bool IsPathProvablyAbsentOnOnlineVolume(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string fullPath;
+        string? root;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+            root = Path.GetPathRoot(fullPath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return false;
+        }
+
+        // Fail-closed: an offline/unmounted or ACL-denied volume root must NEVER be treated as deleted files.
+        if (ProbePathExistence(root, out _) != PathExistenceProbeResult.ExistsDirectory)
+        {
+            return false;
+        }
+
+        var probe = ProbePathExistence(fullPath, out var err);
+        return probe == PathExistenceProbeResult.NotFound
+            && err is ErrorFileNotFound or ErrorPathNotFound;
     }
 
     /// <summary>

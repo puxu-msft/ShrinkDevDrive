@@ -15,15 +15,21 @@ namespace ShrinkDevDrive.Tests;
 public sealed class ReFsScanPerformanceTests : IDisposable
 {
     private readonly string _tempDir;
+    private readonly string? _prevActiveTxDir;
 
     public ReFsScanPerformanceTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-PerfUnit-{Guid.NewGuid():N}");
+        var activeTxDir = Path.Combine(_tempDir, "active-tx-index");
         Directory.CreateDirectory(_tempDir);
+        Directory.CreateDirectory(activeTxDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = activeTxDir;
     }
 
     public void Dispose()
     {
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
         if (Directory.Exists(_tempDir))
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { /* ignore */ }

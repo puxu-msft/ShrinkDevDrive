@@ -11,8 +11,27 @@ using ShrinkDevDrive.Tests.Infrastructure;
 namespace ShrinkDevDrive.Tests;
 
 [Trait(TestLayers.TraitName, TestLayers.Unit)]
-public sealed class InPlaceParserUnitTests
+public sealed class InPlaceParserUnitTests : IDisposable
 {
+    private readonly string _activeTxTempDir;
+    private readonly string? _prevActiveTxDir;
+
+    public InPlaceParserUnitTests()
+    {
+        _activeTxTempDir = Path.Combine(Path.GetTempPath(), $"ShrinkDevDrive-ParserActiveTx-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_activeTxTempDir);
+        _prevActiveTxDir = FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest;
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _activeTxTempDir;
+    }
+
+    public void Dispose()
+    {
+        FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = _prevActiveTxDir;
+        if (Directory.Exists(_activeTxTempDir))
+        {
+            try { Directory.Delete(_activeTxTempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
     [Fact]
     public void VhdxChecksums_Crc32C_MatchesStandardTestVector()
     {
