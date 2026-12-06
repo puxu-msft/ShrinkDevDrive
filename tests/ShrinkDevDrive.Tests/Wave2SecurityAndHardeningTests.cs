@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using ShrinkDevDrive.App;
 using ShrinkDevDrive.App.Bridge;
@@ -591,14 +592,90 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
         const string staticEchoScript = """
             $ErrorActionPreference = 'Stop'
             $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
-            [PSCustomObject]@{ label = [string]$p.label } | ConvertTo-Json -Compress
+            [PSCustomObject]@{
+                label = [string]$p.label
+                consoleCodePage = [Console]::OutputEncoding.CodePage
+                outputCodePage = $OutputEncoding.CodePage
+                preambleLength = [Console]::OutputEncoding.GetPreamble().Length
+            } | ConvertTo-Json -Compress
             """;
         var paramJson = JsonSerializer.Serialize(new { label = hostileLabel });
         var run = VolumeService.RunStaticPowerShell(staticEchoScript, paramJson, CancellationToken.None);
+        Assert.False(run.StdOut.StartsWith('\uFEFF'), "PowerShell UTF-8 stdout must not emit a UTF-8 BOM.");
         var trimmedOut = run.StdOut.Trim();
         Assert.StartsWith("{\"label\":", trimmedOut, StringComparison.Ordinal);
         using var doc = JsonDocument.Parse(trimmedOut);
         Assert.Equal(hostileLabel, doc.RootElement.GetProperty("label").GetString());
+        Assert.Equal(65001, doc.RootElement.GetProperty("consoleCodePage").GetInt32());
+        Assert.Equal(65001, doc.RootElement.GetProperty("outputCodePage").GetInt32());
+        Assert.Equal(0, doc.RootElement.GetProperty("preambleLength").GetInt32());
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public void Sr23_VolumeService_EncodeUtf8PowerShellScript_RejectsBlankAndPrependsUtf8NoBomPreamble()
+    {
+        Assert.Throws<ArgumentNullException>(() => VolumeService.EncodeUtf8PowerShellScript(null!));
+        Assert.Throws<ArgumentException>(() => VolumeService.EncodeUtf8PowerShellScript("   "));
+
+        const string body = "$ErrorActionPreference = 'Stop'\r\n'ok'";
+        var encoded = VolumeService.EncodeUtf8PowerShellScript(body);
+        var decoded = Encoding.Unicode.GetString(Convert.FromBase64String(encoded));
+
+        Assert.Contains("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)", decoded, StringComparison.Ordinal);
+        Assert.Contains("$OutputEncoding = [Console]::OutputEncoding", decoded, StringComparison.Ordinal);
+        Assert.EndsWith(body, decoded, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public async Task Sr23_VolumeService_EncodeUtf8PowerShellScript_PreservesUnicodeJsonAndNoBom_UnderCp437OemCodePage()
+    {
+        const string unicodePayload = "Dev\u2018s \u201CDrive\u201D'; $(Write-Output PWNED) `n \u5F00\u53D1\u76D8\u5377\u6807 \U0001F680";
+        const string script = """
+            $ErrorActionPreference = 'Stop'
+            $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
+            [PSCustomObject]@{
+                label = [string]$p.label
+                consoleCodePage = [Console]::OutputEncoding.CodePage
+                outputCodePage = $OutputEncoding.CodePage
+                preambleLength = [Console]::OutputEncoding.GetPreamble().Length
+            } | ConvertTo-Json -Compress
+            """;
+
+        var encoded = VolumeService.EncodeUtf8PowerShellScript(script);
+        var cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var psPath = VolumeService.GetTrustedPowerShellPath();
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = cmdPath,
+            Arguments = $"/d /c \"chcp 437 >nul && \"{psPath}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}\"",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.Environment["SHRINKDEVDRIVE_PS_PARAMS"] = JsonSerializer.Serialize(new { label = unicodePayload });
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start cmd.exe for CP437 regression test.");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var stdOutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+        var stdErrTask = proc.StandardError.ReadToEndAsync(cts.Token);
+        await proc.WaitForExitAsync(cts.Token);
+        var stdOut = await stdOutTask;
+        var stdErr = await stdErrTask;
+
+        Assert.True(proc.ExitCode == 0, $"CP437 PowerShell exited with code {proc.ExitCode}. StdErr: {stdErr.Trim()} StdOut: {stdOut.Trim()}");
+        Assert.False(stdOut.StartsWith('\uFEFF'), "CP437 PowerShell UTF-8 stdout must not emit a UTF-8 BOM.");
+
+        using var doc = JsonDocument.Parse(stdOut.Trim());
+        Assert.Equal(unicodePayload, doc.RootElement.GetProperty("label").GetString());
+        Assert.Equal(65001, doc.RootElement.GetProperty("consoleCodePage").GetInt32());
+        Assert.Equal(65001, doc.RootElement.GetProperty("outputCodePage").GetInt32());
+        Assert.Equal(0, doc.RootElement.GetProperty("preambleLength").GetInt32());
     }
 
     // -------------------------------------------------------------------------

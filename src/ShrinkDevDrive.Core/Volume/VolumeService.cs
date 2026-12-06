@@ -1783,6 +1783,23 @@ public sealed partial class VolumeService : IVolumeService
         throw new ArgumentException($"Unsupported volume target path format: '{value}'.", paramName);
     }
 
+    private const string Utf8PowerShellOutputPreamble =
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n" +
+        "$OutputEncoding = [Console]::OutputEncoding\r\n";
+
+    /// <summary>
+    /// Prepends a BOM-free UTF-8 output encoding preamble so Windows PowerShell 5.1 emits UTF-8
+    /// to redirected stdout/stderr regardless of the host OEM code page (e.g. CP437 / CP936),
+    /// then Base64-encodes the wrapped script in UTF-16LE for <c>-EncodedCommand</c>.
+    /// Callers must pass scripts without top-level <c>param(...)</c> or <c>using</c> statements.
+    /// </summary>
+    internal static string EncodeUtf8PowerShellScript(string script)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(script);
+        var wrapped = Utf8PowerShellOutputPreamble + script;
+        return Convert.ToBase64String(Encoding.Unicode.GetBytes(wrapped));
+    }
+
     internal static ProcessRunResult RunStaticPowerShell(
         string staticScript,
         string jsonParamPayload,
@@ -1790,7 +1807,7 @@ public sealed partial class VolumeService : IVolumeService
         bool requiresStoragePostStateVerificationOnCancel = false,
         string? storageOperationName = null)
     {
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(staticScript));
+        var encoded = EncodeUtf8PowerShellScript(staticScript);
         var env = new Dictionary<string, string>
         {
             ["SHRINKDEVDRIVE_PS_PARAMS"] = jsonParamPayload

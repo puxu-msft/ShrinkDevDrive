@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
@@ -341,7 +340,7 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
 
         try
         {
-            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            var encoded = VolumeService.EncodeUtf8PowerShellScript(script);
             var run = VolumeService.RunProcess(
                 VolumeService.GetTrustedPowerShellPath(),
                 ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
