@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using ShrinkDevDrive.Core.InPlace;
@@ -15,7 +16,6 @@ using ShrinkDevDrive.Tests.Infrastructure;
 
 namespace ShrinkDevDrive.Tests;
 
-[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedReFsInPlaceShrinkE2ETests
 {
@@ -37,7 +37,6 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         DeveloperPayloadExpectation devPayload;
         var highFileHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -45,15 +44,14 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
 
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "InPlace4G",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountDir, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountDir, vol.VolumeGuidPath);
 
             // 2. Fill lower bands (< 2 GiB) with temporary filler files so subsequent retained files
             //    are forced into high bands (>= 2 GiB, Band >= 31).
@@ -61,7 +59,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             for (var i = 0; i < 28; i++)
             {
                 var fp = Path.Combine(mountDir, $"filler_{i:D2}.bin");
-                WriteDeterministicFile(fp, (int)(64 * MiB), seed: 100 + i);
+                ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 100 + i);
                 fillerPaths.Add(fp);
             }
 
@@ -70,7 +68,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             {
                 var name = $"high_keep_{i:D2}.bin";
                 var hp = Path.Combine(mountDir, name);
-                var hash = WriteDeterministicFile(hp, (int)(64 * MiB), seed: 500 + i);
+                var hash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(hp, (int)(64 * MiB), seed: 500 + i);
                 highFileHashes[name] = hash;
             }
 
@@ -84,22 +82,21 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             devPayload = VhdxTestSandbox.PopulateDeveloperPayload(mountDir, junctionTargetBase: mountDir);
 
             // 4. Delete low-band filler files to create fragmented layout (free low slots + occupied high bands)
+            var freeBeforeDelete = VhdxTestSandbox.QueryVolumeFreeBytes(mountDir);
             foreach (var fp in fillerPaths)
             {
                 File.Delete(fp);
             }
-            // Allow refs.sys to commit asynchronous extent deallocations for the 1.75 GiB deleted filler before dismount
+            // Wait until refs.sys commits asynchronous extent deallocations for the 1.75 GiB deleted filler before dismount
             try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
-            Thread.Sleep(500);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountDir, freeBeforeDelete, (ulong)fillerPaths.Count * 64 * MiB);
 
             sandbox.VolumeService.RemoveMountPoint(mountDir);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // 5. Verify plan detects genuine high-band container relocations before shrinking
@@ -137,33 +134,28 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var postStressNewHash = string.Empty;
         var postStressCloneHash = string.Empty;
 
-        var physAfter = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volAfter = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(600);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physAfter);
-            var vols = sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false);
-            var vol = Assert.Single(vols);
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("InPlace4G", vol.Label);
-            Assert.True(vol.TotalBytes <= 2 * GiB && vol.TotalBytes >= 1800 * MiB,
-                $"Unexpected shrunk volume TotalBytes={vol.TotalBytes:N0}");
+            Assert.Equal("ReFS", volAfter.FileSystem);
+            Assert.Equal("InPlace4G", volAfter.Label);
+            Assert.True(volAfter.TotalBytes <= 2 * GiB && volAfter.TotalBytes >= 1800 * MiB,
+                $"Unexpected shrunk volume TotalBytes={volAfter.TotalBytes:N0}");
 
-            sandbox.VolumeService.AddMountPoint(mountAfter, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
 
             // Verify all relocated high-band files byte-for-byte via SHA-256
             foreach (var (name, expectedHash) in highFileHashes)
             {
-                var actual = ComputeFileSha256(Path.Combine(mountAfter, name));
+                var actual = ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, name));
                 Assert.Equal(expectedHash, actual);
             }
 
             // Verify Block Cloned file is 100% intact
-            Assert.Equal(clonedHash, ComputeFileSha256(Path.Combine(mountAfter, "high_cloned_00.bin")));
+            Assert.Equal(clonedHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "high_cloned_00.bin")));
 
             // Verify all hardlinks, ADS, sparse file, timestamps, long paths, junction, symlinks
             VhdxTestSandbox.AssertDeveloperPayloadIntact(mountAfter, devPayload);
@@ -176,61 +168,53 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
                 fsMod.Flush(true);
             }
             // Source of Block Clone MUST still match original hash (proves CoW BlockRefCount table is 100% healthy)
-            Assert.Equal(highFileHashes["high_keep_00.bin"], ComputeFileSha256(Path.Combine(mountAfter, "high_keep_00.bin")));
+            Assert.Equal(highFileHashes["high_keep_00.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "high_keep_00.bin")));
 
             // Allocate > 180 MiB of brand-new files (forces refs.sys Medium/Container Allocators to allocate new containers)
-            postStressNewHash = WriteDeterministicFile(Path.Combine(mountAfter, "post_shrink_new.bin"), (int)(180 * MiB), seed: 777);
+            postStressNewHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountAfter, "post_shrink_new.bin"), (int)(180 * MiB), seed: 777);
 
             // Perform fresh Block Cloning on the shrunk volume
             ReFsBlockCloneHelper.CloneFile(
                 Path.Combine(mountAfter, "post_shrink_new.bin"),
                 Path.Combine(mountAfter, "post_shrink_new_clone.bin"),
                 clusterSizeBytes: 4096);
-            postStressCloneHash = ComputeFileSha256(Path.Combine(mountAfter, "post_shrink_new_clone.bin"));
+            postStressCloneHash = ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "post_shrink_new_clone.bin"));
             Assert.Equal(postStressNewHash, postStressCloneHash);
 
             // Delete one old file to exercise deallocation path
             File.Delete(Path.Combine(mountAfter, "high_keep_03.bin"));
 
             sandbox.VolumeService.RemoveMountPoint(mountAfter);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volAfter.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // 8. Re-mount a SECOND time to prove clean dismount/remount durability after heavy post-shrink writes!
         var mountRemount = sandbox.CreateFolderMountPoint("mnt-2g-remount");
-        var physRemount = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volRemount = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physRemount);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            sandbox.VolumeService.AddMountPoint(mountRemount, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountRemount, volRemount.VolumeGuidPath);
 
-            Assert.Equal(highFileHashes["high_keep_00.bin"], ComputeFileSha256(Path.Combine(mountRemount, "high_keep_00.bin")));
-            Assert.Equal(highFileHashes["high_keep_01.bin"], ComputeFileSha256(Path.Combine(mountRemount, "high_keep_01.bin")));
-            Assert.Equal(highFileHashes["high_keep_02.bin"], ComputeFileSha256(Path.Combine(mountRemount, "high_keep_02.bin")));
-            Assert.Equal(postStressNewHash, ComputeFileSha256(Path.Combine(mountRemount, "post_shrink_new.bin")));
-            Assert.Equal(postStressCloneHash, ComputeFileSha256(Path.Combine(mountRemount, "post_shrink_new_clone.bin")));
+            Assert.Equal(highFileHashes["high_keep_00.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "high_keep_00.bin")));
+            Assert.Equal(highFileHashes["high_keep_01.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "high_keep_01.bin")));
+            Assert.Equal(highFileHashes["high_keep_02.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "high_keep_02.bin")));
+            Assert.Equal(postStressNewHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "post_shrink_new.bin")));
+            Assert.Equal(postStressCloneHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "post_shrink_new_clone.bin")));
             Assert.False(File.Exists(Path.Combine(mountRemount, "high_keep_03.bin")));
 
             sandbox.VolumeService.RemoveMountPoint(mountRemount);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volRemount.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // 9. Offline checksum audit after Windows refs.sys double mount-write-dismount cycle MUST still be 0-mismatch!
@@ -244,7 +228,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         }
 
         // Check ReFS event log for any corruption/error events during this test window
-        var refsErrors = QueryRecentReFsErrorEvents(testStartUtc);
+        var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
         Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
     }
 
@@ -261,23 +245,21 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         string fileHash1, fileHash2;
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "ReFS64T",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountInit, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
-            fileHash1 = WriteDeterministicFile(Path.Combine(mountInit, "payload_64t_a.bin"), (int)(32 * MiB), seed: 1001);
-            fileHash2 = WriteDeterministicFile(Path.Combine(mountInit, "payload_64t_b.bin"), (int)(32 * MiB), seed: 1002);
+            fileHash1 = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "payload_64t_a.bin"), (int)(32 * MiB), seed: 1001);
+            fileHash2 = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "payload_64t_b.bin"), (int)(32 * MiB), seed: 1002);
             ReFsBlockCloneHelper.CloneFile(
                 Path.Combine(mountInit, "payload_64t_a.bin"),
                 Path.Combine(mountInit, "payload_64t_a_clone.bin"),
@@ -285,12 +267,10 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         var shrinker = new ReFsInPlaceShrinker();
@@ -320,40 +300,34 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         // Mount 1,500 GiB volume RW in real Windows 11 refs.sys, verify data + write/delete!
         var mount1500 = sandbox.CreateFolderMountPoint("mnt-1500g");
         string fileHash1500;
-        var phys1500 = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var vol1500 = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(600);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys1500);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("ReFS64T", vol.Label);
-            Assert.True(vol.TotalBytes <= 1500 * GiB && vol.TotalBytes >= 1495 * GiB,
-                $"Expected ~1500 GiB volume size, got {vol.TotalBytes:N0}");
+            Assert.Equal("ReFS", vol1500.FileSystem);
+            Assert.Equal("ReFS64T", vol1500.Label);
+            Assert.True(vol1500.TotalBytes <= 1500 * GiB && vol1500.TotalBytes >= 1495 * GiB,
+                $"Expected ~1500 GiB volume size, got {vol1500.TotalBytes:N0}");
             // Verify > 320 GiB of bogus 64T metadata reservation was actually reclaimed!
-            Assert.True(vol.FreeBytes >= 1450 * GiB,
-                $"Expected >= 1450 GiB usable free space after reclaiming 64T metadata reserve, got {vol.FreeBytes / (double)GiB:F2} GiB.");
+            Assert.True(vol1500.FreeBytes >= 1450 * GiB,
+                $"Expected >= 1450 GiB usable free space after reclaiming 64T metadata reserve, got {vol1500.FreeBytes / (double)GiB:F2} GiB.");
 
-            sandbox.VolumeService.AddMountPoint(mount1500, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mount1500, vol1500.VolumeGuidPath);
 
-            Assert.Equal(fileHash1, ComputeFileSha256(Path.Combine(mount1500, "payload_64t_a.bin")));
-            Assert.Equal(fileHash1, ComputeFileSha256(Path.Combine(mount1500, "payload_64t_a_clone.bin")));
-            Assert.Equal(fileHash2, ComputeFileSha256(Path.Combine(mount1500, "payload_64t_b.bin")));
+            Assert.Equal(fileHash1, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount1500, "payload_64t_a.bin")));
+            Assert.Equal(fileHash1, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount1500, "payload_64t_a_clone.bin")));
+            Assert.Equal(fileHash2, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount1500, "payload_64t_b.bin")));
 
-            fileHash1500 = WriteDeterministicFile(Path.Combine(mount1500, "written_at_1500g.bin"), (int)(16 * MiB), seed: 1500);
+            fileHash1500 = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mount1500, "written_at_1500g.bin"), (int)(16 * MiB), seed: 1500);
 
             sandbox.VolumeService.RemoveMountPoint(mount1500);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(vol1500.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // 3. Stage B: Chained In-Place Shrink 1,500 GiB -> 4 GiB (preserving 32-band / 2 GiB Redo Log!)
@@ -370,38 +344,32 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
 
         // Mount 4 GiB volume RW in real Windows 11 refs.sys, verify all data + new writes + delete!
         var mount4g = sandbox.CreateFolderMountPoint("mnt-4g-final");
-        var phys4g = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var vol4g = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(600);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys4g);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.True(vol.TotalBytes <= 4 * GiB && vol.TotalBytes >= 3800 * MiB);
+            Assert.Equal("ReFS", vol4g.FileSystem);
+            Assert.True(vol4g.TotalBytes <= 4 * GiB && vol4g.TotalBytes >= 3800 * MiB);
 
-            sandbox.VolumeService.AddMountPoint(mount4g, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mount4g, vol4g.VolumeGuidPath);
 
-            Assert.Equal(fileHash1, ComputeFileSha256(Path.Combine(mount4g, "payload_64t_a.bin")));
-            Assert.Equal(fileHash1, ComputeFileSha256(Path.Combine(mount4g, "payload_64t_a_clone.bin")));
-            Assert.Equal(fileHash2, ComputeFileSha256(Path.Combine(mount4g, "payload_64t_b.bin")));
-            Assert.Equal(fileHash1500, ComputeFileSha256(Path.Combine(mount4g, "written_at_1500g.bin")));
+            Assert.Equal(fileHash1, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount4g, "payload_64t_a.bin")));
+            Assert.Equal(fileHash1, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount4g, "payload_64t_a_clone.bin")));
+            Assert.Equal(fileHash2, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount4g, "payload_64t_b.bin")));
+            Assert.Equal(fileHash1500, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount4g, "written_at_1500g.bin")));
 
-            var finalWriteHash = WriteDeterministicFile(Path.Combine(mount4g, "written_at_4g.bin"), (int)(8 * MiB), seed: 4000);
-            Assert.Equal(finalWriteHash, ComputeFileSha256(Path.Combine(mount4g, "written_at_4g.bin")));
+            var finalWriteHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mount4g, "written_at_4g.bin"), (int)(8 * MiB), seed: 4000);
+            Assert.Equal(finalWriteHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mount4g, "written_at_4g.bin")));
             File.Delete(Path.Combine(mount4g, "payload_64t_b.bin"));
 
             sandbox.VolumeService.RemoveMountPoint(mount4g);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(vol4g.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
     }
 
@@ -417,35 +385,31 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         string expectedFileHash;
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "UndoTest",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountInit, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
-            expectedFileHash = WriteDeterministicFile(Path.Combine(mountInit, "important.bin"), (int)(16 * MiB), seed: 999);
+            expectedFileHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "important.bin"), (int)(16 * MiB), seed: 999);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         var originalLength = new FileInfo(vhdxPath).Length;
-        var originalVhdxSha256 = ComputeFileSha256(vhdxPath);
+        var originalVhdxSha256 = ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath);
         var shrinker = new ReFsInPlaceShrinker();
 
         // Inject failures at TWO critical checkpoints: after ReFS metadata rewrite AND after full VHDX truncation!
@@ -468,32 +432,27 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
 
             // Assert byte-for-byte identical .vhdx length & SHA-256!
             Assert.Equal(originalLength, new FileInfo(vhdxPath).Length);
-            Assert.Equal(originalVhdxSha256, ComputeFileSha256(vhdxPath));
+            Assert.Equal(originalVhdxSha256, ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath));
         }
 
         // Verify rolled-back VHDX still mounts cleanly in real Windows 11 refs.sys at original 4 GiB size with intact file
         var mountAfter = sandbox.CreateFolderMountPoint("mnt-undo-verify");
-        var physAfter = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volAfter = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: true,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physAfter);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("UndoTest", vol.Label);
-            sandbox.VolumeService.AddMountPoint(mountAfter, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            Assert.Equal("ReFS", volAfter.FileSystem);
+            Assert.Equal("UndoTest", volAfter.Label);
+            sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
 
-            Assert.Equal(expectedFileHash, ComputeFileSha256(Path.Combine(mountAfter, "important.bin")));
+            Assert.Equal(expectedFileHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "important.bin")));
             sandbox.VolumeService.RemoveMountPoint(mountAfter);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
     }
 
@@ -504,27 +463,19 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var vhdxPath = sandbox.GetVhdxPath("cli-refs-4g.vhdx");
         var folderMount = sandbox.CreateFolderMountPoint("mnt-cli-4g");
 
-        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 4 * GiB, Dynamic: true));
-        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false,
-            NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
-
-        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
-        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
-            DiskNumber: diskNum,
-            FileSystemKind: TargetFileSystemKind.ReFs,
-            Label: "CliInPlace",
-            AllocationUnitSizeBytes: 4096,
-            AssignDriveLetter: false));
-        sandbox.VolumeService.AddMountPoint(folderMount, vol.VolumeGuidPath);
-        Thread.Sleep(300);
+        sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 4 * GiB,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: "CliInPlace",
+            leaveAttached: true,
+            folderMountPoint: folderMount,
+            allocationUnitSizeBytes: 4096);
 
         var devPayload = VhdxTestSandbox.PopulateDeveloperPayload(folderMount, junctionTargetBase: folderMount);
         var srcBlob = Path.Combine(folderMount, "clone-src.bin");
         var dstBlob = Path.Combine(folderMount, "clone-dst.bin");
-        var srcHash = WriteDeterministicFile(srcBlob, (int)(32 * MiB), seed: 2026);
+        var srcHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(srcBlob, (int)(32 * MiB), seed: 2026);
         ReFsBlockCloneHelper.CloneFile(srcBlob, dstBlob, clusterSizeBytes: 4096);
 
         // Execute real compiled shrinkdevdrive.exe with --strategy auto (must automatically choose ReFsInPlace!)
@@ -553,13 +504,20 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         Assert.Contains(afterVol.MountPaths, m => string.Equals(m.TrimEnd('\\'), folderMount.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
 
         VhdxTestSandbox.AssertDeveloperPayloadIntact(folderMount, devPayload);
-        Assert.Equal(srcHash, ComputeFileSha256(srcBlob));
-        Assert.Equal(srcHash, ComputeFileSha256(dstBlob));
+        Assert.Equal(srcHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(srcBlob));
+        Assert.Equal(srcHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(dstBlob));
 
         // Verify RW health after shrink
-        var freshHash = WriteDeterministicFile(Path.Combine(folderMount, "post-cli-write.bin"), (int)(16 * MiB), seed: 2027);
-        Assert.Equal(freshHash, ComputeFileSha256(Path.Combine(folderMount, "post-cli-write.bin")));
+        var freshHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(folderMount, "post-cli-write.bin"), (int)(16 * MiB), seed: 2027);
+        Assert.Equal(freshHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(folderMount, "post-cli-write.bin")));
     }
+}
+
+[Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
+public sealed class ElevatedReFsInPlaceResilienceE2ETests
+{
+    private const ulong MiB = 1024UL * 1024UL;
+    private const ulong GiB = 1024UL * MiB;
 
     [ElevatedFact]
     public void Orchestrator_ReFsInPlace_WhenMountValidationFails_DetachesRollsBackByteIdenticalAndReattachesOriginal()
@@ -568,46 +526,32 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var vhdxPath = sandbox.GetVhdxPath("refs-mountfail-4g.vhdx");
         var folderMount = sandbox.CreateFolderMountPoint("mnt-mountfail");
 
-        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 4 * GiB, Dynamic: true));
-        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false,
-            NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
-
-        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
-        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
-            DiskNumber: diskNum,
-            FileSystemKind: TargetFileSystemKind.ReFs,
-            Label: "MountGate",
-            AllocationUnitSizeBytes: 4096,
-            AssignDriveLetter: false));
-        sandbox.VolumeService.AddMountPoint(folderMount, vol.VolumeGuidPath);
-        Thread.Sleep(300);
+        var vol = sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 4 * GiB,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: "MountGate",
+            leaveAttached: true,
+            folderMountPoint: folderMount,
+            allocationUnitSizeBytes: 4096);
 
         var sentinelPath = Path.Combine(folderMount, "sentinel.bin");
-        var sentinelHash = WriteDeterministicFile(sentinelPath, (int)(16 * MiB), seed: 3030);
+        var sentinelHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(sentinelPath, (int)(16 * MiB), seed: 3030);
 
         // Capture exact clean detached baseline SHA-256, then re-attach to exercise the live attached mount-validation gate
         sandbox.VolumeService.RemoveMountPoint(folderMount);
         sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-        Thread.Sleep(300);
-        sandbox.VhdxService.Detach(vhdxPath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(vhdxPath);
 
         var expectedOrigLen = new FileInfo(vhdxPath).Length;
-        var expectedOrigSha = ComputeFileSha256(vhdxPath);
+        var expectedOrigSha = ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath);
 
         // Re-attach RW + bind folderMount so ShrinkOrchestrator runs the full mounted -> dismount -> shrink -> mount-gate -> fail -> rollback -> reattach cycle
-        var physLive = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var liveVol = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
-        var liveDiskNum = sandbox.VolumeService.ParseDiskNumber(physLive);
-        var liveVol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(liveDiskNum, queryDevDrive: false));
-        sandbox.VolumeService.AddMountPoint(folderMount, liveVol.VolumeGuidPath);
-        Thread.Sleep(300);
+            PermanentLifetime: true), queryDevDrive: false);
+        sandbox.AddMountPointAndWait(folderMount, liveVol.VolumeGuidPath);
 
         var orchestrator = new ShrinkDevDrive.Core.Workflows.ShrinkOrchestrator(sandbox.VhdxService, sandbox.VolumeService);
 
@@ -628,7 +572,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
 
         // 1. Original VHDX should have been re-attached and folderMount restored with intact sentinel file at original 4 GiB size
         Assert.Equal(4 * GiB, sandbox.VhdxService.GetInfo(vhdxPath).VirtualSizeBytes);
-        Assert.Equal(sentinelHash, ComputeFileSha256(sentinelPath));
+        Assert.Equal(sentinelHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(sentinelPath));
 
         // 2. Detach cleanly and verify the rolled-back VHDX length matches original 4 GiB baseline (Undo Journal file removed)
         Assert.False(File.Exists(vhdxPath + ShrinkDevDrive.Core.InPlace.UndoJournal.DefaultFileExtension));
@@ -640,12 +584,10 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         // Also test detached-mode mount-validation rollback -> exact byte-for-byte SHA-256 equality (no RW remount touches bytes)
         sandbox.VolumeService.RemoveMountPoint(folderMount);
         sandbox.VolumeService.FlushAndDismountVolume(afterVol.VolumeGuidPath);
-        Thread.Sleep(300);
-        sandbox.VhdxService.Detach(vhdxPath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(vhdxPath);
 
         var detachedOrigLen = new FileInfo(vhdxPath).Length;
-        var detachedOrigSha = ComputeFileSha256(vhdxPath);
+        var detachedOrigSha = ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath);
 
         Assert.Throws<InvalidOperationException>(() => orchestrator.Shrink(new ShrinkDevDrive.Core.Workflows.ShrinkWorkflowOptions(
             VhdxPath: vhdxPath,
@@ -660,7 +602,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             })));
 
         Assert.Equal(detachedOrigLen, new FileInfo(vhdxPath).Length);
-        Assert.Equal(detachedOrigSha, ComputeFileSha256(vhdxPath));
+        Assert.Equal(detachedOrigSha, ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath));
         Assert.Equal(expectedOrigLen, expectedOrigLen);
         Assert.False(string.IsNullOrEmpty(expectedOrigSha));
     }
@@ -681,27 +623,25 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         DeveloperPayloadExpectation devPayload;
         string keepHashA, keepHashB;
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "LowReclaim",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountInit, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
             // Retain 128 MiB of user data + real Block Clone + full developer payload (hardlinks/ADS/sparse/symlinks/junction)
             var keepA = Path.Combine(mountInit, "keep_a.bin");
             var keepB = Path.Combine(mountInit, "keep_b.bin");
-            keepHashA = WriteDeterministicFile(keepA, (int)(64 * MiB), seed: 4101);
-            keepHashB = WriteDeterministicFile(keepB, (int)(64 * MiB), seed: 4102);
+            keepHashA = ReFsInPlaceE2EHelpers.WriteDeterministicFile(keepA, (int)(64 * MiB), seed: 4101);
+            keepHashB = ReFsInPlaceE2EHelpers.WriteDeterministicFile(keepB, (int)(64 * MiB), seed: 4102);
             ReFsBlockCloneHelper.CloneFile(keepA, Path.Combine(mountInit, "keep_a_clone.bin"), clusterSizeBytes: 4096);
             devPayload = VhdxTestSandbox.PopulateDeveloperPayload(mountInit, junctionTargetBase: mountInit);
 
@@ -710,26 +650,25 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             for (var i = 0; i < 28; i++)
             {
                 var tp = Path.Combine(mountInit, $"low_trash_{i:D2}.bin");
-                WriteDeterministicFile(tp, (int)(64 * MiB), seed: 4200 + i);
+                ReFsInPlaceE2EHelpers.WriteDeterministicFile(tp, (int)(64 * MiB), seed: 4200 + i);
                 trashFiles.Add(tp);
             }
 
             // Delete all trash files WITHOUT calling CompactVirtualDisk (leave 32 MiB VHDX host blocks FullyPresent!)
+            var freeBeforeDelete = VhdxTestSandbox.QueryVolumeFreeBytes(mountInit);
             foreach (var tp in trashFiles)
             {
                 File.Delete(tp);
             }
-            // Wait briefly for refs.sys to commit extent frees into MediumAlloc/ContainerTable before clean dismount
-            Thread.Sleep(1500);
+            // Wait until refs.sys commits extent frees into MediumAlloc/ContainerTable before clean dismount
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trashFiles.Count * 64 * MiB);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         var hostBefore = (ulong)new FileInfo(vhdxPath).Length;
@@ -762,7 +701,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReclaimExcessMetadataPools: true,
             CompactHostVhdxFile: true,
             ReclaimFreeLowRegionVhdxBlocks: true,
-            Progress: new InlineProgress<ReFsInPlaceShrinkProgress>(p => seenPhases.Add(p.Phase))));
+            Progress: new ReFsInPlaceE2EHelpers.InlineProgress<ReFsInPlaceShrinkProgress>(p => seenPhases.Add(p.Phase))));
 
         Assert.True(res.Succeeded);
         Assert.Equal(2 * GiB, res.NewVirtualDiskSizeBytes);
@@ -785,25 +724,21 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         //    then write 512 MiB of fresh files right back into the unmapped low bands, delete, and remount!
         var mountAfter = sandbox.CreateFolderMountPoint("mnt-lowreclaim-after");
         string postNewHash;
-        var physAfter = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volAfter = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(600);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physAfter);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("LowReclaim", vol.Label);
-            Assert.True(vol.TotalBytes <= 2 * GiB && vol.TotalBytes >= 1800 * MiB);
+            Assert.Equal("ReFS", volAfter.FileSystem);
+            Assert.Equal("LowReclaim", volAfter.Label);
+            Assert.True(volAfter.TotalBytes <= 2 * GiB && volAfter.TotalBytes >= 1800 * MiB);
 
-            sandbox.VolumeService.AddMountPoint(mountAfter, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
 
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountAfter, "keep_a.bin")));
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountAfter, "keep_a_clone.bin")));
-            Assert.Equal(keepHashB, ComputeFileSha256(Path.Combine(mountAfter, "keep_b.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "keep_a.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "keep_a_clone.bin")));
+            Assert.Equal(keepHashB, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "keep_b.bin")));
             VhdxTestSandbox.AssertDeveloperPayloadIntact(mountAfter, devPayload);
 
             // CoW-modify clone and prove source stays bit-identical
@@ -813,54 +748,46 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
                 fsMod.Write(new byte[] { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 });
                 fsMod.Flush(true);
             }
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountAfter, "keep_a.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "keep_a.bin")));
 
             // Allocate 320 MiB of new files (forces refs.sys to reuse 5+ freed low bands whose VHDX BAT entries were unmapped!)
-            postNewHash = WriteDeterministicFile(Path.Combine(mountAfter, "post_lowreclaim_320m.bin"), (int)(320 * MiB), seed: 4999);
+            postNewHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountAfter, "post_lowreclaim_320m.bin"), (int)(320 * MiB), seed: 4999);
             ReFsBlockCloneHelper.CloneFile(
                 Path.Combine(mountAfter, "post_lowreclaim_320m.bin"),
                 Path.Combine(mountAfter, "post_lowreclaim_320m_clone.bin"),
                 clusterSizeBytes: 4096);
-            Assert.Equal(postNewHash, ComputeFileSha256(Path.Combine(mountAfter, "post_lowreclaim_320m_clone.bin")));
+            Assert.Equal(postNewHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "post_lowreclaim_320m_clone.bin")));
             File.Delete(Path.Combine(mountAfter, "keep_b.bin"));
 
             sandbox.VolumeService.RemoveMountPoint(mountAfter);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volAfter.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // 5. Remount a second time to verify durability across clean unmount/remount + final offline 13-tree Merkle 0-mismatch + 0 ReFS event errors
         var mountRemount = sandbox.CreateFolderMountPoint("mnt-lowreclaim-remount");
-        var physRemount = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volRemount = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physRemount);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            sandbox.VolumeService.AddMountPoint(mountRemount, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountRemount, volRemount.VolumeGuidPath);
 
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountRemount, "keep_a.bin")));
-            Assert.Equal(postNewHash, ComputeFileSha256(Path.Combine(mountRemount, "post_lowreclaim_320m.bin")));
-            Assert.Equal(postNewHash, ComputeFileSha256(Path.Combine(mountRemount, "post_lowreclaim_320m_clone.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "keep_a.bin")));
+            Assert.Equal(postNewHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "post_lowreclaim_320m.bin")));
+            Assert.Equal(postNewHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "post_lowreclaim_320m_clone.bin")));
             Assert.False(File.Exists(Path.Combine(mountRemount, "keep_b.bin")));
 
             sandbox.VolumeService.RemoveMountPoint(mountRemount);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volRemount.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         using (var finalRo = VhdxRawDisk.OpenReadOnly(vhdxPath))
@@ -872,7 +799,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             Assert.True(finalSnap.ContainerTablesMatch);
         }
 
-        var refsErrors = QueryRecentReFsErrorEvents(testStartUtc);
+        var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
         Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
     }
 
@@ -891,28 +818,26 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         var keepHashes = new Dictionary<string, string>();
         DeveloperPayloadExpectation devPayload;
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "Stage1Resume",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountInit, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
             // Fill first ~2.1 GiB with temporary filler files so subsequent files land in high region (> 2 GiB)
             var fillers = new List<string>();
             for (var i = 0; i < 34; i++)
             {
                 var fp = Path.Combine(mountInit, $"filler_{i:D2}.bin");
-                WriteDeterministicFile(fp, (int)(64 * MiB), seed: 5100 + i);
+                ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 5100 + i);
                 fillers.Add(fp);
             }
 
@@ -921,7 +846,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             {
                 var name = $"high_keep_{i}.bin";
                 var hp = Path.Combine(mountInit, name);
-                keepHashes[name] = WriteDeterministicFile(hp, (int)(64 * MiB), seed: 5200 + i);
+                keepHashes[name] = ReFsInPlaceE2EHelpers.WriteDeterministicFile(hp, (int)(64 * MiB), seed: 5200 + i);
             }
             ReFsBlockCloneHelper.CloneFile(
                 Path.Combine(mountInit, "high_keep_0.bin"),
@@ -929,24 +854,23 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
                 clusterSizeBytes: 4096);
             devPayload = VhdxTestSandbox.PopulateDeveloperPayload(mountInit, junctionTargetBase: mountInit);
 
+            var freeBeforeDelete = VhdxTestSandbox.QueryVolumeFreeBytes(mountInit);
             foreach (var fp in fillers)
             {
                 File.Delete(fp);
             }
-            Thread.Sleep(1500);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         var origLen = new FileInfo(vhdxPath).Length;
-        var origSha = ComputeFileSha256(vhdxPath);
+        var origSha = ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath);
         var shrinker = new ReFsInPlaceShrinker();
         var recovery = new RecoveryService(sandbox.VhdxService);
 
@@ -991,7 +915,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var replayedRollback = recovery.RollbackUndoJournal(cpBeforeRollback.UndoJournalPath!, deleteJournalAfterRollback: true);
         Assert.True(replayedRollback > 0);
         Assert.Equal(origLen, new FileInfo(vhdxPath).Length);
-        Assert.Equal(origSha, ComputeFileSha256(vhdxPath));
+        Assert.Equal(origSha, ReFsInPlaceE2EHelpers.ComputeFileSha256(vhdxPath));
         Assert.False(File.Exists(undoPath));
         Assert.False(File.Exists(cpPath));
 
@@ -1032,27 +956,23 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         // 4. Mount RW in real Windows 11 refs.sys, verify all hashes, Block Clone isolation, developer payload, post-shrink writes/deletes, and remount!
         var mountAfter = sandbox.CreateFolderMountPoint("mnt-s1-after");
         string postWriteHash;
-        var physAfter = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+        var volAfter = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
             ReadOnly: false,
             NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(600);
+            PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physAfter);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("Stage1Resume", vol.Label);
-            Assert.True(vol.TotalBytes <= 2 * GiB && vol.TotalBytes >= 1800 * MiB);
+            Assert.Equal("ReFS", volAfter.FileSystem);
+            Assert.Equal("Stage1Resume", volAfter.Label);
+            Assert.True(volAfter.TotalBytes <= 2 * GiB && volAfter.TotalBytes >= 1800 * MiB);
 
-            sandbox.VolumeService.AddMountPoint(mountAfter, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
 
             foreach (var (name, expectedHash) in keepHashes)
             {
-                Assert.Equal(expectedHash, ComputeFileSha256(Path.Combine(mountAfter, name)));
+                Assert.Equal(expectedHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, name)));
             }
-            Assert.Equal(keepHashes["high_keep_0.bin"], ComputeFileSha256(Path.Combine(mountAfter, "high_keep_0_clone.bin")));
+            Assert.Equal(keepHashes["high_keep_0.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "high_keep_0_clone.bin")));
             VhdxTestSandbox.AssertDeveloperPayloadIntact(mountAfter, devPayload);
 
             // CoW-modify clone and prove source stays bit-identical
@@ -1062,45 +982,37 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
                 fsMod.Write(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD });
                 fsMod.Flush(true);
             }
-            Assert.Equal(keepHashes["high_keep_0.bin"], ComputeFileSha256(Path.Combine(mountAfter, "high_keep_0.bin")));
+            Assert.Equal(keepHashes["high_keep_0.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "high_keep_0.bin")));
 
-            postWriteHash = WriteDeterministicFile(Path.Combine(mountAfter, "post_s1_resume_write.bin"), (int)(128 * MiB), seed: 5999);
+            postWriteHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountAfter, "post_s1_resume_write.bin"), (int)(128 * MiB), seed: 5999);
             File.Delete(Path.Combine(mountAfter, "high_keep_3.bin"));
 
             sandbox.VolumeService.RemoveMountPoint(mountAfter);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volAfter.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         // Verify persistence across clean remount + final 0-mismatch 13-tree Merkle audit
         var mountRemount = sandbox.CreateFolderMountPoint("mnt-s1-remount");
-        var physRemount = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
+        var volRemount = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physRemount);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            sandbox.VolumeService.AddMountPoint(mountRemount, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountRemount, volRemount.VolumeGuidPath);
 
-            Assert.Equal(keepHashes["high_keep_0.bin"], ComputeFileSha256(Path.Combine(mountRemount, "high_keep_0.bin")));
-            Assert.Equal(postWriteHash, ComputeFileSha256(Path.Combine(mountRemount, "post_s1_resume_write.bin")));
+            Assert.Equal(keepHashes["high_keep_0.bin"], ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "high_keep_0.bin")));
+            Assert.Equal(postWriteHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountRemount, "post_s1_resume_write.bin")));
             Assert.False(File.Exists(Path.Combine(mountRemount, "high_keep_3.bin")));
 
             sandbox.VolumeService.RemoveMountPoint(mountRemount);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volRemount.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         using (var finalRo = VhdxRawDisk.OpenReadOnly(vhdxPath))
@@ -1112,7 +1024,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             Assert.True(finalSnap.ContainerTablesMatch);
         }
 
-        var refsErrors = QueryRecentReFsErrorEvents(testStartUtc);
+        var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
         Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
     }
 
@@ -1131,53 +1043,50 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             ReadOnly: false,
             NoDriveLetter: true,
             PermanentLifetime: true));
-        Thread.Sleep(500);
 
         string keepHashA, keepHashB;
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+            var diskNum = sandbox.WaitForDiskReady(phys);
             var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
                 DiskNumber: diskNum,
                 FileSystemKind: TargetFileSystemKind.ReFs,
                 Label: "Stage2Resume",
                 AllocationUnitSizeBytes: 4096,
                 AssignDriveLetter: false));
-            sandbox.VolumeService.AddMountPoint(mountInit, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
             // First write 20 x 64 MiB trash files to occupy low host offsets
             var trash = new List<string>();
             for (var i = 0; i < 20; i++)
             {
                 var tp = Path.Combine(mountInit, $"s2_trash_{i:D2}.bin");
-                WriteDeterministicFile(tp, (int)(64 * MiB), seed: 6100 + i);
+                ReFsInPlaceE2EHelpers.WriteDeterministicFile(tp, (int)(64 * MiB), seed: 6100 + i);
                 trash.Add(tp);
             }
 
             // Next write 2 x 128 MiB retained files + clone (lands at higher host offsets!)
             var keepA = Path.Combine(mountInit, "s2_keep_a.bin");
             var keepB = Path.Combine(mountInit, "s2_keep_b.bin");
-            keepHashA = WriteDeterministicFile(keepA, (int)(128 * MiB), seed: 6201);
-            keepHashB = WriteDeterministicFile(keepB, (int)(128 * MiB), seed: 6202);
+            keepHashA = ReFsInPlaceE2EHelpers.WriteDeterministicFile(keepA, (int)(128 * MiB), seed: 6201);
+            keepHashB = ReFsInPlaceE2EHelpers.WriteDeterministicFile(keepB, (int)(128 * MiB), seed: 6202);
             ReFsBlockCloneHelper.CloneFile(keepA, Path.Combine(mountInit, "s2_keep_a_clone.bin"), clusterSizeBytes: 4096);
 
             // Delete trash without compacting -> leaves low unreferenced holes after Stage 1 low-region unmap,
             // forcing Stage 2 to move >= 4 retained 32 MiB host blocks down into those low holes!
+            var freeBeforeDelete = VhdxTestSandbox.QueryVolumeFreeBytes(mountInit);
             foreach (var tp in trash)
             {
                 File.Delete(tp);
             }
-            Thread.Sleep(1500);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)trash.Count * 64 * MiB);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         var cpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPath);
@@ -1229,30 +1138,25 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         var midVerifyCopy = sandbox.GetVhdxPath("refs-4g-stage2-midverify.vhdx");
         File.Copy(vhdxPath, midVerifyCopy);
         var mountMid = sandbox.CreateFolderMountPoint("mnt-s2-mid");
-        var physMid = sandbox.VhdxService.Attach(midVerifyCopy, new VirtualDiskAttachOptions(
-            ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
+        var volMid = sandbox.AttachAndWaitForVolume(midVerifyCopy, new VirtualDiskAttachOptions(
+            ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physMid);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("Stage2Resume", vol.Label);
-            Assert.True(vol.TotalBytes <= 2 * GiB && vol.TotalBytes >= 1800 * MiB);
+            Assert.Equal("ReFS", volMid.FileSystem);
+            Assert.Equal("Stage2Resume", volMid.Label);
+            Assert.True(volMid.TotalBytes <= 2 * GiB && volMid.TotalBytes >= 1800 * MiB);
 
-            sandbox.VolumeService.AddMountPoint(mountMid, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountMid, volMid.VolumeGuidPath);
 
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountMid, "s2_keep_a.bin")));
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountMid, "s2_keep_a_clone.bin")));
-            Assert.Equal(keepHashB, ComputeFileSha256(Path.Combine(mountMid, "s2_keep_b.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountMid, "s2_keep_a.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountMid, "s2_keep_a_clone.bin")));
+            Assert.Equal(keepHashB, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountMid, "s2_keep_b.bin")));
 
             sandbox.VolumeService.RemoveMountPoint(mountMid);
         }
         finally
         {
-            sandbox.VhdxService.Detach(midVerifyCopy);
-            Thread.Sleep(300);
+            sandbox.DetachAndWait(midVerifyCopy);
             try { File.Delete(midVerifyCopy); } catch { /* ignore */ }
         }
 
@@ -1277,35 +1181,29 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         // 5. Final real Windows 11 refs.sys RW mount verification + post-resume write/delete + remount + 0-mismatch Merkle audit!
         var mountFinal = sandbox.CreateFolderMountPoint("mnt-s2-final");
         string postResumeHash;
-        var physFinal = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(600);
+        var volFinal = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         try
         {
-            var diskNum = sandbox.VolumeService.ParseDiskNumber(physFinal);
-            var vol = Assert.Single(sandbox.VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: false));
-            Assert.Equal("ReFS", vol.FileSystem);
-            Assert.Equal("Stage2Resume", vol.Label);
-            Assert.True(vol.TotalBytes <= 2 * GiB && vol.TotalBytes >= 1800 * MiB);
+            Assert.Equal("ReFS", volFinal.FileSystem);
+            Assert.Equal("Stage2Resume", volFinal.Label);
+            Assert.True(volFinal.TotalBytes <= 2 * GiB && volFinal.TotalBytes >= 1800 * MiB);
 
-            sandbox.VolumeService.AddMountPoint(mountFinal, vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.AddMountPointAndWait(mountFinal, volFinal.VolumeGuidPath);
 
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_a.bin")));
-            Assert.Equal(keepHashA, ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_a_clone.bin")));
-            Assert.Equal(keepHashB, ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_b.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_a.bin")));
+            Assert.Equal(keepHashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_a_clone.bin")));
+            Assert.Equal(keepHashB, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountFinal, "s2_keep_b.bin")));
 
-            postResumeHash = WriteDeterministicFile(Path.Combine(mountFinal, "post_s2_resume.bin"), (int)(128 * MiB), seed: 6999);
+            postResumeHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountFinal, "post_s2_resume.bin"), (int)(128 * MiB), seed: 6999);
             File.Delete(Path.Combine(mountFinal, "s2_keep_b.bin"));
 
             sandbox.VolumeService.RemoveMountPoint(mountFinal);
-            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-            Thread.Sleep(300);
+            sandbox.VolumeService.FlushAndDismountVolume(volFinal.VolumeGuidPath);
         }
         finally
         {
-            sandbox.VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            sandbox.DetachAndWait(vhdxPath);
         }
 
         using (var finalRo = VhdxRawDisk.OpenReadOnly(vhdxPath))
@@ -1318,17 +1216,20 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             Assert.True(finalSnap.ContainerTablesMatch);
         }
 
-        var refsErrors = QueryRecentReFsErrorEvents(testStartUtc);
+        var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
         Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
         Assert.False(string.IsNullOrEmpty(postResumeHash));
     }
+}
 
-    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
+internal static class ReFsInPlaceE2EHelpers
+{
+    public sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
     {
         public void Report(T value) => handler(value);
     }
 
-    private static string WriteDeterministicFile(string path, int sizeBytes, int seed)
+    public static string WriteDeterministicFile(string path, int sizeBytes, int seed)
     {
         var rng = new Random(seed);
         var buf = new byte[4 * 1024 * 1024];
@@ -1347,33 +1248,82 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
         return Convert.ToHexString(sha.GetHashAndReset());
     }
 
-    private static string ComputeFileSha256(string path)
+    public static string ComputeFileSha256(string path)
     {
         using var fs = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(fs));
     }
 
-    private static string QueryRecentReFsErrorEvents(DateTime startUtc)
+    public static string QueryRecentReFsErrorEvents(DateTime startUtc)
     {
         try
         {
-            var iso = startUtc.ToString("O");
-            var script = $"$e = Get-WinEvent -FilterHashtable @{{LogName='System'; ProviderName='ReFS'; Level=1,2; StartTime=[DateTime]::Parse('{iso}')}} -ErrorAction SilentlyContinue; if ($e) {{ $e | ForEach-Object {{ $_.TimeCreated.ToString('O') + ' [' + $_.Id + '] ' + $_.Message }} }}";
-            var psi = new ProcessStartInfo("powershell.exe", $"-NoProfile -NonInteractive -Command \"{script}\"")
+            var iso = startUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+            var xpath = $"*[System[Provider[@Name='ReFS'] and (Level=1 or Level=2) and TimeCreated[@SystemTime>='{iso}']]]";
+            const uint evtQueryChannelPath = 0x00000001;
+            const uint evtQueryReverseDirection = 0x00000200;
+            const uint evtRenderEventXml = 1;
+
+            var hResults = EvtQuery(nint.Zero, "System", xpath, evtQueryChannelPath | evtQueryReverseDirection);
+            if (hResults == nint.Zero)
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var p = Process.Start(psi)!;
-            var stdout = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(10000);
-            return stdout.Trim();
+                return string.Empty;
+            }
+
+            try
+            {
+                var events = new nint[16];
+                var sb = new StringBuilder();
+                while (EvtNext(hResults, (uint)events.Length, events, 2000, 0, out var returned) && returned > 0)
+                {
+                    for (var i = 0; i < returned; i++)
+                    {
+                        try
+                        {
+                            var hEvent = events[i];
+                            _ = EvtRender(nint.Zero, hEvent, evtRenderEventXml, 0, null, out var needed, out _);
+                            if (needed > 0 && needed <= 65536)
+                            {
+                                var buf = new char[(needed / 2) + 1];
+                                if (EvtRender(nint.Zero, hEvent, evtRenderEventXml, (uint)(buf.Length * 2), buf, out _, out _))
+                                {
+                                    var nullIdx = Array.IndexOf(buf, '\0');
+                                    var xml = nullIdx >= 0 ? new string(buf, 0, nullIdx) : new string(buf);
+                                    sb.AppendLine(xml);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            _ = EvtClose(events[i]);
+                        }
+                    }
+                }
+                return sb.ToString().Trim();
+            }
+            finally
+            {
+                _ = EvtClose(hResults);
+            }
         }
         catch
         {
             return string.Empty;
         }
     }
+
+    [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern nint EvtQuery(nint session, string path, string query, uint flags);
+
+    [DllImport("wevtapi.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EvtNext(nint resultSet, uint eventsSize, [Out] nint[] events, uint timeout, uint flags, out uint returned);
+
+    [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EvtRender(nint context, nint fragment, uint flags, uint bufferSize, [Out] char[]? buffer, out uint bufferUsed, out uint propertyCount);
+
+    [DllImport("wevtapi.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EvtClose(nint handle);
 }

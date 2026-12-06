@@ -308,7 +308,7 @@ public sealed class VirtualDiskService : IVirtualDiskService
                 if (roAttached)
                 {
                     try { Detach(fullPath); } catch { /* best effort */ }
-                    Thread.Sleep(300);
+                    WaitUntilDetached(fullPath, maxWaitMs: 2000);
                 }
             }
         }
@@ -487,12 +487,25 @@ public sealed class VirtualDiskService : IVirtualDiskService
         return idx >= 0 ? new string(buffer, 0, idx) : new string(buffer);
     }
 
+    private void WaitUntilDetached(string fullPath, int maxWaitMs)
+    {
+        var deadline = Environment.TickCount64 + maxWaitMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (GetAttachStatus(fullPath).IsConfirmedDetached)
+            {
+                return;
+            }
+            Thread.Sleep(25);
+        }
+    }
+
     private static int WaitForAttachedVolumesMounted(string physicalDrivePath, int maxWaitMs)
     {
         var idxPrefix = physicalDrivePath.LastIndexOf("PhysicalDrive", StringComparison.OrdinalIgnoreCase);
         if (idxPrefix < 0 || !uint.TryParse(physicalDrivePath[(idxPrefix + "PhysicalDrive".Length)..].TrimEnd('\\'), out var targetDiskNum))
         {
-            Thread.Sleep(400);
+            Thread.Sleep(100);
             return 0;
         }
 
@@ -504,7 +517,7 @@ public sealed class VirtualDiskService : IVirtualDiskService
             {
                 return mounted;
             }
-            Thread.Sleep(200);
+            Thread.Sleep(30);
         }
 
         return ProbeMountedVolumesOnDisk(targetDiskNum);

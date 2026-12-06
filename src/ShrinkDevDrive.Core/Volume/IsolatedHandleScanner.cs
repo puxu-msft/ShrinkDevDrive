@@ -6,11 +6,58 @@ using ShrinkDevDrive.Core.Native;
 namespace ShrinkDevDrive.Core.Volume;
 
 /// <summary>
+/// Thread-safe shared budget coordinating wall-clock limit, cancellation, and abandoned-worker cap
+/// across bounded parallel handle-scanning partitions (SR-16).
+/// </summary>
+internal sealed class SharedHandleQueryBudget
+{
+    private readonly int _totalBudgetMs;
+    private readonly int _maxAbandonedWorkers;
+    private readonly CancellationToken _cancellationToken;
+    private readonly Stopwatch _budgetWatch = Stopwatch.StartNew();
+
+    private int _abandonedWorkers;
+    private int _spawnedWorkers;
+
+    public SharedHandleQueryBudget(
+        int totalBudgetMs,
+        int maxAbandonedWorkers,
+        CancellationToken cancellationToken = default)
+    {
+        _totalBudgetMs = Math.Max(50, totalBudgetMs);
+        _maxAbandonedWorkers = Math.Max(1, maxAbandonedWorkers);
+        _cancellationToken = cancellationToken;
+    }
+
+    public int AbandonedWorkers => Volatile.Read(ref _abandonedWorkers);
+    public int SpawnedWorkers => Volatile.Read(ref _spawnedWorkers);
+    public int RemainingBudgetMs => (int)Math.Max(0, _totalBudgetMs - _budgetWatch.ElapsedMilliseconds);
+
+    public bool IsExhausted =>
+        _cancellationToken.IsCancellationRequested
+        || Volatile.Read(ref _abandonedWorkers) >= _maxAbandonedWorkers
+        || _budgetWatch.ElapsedMilliseconds >= _totalBudgetMs;
+
+    public string? ExhaustedReason =>
+        _cancellationToken.IsCancellationRequested
+            ? "Handle scan was cancelled."
+            : Volatile.Read(ref _abandonedWorkers) >= _maxAbandonedWorkers
+                ? $"Handle name query abandoned worker cap reached ({Volatile.Read(ref _abandonedWorkers)}/{_maxAbandonedWorkers} wedged kernel IRPs)."
+                : _budgetWatch.ElapsedMilliseconds >= _totalBudgetMs
+                    ? $"Handle scan exceeded total wall-clock budget ({_totalBudgetMs} ms)."
+                    : null;
+
+    public void RecordSpawnedWorker() => Interlocked.Increment(ref _spawnedWorkers);
+    public void RecordAbandonedWorker() => Interlocked.Increment(ref _abandonedWorkers);
+}
+
+/// <summary>
 /// Bounded, atomic-ownership native object-name &amp; file-standard-info querier (SR-16 &amp; SR-29).
 /// Guarantees:
 ///   1. Single atomic CAS ownership state between caller and worker so a timed-out handle is ALWAYS closed
 ///      exactly once (by the worker upon unwind) and an abandoned worker NEVER returns to wait for another request.
-///   2. Hard cap on abandoned workers (<c>maxAbandonedWorkers</c>) and hard total wall-clock budget (<c>totalBudgetMs</c>);
+///   2. Hard cap on abandoned workers (<c>maxAbandonedWorkers</c>) and hard total wall-clock budget (<c>totalBudgetMs</c>),
+///      optionally coordinated across bounded parallel partitions via <see cref="SharedHandleQueryBudget"/>;
 ///      when exhausted, stops spawning workers and marks the scan incomplete instead of leaking unbounded threads.
 ///   3. Safe realloc-before-free buffer growth (never frees the active pointer before the replacement succeeds).
 ///   4. Performs GetFileType, NtQueryObject(ObjectNameInformation), GetFinalPathNameByHandleW, AND
@@ -28,33 +75,19 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
     public delegate (bool Success, string? ObjectName, bool? IsDirectory) CustomQueryDelegate(nint handle, CancellationToken cancellationToken);
 
     private readonly int _perHandleTimeoutMs;
-    private readonly int _totalBudgetMs;
-    private readonly int _maxAbandonedWorkers;
     private readonly CancellationToken _cancellationToken;
     private readonly CustomQueryDelegate? _customQuery;
     private readonly Action<nint>? _customHandleCloser;
-    private readonly Stopwatch _budgetWatch = Stopwatch.StartNew();
+    private readonly string? _normalizedTargetDevicePrefix;
+    private readonly SharedHandleQueryBudget _budget;
 
     private WorkerSlot? _activeSlot;
-    private int _abandonedWorkers;
-    private int _spawnedWorkers;
     private bool _disposed;
 
-    public int AbandonedWorkers => _abandonedWorkers;
-    public int SpawnedWorkers => _spawnedWorkers;
-    public bool IsBudgetExhausted =>
-        _cancellationToken.IsCancellationRequested
-        || _abandonedWorkers >= _maxAbandonedWorkers
-        || _budgetWatch.ElapsedMilliseconds >= _totalBudgetMs;
-
-    public string? BudgetExhaustedReason =>
-        _cancellationToken.IsCancellationRequested
-            ? "Handle scan was cancelled."
-            : _abandonedWorkers >= _maxAbandonedWorkers
-                ? $"Handle name query abandoned worker cap reached ({_abandonedWorkers}/{_maxAbandonedWorkers} wedged kernel IRPs)."
-                : _budgetWatch.ElapsedMilliseconds >= _totalBudgetMs
-                    ? $"Handle scan exceeded total wall-clock budget ({_totalBudgetMs} ms)."
-                    : null;
+    public int AbandonedWorkers => _budget.AbandonedWorkers;
+    public int SpawnedWorkers => _budget.SpawnedWorkers;
+    public bool IsBudgetExhausted => _budget.IsExhausted;
+    public string? BudgetExhaustedReason => _budget.ExhaustedReason;
 
     public BoundedAtomicObjectNameQuerier(
         int perHandleTimeoutMs = 50,
@@ -62,14 +95,17 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         int maxAbandonedWorkers = 4,
         CancellationToken cancellationToken = default,
         CustomQueryDelegate? customQuery = null,
-        Action<nint>? customHandleCloser = null)
+        Action<nint>? customHandleCloser = null,
+        string? targetNtDevicePrefix = null,
+        SharedHandleQueryBudget? sharedBudget = null)
     {
         _perHandleTimeoutMs = Math.Max(5, perHandleTimeoutMs);
-        _totalBudgetMs = Math.Max(50, totalBudgetMs);
-        _maxAbandonedWorkers = Math.Max(1, maxAbandonedWorkers);
         _cancellationToken = cancellationToken;
         _customQuery = customQuery;
         _customHandleCloser = customHandleCloser;
+        var trimmedPrefix = targetNtDevicePrefix?.TrimEnd('\\');
+        _normalizedTargetDevicePrefix = string.IsNullOrEmpty(trimmedPrefix) ? null : trimmedPrefix;
+        _budget = sharedBudget ?? new SharedHandleQueryBudget(totalBudgetMs, maxAbandonedWorkers, cancellationToken);
     }
 
     /// <summary>
@@ -81,28 +117,28 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (IsBudgetExhausted)
+        if (_budget.IsExhausted)
         {
             return new HandleQueryOutcome(false, null, null, TimedOut: false, BudgetExhausted: true);
         }
 
-        var remainingMs = (int)Math.Max(1, _totalBudgetMs - _budgetWatch.ElapsedMilliseconds);
+        var remainingMs = Math.Max(1, _budget.RemainingBudgetMs);
         var effectiveTimeoutMs = Math.Min(_perHandleTimeoutMs, remainingMs);
 
         if (_activeSlot is null)
         {
-            _activeSlot = new WorkerSlot(_customQuery, _customHandleCloser);
-            _spawnedWorkers++;
+            _activeSlot = new WorkerSlot(_customQuery, _customHandleCloser, _normalizedTargetDevicePrefix);
+            _budget.RecordSpawnedWorker();
         }
 
         var result = _activeSlot.Execute(handle, effectiveTimeoutMs, _cancellationToken);
         if (result.TimedOut)
         {
-            _abandonedWorkers++;
+            _budget.RecordAbandonedWorker();
             _activeSlot = null; // Worker owns its own resources & handle and will self-clean on exit.
         }
 
-        return result with { BudgetExhausted = IsBudgetExhausted };
+        return result with { BudgetExhausted = _budget.IsExhausted };
     }
 
     public void Dispose()
@@ -123,6 +159,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
 
         private readonly CustomQueryDelegate? _customQuery;
         private readonly Action<nint>? _customHandleCloser;
+        private readonly string? _normalizedTargetDevicePrefix;
         private readonly AutoResetEvent _requestReady = new(false);
         private readonly AutoResetEvent _responseReady = new(false);
         private readonly Thread _thread;
@@ -134,10 +171,14 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         private bool? _lastIsDir;
         private volatile bool _stop;
 
-        public WorkerSlot(CustomQueryDelegate? customQuery, Action<nint>? customHandleCloser)
+        public WorkerSlot(
+            CustomQueryDelegate? customQuery,
+            Action<nint>? customHandleCloser,
+            string? normalizedTargetDevicePrefix)
         {
             _customQuery = customQuery;
             _customHandleCloser = customHandleCloser;
+            _normalizedTargetDevicePrefix = normalizedTargetDevicePrefix;
             _thread = new Thread(Loop)
             {
                 IsBackground = true,
@@ -212,6 +253,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         {
             var bufferSize = InitialBufferBytes;
             var buffer = Marshal.AllocHGlobal(bufferSize);
+            var pathScratch = new char[1024];
             var abandonedSelfOwned = false;
             try
             {
@@ -236,7 +278,12 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                         }
                         else
                         {
-                            (success, name, isDir) = ExecuteNativeHandleQuery(h, ref buffer, ref bufferSize);
+                            (success, name, isDir) = ExecuteNativeHandleQuery(
+                                h,
+                                ref buffer,
+                                ref bufferSize,
+                                pathScratch,
+                                _normalizedTargetDevicePrefix);
                         }
                     }
                     catch
@@ -277,10 +324,25 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             }
         }
 
-        private static (bool Success, string? ObjectName, bool? IsDirectory) ExecuteNativeHandleQuery(
+        private static bool MatchesNtDevicePrefix(ReadOnlySpan<char> pathSpan, string normalizedPrefix)
+        {
+            if (pathSpan.Length < normalizedPrefix.Length)
+            {
+                return false;
+            }
+            if (pathSpan.Length > normalizedPrefix.Length && pathSpan[normalizedPrefix.Length] != '\\')
+            {
+                return false;
+            }
+            return pathSpan.StartsWith(normalizedPrefix.AsSpan(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static unsafe (bool Success, string? ObjectName, bool? IsDirectory) ExecuteNativeHandleQuery(
             nint h,
             ref nint buffer,
-            ref int bufferSize)
+            ref int bufferSize,
+            char[] pathScratch,
+            string? normalizedTargetDevicePrefix)
         {
             var fileType = Kernel32Native.GetFileType(h);
             if (fileType != Kernel32Native.FileTypeDisk)
@@ -317,9 +379,10 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             }
 
             string? objectName = null;
+            var gotValidNtName = false;
             if (status == NtDllNative.StatusSuccess)
             {
-                var ustr = Marshal.PtrToStructure<NtDllNative.UnicodeString>(buffer);
+                var ustr = *(NtDllNative.UnicodeString*)buffer;
                 // Validate UNICODE_STRING bounds inside our allocated buffer (SR-29)
                 var bufStart = (ulong)buffer;
                 var bufEnd = bufStart + (ulong)bufferSize;
@@ -331,17 +394,30 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                     && strStart >= bufStart
                     && strStart + ustr.Length <= bufEnd)
                 {
-                    objectName = Marshal.PtrToStringUni(ustr.Buffer, ustr.Length / 2);
+                    gotValidNtName = true;
+                    var nameSpan = new ReadOnlySpan<char>((void*)ustr.Buffer, ustr.Length / 2);
+                    if (normalizedTargetDevicePrefix is not null
+                        && !MatchesNtDevicePrefix(nameSpan, normalizedTargetDevicePrefix))
+                    {
+                        // Early exit before string allocation or FileStandardInfo IRP for handles on other volumes.
+                        return (false, null, null);
+                    }
+                    objectName = new string(nameSpan);
                 }
             }
 
-            if (string.IsNullOrEmpty(objectName))
+            if (!gotValidNtName)
             {
-                var pathBuf = new char[1024];
-                var chars = Kernel32Native.GetFinalPathNameByHandleW(h, pathBuf, (uint)pathBuf.Length, Kernel32Native.VolumeNameNt);
-                if (chars > 0 && chars < pathBuf.Length)
+                var chars = Kernel32Native.GetFinalPathNameByHandleW(h, pathScratch, (uint)pathScratch.Length, Kernel32Native.VolumeNameNt);
+                if (chars > 0 && chars < pathScratch.Length)
                 {
-                    objectName = new string(pathBuf, 0, (int)chars);
+                    var nameSpan = pathScratch.AsSpan(0, (int)chars);
+                    if (normalizedTargetDevicePrefix is not null
+                        && !MatchesNtDevicePrefix(nameSpan, normalizedTargetDevicePrefix))
+                    {
+                        return (false, null, null);
+                    }
+                    objectName = new string(nameSpan);
                 }
             }
 
@@ -407,7 +483,8 @@ public sealed record IsolatedHandleScanResult(
     IReadOnlyList<IsolatedHandleMatchedProcess> MatchedProcesses,
     IReadOnlyList<UninspectableProcessInfo> UninspectableProcesses,
     bool IsIncomplete,
-    string? IncompleteReason);
+    string? IncompleteReason,
+    int? HelperProcessId = null);
 
 /// <summary>
 /// Executes kernel handle enumeration inside a short-lived isolated child process (<c>shrinkdevdrive.exe --internal-handle-scan</c>)
@@ -460,12 +537,14 @@ public static class IsolatedHandleScannerClient
         psi.Environment["SHRINKDEVDRIVE_INTERNAL_HANDLE_SCAN"] = "1";
 
         using var proc = new Process { StartInfo = psi };
+        int? helperPid = null;
         try
         {
             if (!proc.Start())
             {
                 return null;
             }
+            helperPid = proc.Id;
         }
         catch
         {
@@ -505,7 +584,7 @@ public static class IsolatedHandleScannerClient
                 var reason = cancellationToken.IsCancellationRequested
                     ? "Isolated kernel handle scan helper was cancelled and terminated cleanly."
                     : $"Isolated kernel handle scan helper exceeded hard timeout ({hardWaitMs} ms) and was terminated to prevent thread/handle leaks.";
-                return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: reason);
+                return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: reason, HelperProcessId: helperPid);
             }
 
             var stdout = stdoutTask.Wait(1500) ? stdoutTask.Result : string.Empty;
@@ -517,16 +596,19 @@ public static class IsolatedHandleScannerClient
                     [],
                     [],
                     IsIncomplete: true,
-                    IncompleteReason: $"Isolated kernel handle scan helper exited with code {proc.ExitCode}.");
+                    IncompleteReason: $"Isolated kernel handle scan helper exited with code {proc.ExitCode}.",
+                    HelperProcessId: helperPid);
             }
 
-            return JsonSerializer.Deserialize<IsolatedHandleScanResult>(stdout, JsonOpts)
-                ?? new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: "Isolated helper returned empty JSON result.");
+            var parsed = JsonSerializer.Deserialize<IsolatedHandleScanResult>(stdout, JsonOpts);
+            return parsed is not null
+                ? parsed with { HelperProcessId = helperPid }
+                : new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: "Isolated helper returned empty JSON result.", HelperProcessId: helperPid);
         }
         catch (Exception ex)
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: $"Isolated handle scan failed: {ex.Message}");
+            return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: $"Isolated handle scan failed: {ex.Message}", HelperProcessId: helperPid);
         }
     }
 }

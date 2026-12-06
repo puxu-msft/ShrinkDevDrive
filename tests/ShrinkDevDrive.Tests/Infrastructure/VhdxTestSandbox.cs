@@ -34,6 +34,7 @@ public sealed class VhdxTestSandbox : IDisposable
 
     private readonly List<string> _trackedVhdxPaths = [];
     private readonly List<string> _trackedMountPoints = [];
+    private bool _touchedAutoAttachRegistry;
 
     public string RootDirectory { get; }
     public VirtualDiskService VhdxService { get; } = new();
@@ -45,6 +46,194 @@ public sealed class VhdxTestSandbox : IDisposable
             Path.GetTempPath(),
             $"ShrinkDevDrive-{scenarioPrefix}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(RootDirectory);
+    }
+
+    public static bool WaitUntil(Func<bool> predicate, int timeoutMs = 5000, int pollIntervalMs = 25)
+    {
+        var deadline = Environment.TickCount64 + Math.Max(pollIntervalMs, timeoutMs);
+        while (true)
+        {
+            if (predicate())
+            {
+                return true;
+            }
+            if (Environment.TickCount64 >= deadline)
+            {
+                return false;
+            }
+            Thread.Sleep(pollIntervalMs);
+        }
+    }
+
+    public uint WaitForDiskReady(string physicalPath, int timeoutMs = 5000)
+    {
+        uint diskNum = 0;
+        var ready = WaitUntil(() =>
+        {
+            try
+            {
+                using var h = Kernel32Native.CreateFileW(
+                    physicalPath,
+                    0,
+                    Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+                    nint.Zero,
+                    Kernel32Native.OpenExisting,
+                    0,
+                    nint.Zero);
+                if (h.IsInvalid)
+                {
+                    return false;
+                }
+                diskNum = VolumeService.ParseDiskNumber(physicalPath);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }, timeoutMs, pollIntervalMs: 25);
+
+        return ready ? diskNum : VolumeService.ParseDiskNumber(physicalPath);
+    }
+
+    public VolumeInfo WaitForVolumeReady(uint diskNumber, bool queryDevDrive = false, int timeoutMs = 5000)
+    {
+        VolumeInfo? found = null;
+        WaitUntil(() =>
+        {
+            try
+            {
+                var vols = VolumeService.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false);
+                found = vols.FirstOrDefault(v => !string.IsNullOrEmpty(v.FileSystem));
+                return found is not null;
+            }
+            catch
+            {
+                return false;
+            }
+        }, timeoutMs, pollIntervalMs: 25);
+
+        found ??= VolumeService.EnumerateVolumesForDisk(diskNumber, queryDevDrive: false).First();
+        if (queryDevDrive)
+        {
+            return VolumeService.GetVolumeInfo(found.VolumeGuidPath, queryDevDrive: true) ?? found;
+        }
+        return found;
+    }
+
+    public VolumeInfo AttachAndWaitForVolume(
+        string vhdxPath,
+        VirtualDiskAttachOptions? options = null,
+        bool queryDevDrive = false,
+        int timeoutMs = 5000)
+    {
+        var phys = VhdxService.Attach(vhdxPath, options ?? new VirtualDiskAttachOptions(
+            ReadOnly: false,
+            NoDriveLetter: true,
+            PermanentLifetime: true));
+        var diskNum = WaitForDiskReady(phys, timeoutMs);
+        return WaitForVolumeReady(diskNum, queryDevDrive: queryDevDrive, timeoutMs: timeoutMs);
+    }
+
+    public void WaitForMountPointReady(string mountPath, int timeoutMs = 5000)
+    {
+        var normalized = mountPath.EndsWith('\\') ? mountPath : mountPath + "\\";
+        var labelBuf = new char[260];
+        var fsBuf = new char[64];
+        WaitUntil(() =>
+            Kernel32Native.GetVolumeInformationW(
+                normalized,
+                labelBuf,
+                (uint)labelBuf.Length,
+                out _,
+                out _,
+                out _,
+                fsBuf,
+                (uint)fsBuf.Length)
+            && fsBuf[0] != '\0',
+            timeoutMs,
+            pollIntervalMs: 25);
+    }
+
+    public void AddMountPointAndWait(string mountPath, string volumeGuidPath, int timeoutMs = 5000)
+    {
+        var normalized = mountPath.EndsWith('\\') ? mountPath : mountPath + "\\";
+        Directory.CreateDirectory(normalized);
+        VolumeService.AddMountPoint(normalized, volumeGuidPath);
+        if (!_trackedMountPoints.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+        {
+            _trackedMountPoints.Add(normalized);
+        }
+        WaitForMountPointReady(normalized, timeoutMs);
+    }
+
+    public void DetachAndWait(string vhdxPath, int timeoutMs = 5000)
+    {
+        Exception? lastEx = null;
+        var detachedCallOk = WaitUntil(() =>
+        {
+            try
+            {
+                if (VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+                {
+                    return true;
+                }
+                VhdxService.Detach(vhdxPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lastEx = ex;
+                return false;
+            }
+        }, timeoutMs: Math.Min(timeoutMs, 2500), pollIntervalMs: 30);
+
+        if (!detachedCallOk && lastEx is not null && !VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+        {
+            throw lastEx;
+        }
+
+        WaitUntil(() =>
+        {
+            if (!VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached)
+            {
+                return false;
+            }
+            if (!File.Exists(vhdxPath))
+            {
+                return true;
+            }
+            try
+            {
+                using var fs = new FileStream(vhdxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }, timeoutMs, pollIntervalMs: 25);
+    }
+
+    public static ulong QueryVolumeFreeBytes(string volumeRoot)
+    {
+        var normalized = volumeRoot.EndsWith('\\') ? volumeRoot : volumeRoot + "\\";
+        return Kernel32Native.GetDiskFreeSpaceExW(normalized, out _, out _, out var freeBytes)
+            ? freeBytes
+            : 0UL;
+    }
+
+    /// <summary>
+    /// Waits for ReFS asynchronous extent deallocation to reflect freed space instead of sleeping blindly.
+    /// </summary>
+    public static void WaitForReFsFreeSpaceCommit(
+        string volumeRoot,
+        ulong freeBytesBeforeDelete,
+        ulong expectedReclaimedBytes,
+        int timeoutMs = 3000)
+    {
+        var targetFreeBytes = freeBytesBeforeDelete + (ulong)(expectedReclaimedBytes * 0.85);
+        WaitUntil(() => QueryVolumeFreeBytes(volumeRoot) >= targetFreeBytes, timeoutMs, pollIntervalMs: 25);
     }
 
     public string GetVhdxPath(string fileName)
@@ -76,11 +265,16 @@ public sealed class VhdxTestSandbox : IDisposable
         string label,
         bool leaveAttached = true,
         string? folderMountPoint = null,
-        bool registerAtBoot = false)
+        bool registerAtBoot = false,
+        uint? allocationUnitSizeBytes = null)
     {
         if (!_trackedVhdxPaths.Contains(vhdxPath, StringComparer.OrdinalIgnoreCase))
         {
             _trackedVhdxPaths.Add(vhdxPath);
+        }
+        if (registerAtBoot)
+        {
+            _touchedAutoAttachRegistry = true;
         }
 
         VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, virtualSizeBytes, Dynamic: true));
@@ -89,31 +283,24 @@ public sealed class VhdxTestSandbox : IDisposable
             NoDriveLetter: true,
             PermanentLifetime: true,
             AtBoot: registerAtBoot));
-        Thread.Sleep(500);
 
-        var diskNum = VolumeService.ParseDiskNumber(phys);
+        var diskNum = WaitForDiskReady(phys);
         var vol = VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
             DiskNumber: diskNum,
             FileSystemKind: fileSystemKind,
             Label: label,
+            AllocationUnitSizeBytes: allocationUnitSizeBytes,
             AssignDriveLetter: false));
 
         if (!string.IsNullOrWhiteSpace(folderMountPoint))
         {
-            var normalized = folderMountPoint.EndsWith('\\') ? folderMountPoint : folderMountPoint + "\\";
-            Directory.CreateDirectory(normalized);
-            VolumeService.AddMountPoint(normalized, vol.VolumeGuidPath);
-            if (!_trackedMountPoints.Contains(normalized, StringComparer.OrdinalIgnoreCase))
-            {
-                _trackedMountPoints.Add(normalized);
-            }
-            vol = VolumeService.EnumerateVolumesForDisk(diskNum, queryDevDrive: true).First();
+            AddMountPointAndWait(folderMountPoint, vol.VolumeGuidPath);
+            vol = WaitForVolumeReady(diskNum, queryDevDrive: true);
         }
 
         if (!leaveAttached)
         {
-            VhdxService.Detach(vhdxPath);
-            Thread.Sleep(400);
+            DetachAndWait(vhdxPath);
         }
 
         return vol;
@@ -366,6 +553,7 @@ public sealed class VhdxTestSandbox : IDisposable
             catch { /* best effort */ }
         }
 
+        var detachedAny = false;
         foreach (var vhdx in allVhdx)
         {
             try
@@ -373,25 +561,41 @@ public sealed class VhdxTestSandbox : IDisposable
                 if (!string.IsNullOrEmpty(VhdxService.TryGetPhysicalPath(vhdx)))
                 {
                     VhdxService.Detach(vhdx);
+                    detachedAny = true;
                 }
             }
             catch { /* best effort */ }
         }
 
-        // 3. Strictly remove any AutoAttachVirtualDisks test entries scoped to RootDirectory.
-        CleanupSandboxAutoAttachEntries();
+        if (detachedAny)
+        {
+            WaitUntil(() => allVhdx.All(v => VhdxService.GetAttachStatus(v).IsConfirmedDetached), timeoutMs: 2000, pollIntervalMs: 25);
+        }
 
-        // 4. Clean up sandbox directory (clearing any ReadOnly flags first).
+        // 3. Strictly remove any AutoAttachVirtualDisks test entries scoped to RootDirectory (only when touched!).
+        if (_touchedAutoAttachRegistry)
+        {
+            CleanupSandboxAutoAttachEntries();
+        }
+
+        // 4. Clean up sandbox directory (clearing any ReadOnly flags first) with short retry instead of blind sleep.
         if (Directory.Exists(RootDirectory))
         {
-            Thread.Sleep(250);
-            try
+            var extRoot = LongPathHelper.ToExtendedPath(RootDirectory);
+            WaitUntil(() =>
             {
-                var extRoot = LongPathHelper.ToExtendedPath(RootDirectory);
-                ClearReadOnlyRecursive(extRoot);
-                Directory.Delete(extRoot, recursive: true);
-            }
-            catch { /* best effort */ }
+                try
+                {
+                    if (!Directory.Exists(RootDirectory)) return true;
+                    ClearReadOnlyRecursive(extRoot);
+                    Directory.Delete(extRoot, recursive: true);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }, timeoutMs: 1000, pollIntervalMs: 30);
         }
     }
 

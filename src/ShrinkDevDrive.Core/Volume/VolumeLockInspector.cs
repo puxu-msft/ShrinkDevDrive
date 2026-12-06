@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -187,9 +188,65 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         var displayRoot = EnsureTrailingBackslash(target);
         var ntDevicePath = TryResolveNtDevicePath(volume);
         var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
-        var serviceMapRes = _activeServicesProvider is not null
-            ? new ServiceProcessMapResult(true, _activeServicesProvider())
-            : ProcessSafetyGuard.QueryActiveServiceProcessMapChecked();
+
+        var normalizedMountPrefixes = volume.MountPaths
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Select(EnsureTrailingBackslash)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // Execute independent read-only probes concurrently (SCM, isolated kernel handle scanner,
+        // native loaded-module scanner, Restart Manager sampling, pagefiles, and WMI COM nested VHDX check),
+        // then merge deterministically on the calling thread while preserving all SR-16/17/27/29 invariants.
+        var serviceMapTask = Task.Run(() =>
+            _activeServicesProvider is not null
+                ? new ServiceProcessMapResult(true, _activeServicesProvider())
+                : ProcessSafetyGuard.QueryActiveServiceProcessMapChecked());
+
+        Task<IsolatedHandleScanResult?>? isolatedScanTask = !string.IsNullOrEmpty(ntDevicePath) && _useIsolatedHelperProcess
+            ? Task.Run(() => IsolatedHandleScannerClient.TryRunInIsolatedHelper(
+                new IsolatedHandleScanRequest(
+                    NtDevicePath: ntDevicePath,
+                    DisplayRoot: displayRoot,
+                    MountPaths: volume.MountPaths,
+                    PerHandleTimeoutMs: ObjectNameQueryTimeoutMs,
+                    TotalBudgetMs: TotalScanTimeBudgetMs,
+                    MaxAbandonedWorkers: MaxAbandonedQueryWorkers),
+                cancellationToken: cancellationToken))
+            : null;
+
+        Task<IReadOnlyList<ModuleProcessHit>>? moduleScanTask = normalizedMountPrefixes.Count > 0
+            ? Task.Run(() => CollectModuleHitsUnderMounts(normalizedMountPrefixes))
+            : null;
+
+        Task<IReadOnlyList<OccupyingProcessInfo>>? restartManagerTask = volume.MountPaths.Count > 0
+            ? Task.Run<IReadOnlyList<OccupyingProcessInfo>>(() =>
+            {
+                var sampleFiles = CollectSampleFilesForRestartManager(volume.MountPaths[0], maxFiles: 64);
+                return sampleFiles.Count > 0
+                    ? GetFileLockingProcesses(sampleFiles)
+                    : Array.Empty<OccupyingProcessInfo>();
+            })
+            : null;
+
+        var pagefileTask = Task.Run(() =>
+        {
+            var probe = _activePagefilePathsProvider is not null
+                ? new CheckedProbeResult<string>(true, _activePagefilePathsProvider())
+                : QueryActivePagefilePathsChecked();
+            var rootLocked = ProbeRootActivePagefiles(volume.MountPaths, volume.VolumeGuidPath);
+            return (Probe: probe, RootLocked: rootLocked);
+        });
+
+        var nestedVhdxTask = Task.Run(() => FindNestedMountedVhdxPathsChecked(volume, _mountedVirtualDisksProvider));
+
+        var pendingTasks = new List<Task>(6) { serviceMapTask, pagefileTask, nestedVhdxTask };
+        if (isolatedScanTask is not null) pendingTasks.Add(isolatedScanTask);
+        if (moduleScanTask is not null) pendingTasks.Add(moduleScanTask);
+        if (restartManagerTask is not null) pendingTasks.Add(restartManagerTask);
+        Task.WhenAll(pendingTasks).GetAwaiter().GetResult();
+
+        var serviceMapRes = serviceMapTask.Result;
         var activeServices = serviceMapRes.ServicesByPid;
 
         var accumulators = new Dictionary<int, ProcessOccupancyAccumulator>();
@@ -203,24 +260,13 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         }
 
         // 1. Kernel-wide handle table scan (isolated helper process preferred for zero-leak isolation, SR-16)
+        int? transientHelperPid = null;
         if (!string.IsNullOrEmpty(ntDevicePath))
         {
-            IsolatedHandleScanResult? isolatedResult = null;
-            if (_useIsolatedHelperProcess)
-            {
-                isolatedResult = IsolatedHandleScannerClient.TryRunInIsolatedHelper(
-                    new IsolatedHandleScanRequest(
-                        NtDevicePath: ntDevicePath,
-                        DisplayRoot: displayRoot,
-                        MountPaths: volume.MountPaths,
-                        PerHandleTimeoutMs: ObjectNameQueryTimeoutMs,
-                        TotalBudgetMs: TotalScanTimeBudgetMs,
-                        MaxAbandonedWorkers: MaxAbandonedQueryWorkers),
-                    cancellationToken: cancellationToken);
-            }
-
+            var isolatedResult = isolatedScanTask?.Result;
             if (isolatedResult is not null)
             {
+                transientHelperPid = isolatedResult.HelperProcessId;
                 MergeIsolatedScanResult(isolatedResult, activeServices, protectedAncestors, accumulators, uninspectableAll);
                 if (isolatedResult.IsIncomplete && !string.IsNullOrWhiteSpace(isolatedResult.IncompleteReason))
                 {
@@ -252,46 +298,54 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             incompleteReasons.Add("Unable to resolve NT device path for target volume; kernel handle scan skipped.");
         }
 
-        // 2. Inspect running processes for executables and loaded DLLs/modules on this volume
-        var normalizedMountPrefixes = volume.MountPaths
-            .Where(m => !string.IsNullOrWhiteSpace(m))
-            .Select(EnsureTrailingBackslash)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (normalizedMountPrefixes.Count > 0)
+        // 2. Merge running processes for executables and loaded DLLs/modules on this volume
+        if (moduleScanTask is not null)
         {
-            CollectModuleAndCwdProcessesUnderMounts(
-                normalizedMountPrefixes,
-                activeServices,
-                protectedAncestors,
-                accumulators);
+            foreach (var hit in moduleScanTask.Result)
+            {
+                if (transientHelperPid.HasValue && hit.ProcessId == transientHelperPid.Value)
+                {
+                    continue;
+                }
+
+                var acc = GetOrCreateAccumulator(
+                    accumulators,
+                    hit.ProcessId,
+                    hit.ProcessName,
+                    hit.DisplayName,
+                    hit.ExecutablePath,
+                    activeServices,
+                    protectedAncestors);
+                acc.AddSource(hit.Source);
+                acc.AddMatchedPath(hit.MatchedPath, hit.Kind, incrementCount: true);
+            }
         }
 
-        // 3. Restart Manager complement for top-level files
-        if (volume.MountPaths.Count > 0)
+        // 3. Merge Restart Manager complement for top-level files
+        if (restartManagerTask is not null)
         {
-            var sampleFiles = CollectSampleFilesForRestartManager(volume.MountPaths[0], maxFiles: 64);
-            if (sampleFiles.Count > 0)
+            foreach (var proc in restartManagerTask.Result)
             {
-                foreach (var proc in GetFileLockingProcesses(sampleFiles))
+                if (transientHelperPid.HasValue && proc.ProcessId == transientHelperPid.Value)
                 {
-                    var acc = GetOrCreateAccumulator(
-                        accumulators,
-                        proc.ProcessId,
-                        proc.ProcessName,
-                        proc.DisplayName,
-                        proc.ExecutablePath,
-                        activeServices,
-                        protectedAncestors,
-                        proc.CreationTimeFileTime,
-                        proc.OwnerSid);
-                    acc.AddSource("RestartManager");
-                    acc.AddHandleKind(VolumeHandleKind.OpenFile);
-                    if (acc.TotalMatchedHandles == 0)
-                    {
-                        acc.IncrementMatchedHandle();
-                    }
+                    continue;
+                }
+
+                var acc = GetOrCreateAccumulator(
+                    accumulators,
+                    proc.ProcessId,
+                    proc.ProcessName,
+                    proc.DisplayName,
+                    proc.ExecutablePath,
+                    activeServices,
+                    protectedAncestors,
+                    proc.CreationTimeFileTime,
+                    proc.OwnerSid);
+                acc.AddSource("RestartManager");
+                acc.AddHandleKind(VolumeHandleKind.OpenFile);
+                if (acc.TotalMatchedHandles == 0)
+                {
+                    acc.IncrementMatchedHandle();
                 }
             }
         }
@@ -332,12 +386,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         }
 
         // 5. Evaluate system-level occupancy reasons & handle-penetrating fail-closed safety guardrails (SR-17).
-        var pagefileProbe = _activePagefilePathsProvider is not null
-            ? new CheckedProbeResult<string>(true, _activePagefilePathsProvider())
-            : QueryActivePagefilePathsChecked();
-
+        var (pagefileProbe, rootLockedPagefiles) = pagefileTask.Result;
         var activePagefiles = pagefileProbe.Items.ToList();
-        var rootLockedPagefiles = ProbeRootActivePagefiles(volume.MountPaths, volume.VolumeGuidPath);
         if (rootLockedPagefiles.Count > 0)
         {
             activePagefiles = activePagefiles
@@ -346,7 +396,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 .ToList();
         }
 
-        var nestedVhdxProbe = FindNestedMountedVhdxPathsChecked(volume, _mountedVirtualDisksProvider);
+        var nestedVhdxProbe = nestedVhdxTask.Result;
 
         var (canForceDismount, safetyBlockers, safetyReasons) = EvaluateForceDismountSafety(
             volumeGuidPath: volume.VolumeGuidPath,
@@ -460,7 +510,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     {
         ArgumentNullException.ThrowIfNull(request);
         var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
-        var activeServices = ProcessSafetyGuard.QueryActiveServiceProcessMap();
+        var scmTask = Task.Run(ProcessSafetyGuard.QueryActiveServiceProcessMap);
+        var emptyServices = new Dictionary<int, IReadOnlyList<string>>();
         var accumulators = new Dictionary<int, ProcessOccupancyAccumulator>();
         var uninspectable = new List<UninspectableProcessInfo>();
 
@@ -468,7 +519,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             ntDevicePath: request.NtDevicePath,
             displayRoot: request.DisplayRoot,
             mountPaths: request.MountPaths,
-            activeServices: activeServices,
+            activeServices: emptyServices,
             protectedAncestors: protectedAncestors,
             accumulators: accumulators,
             uninspectableOutput: uninspectable,
@@ -477,6 +528,20 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             maxAbandonedWorkers: request.MaxAbandonedWorkers,
             cancellationToken: cancellationToken,
             excludedProcessId: Environment.ProcessId);
+
+        var activeServices = scmTask.GetAwaiter().GetResult();
+        if (activeServices.Count > 0 && uninspectable.Count > 0)
+        {
+            for (var i = 0; i < uninspectable.Count; i++)
+            {
+                var u = uninspectable[i];
+                if ((u.ServiceNames is null || u.ServiceNames.Count == 0)
+                    && activeServices.TryGetValue(u.ProcessId, out var svcs))
+                {
+                    uninspectable[i] = u with { ServiceNames = svcs };
+                }
+            }
+        }
 
         var matched = accumulators.Values.Select(a => a.ToIsolatedDto()).ToList();
         return new IsolatedHandleScanResult(matched, uninspectable, isIncomplete, reason);
@@ -514,7 +579,15 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
         foreach (var u in isolatedResult.UninspectableProcesses)
         {
-            uninspectableOutput.Add(u);
+            if ((u.ServiceNames is null || u.ServiceNames.Count == 0)
+                && activeServices.TryGetValue(u.ProcessId, out var svcs))
+            {
+                uninspectableOutput.Add(u with { ServiceNames = svcs });
+            }
+            else
+            {
+                uninspectableOutput.Add(u);
+            }
         }
     }
 
@@ -914,6 +987,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         var currentPid = Environment.ProcessId;
         var probeHandleVal = !probeFileHandle.IsInvalid ? (nuint)probeFileHandle.DangerousGetHandle() : (nuint)0;
 
+        // Build one fast process-name map (TH32CS_SNAPPROCESS) and one desktop window-title map (EnumWindows)
+        // concurrently with NtQuerySystemInformation(64), avoiding O(N) Process.GetProcessById snapshots!
+        var processNamesTask = Task.Run(BuildProcessNameMap);
+        var windowTitlesTask = Task.Run(BuildWindowTitleMap);
+
         nint snapshotBuffer = nint.Zero;
         try
         {
@@ -940,41 +1018,18 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 return (true, "Unable to dynamically resolve File ObjectTypeIndex from handle snapshot.");
             }
 
-            var targetTypeIndex = fileObjectTypeIndex.Value;
-            var handlesByPid = new Dictionary<int, List<nuint>>();
+            var handlesByPid = GroupFileHandlesByPid(
+                snapshotBuffer,
+                headerSize,
+                entrySize,
+                handleCount,
+                fileObjectTypeIndex.Value,
+                currentPid,
+                probeHandleVal,
+                excludedProcessId);
 
-            for (ulong i = 0; i < handleCount; i++)
-            {
-                var entryPtr = nint.Add(snapshotBuffer, checked(headerSize + (int)(i * (ulong)entrySize)));
-                var entry = Marshal.PtrToStructure<NtDllNative.SystemHandleTableEntryInfoEx>(entryPtr);
-                if (entry.ObjectTypeIndex != targetTypeIndex)
-                {
-                    continue;
-                }
-
-                var pidRaw = entry.UniqueProcessId;
-                if (pidRaw == 0 || pidRaw > int.MaxValue)
-                {
-                    continue;
-                }
-
-                var pid = (int)pidRaw;
-                if (pid == currentPid && entry.HandleValue == probeHandleVal)
-                {
-                    continue;
-                }
-                if (excludedProcessId.HasValue && (pid == currentPid || pid == excludedProcessId.Value))
-                {
-                    continue;
-                }
-
-                if (!handlesByPid.TryGetValue(pid, out var list))
-                {
-                    list = [];
-                    handlesByPid[pid] = list;
-                }
-                list.Add(entry.HandleValue);
-            }
+            var processNameMap = processNamesTask.GetAwaiter().GetResult();
+            var windowTitleMap = windowTitlesTask.GetAwaiter().GetResult();
 
             var normalizedMounts = mountPaths
                 .Where(m => !string.IsNullOrWhiteSpace(m))
@@ -988,225 +1043,262 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 incompleteReasons.Add(snapshotIncompleteReason);
             }
 
-            using var nameQuerier = new BoundedAtomicObjectNameQuerier(
-                perHandleTimeoutMs: perHandleTimeoutMs,
-                totalBudgetMs: totalBudgetMs,
-                maxAbandonedWorkers: maxAbandonedWorkers,
-                cancellationToken: cancellationToken);
+            // Share a single atomic wall-clock + abandoned-worker cap across bounded parallel partitions (SR-16).
+            var sharedBudget = new SharedHandleQueryBudget(totalBudgetMs, maxAbandonedWorkers, cancellationToken);
+            var maxDop = Math.Clamp(Environment.ProcessorCount, 2, 8);
+            var mergeLock = new object();
 
-            foreach (var (pid, handleValues) in handlesByPid)
-            {
-                if (nameQuerier.IsBudgetExhausted)
+            Parallel.ForEach(
+                handlesByPid,
+                new ParallelOptions { MaxDegreeOfParallelism = maxDop },
+                () => new BoundedAtomicObjectNameQuerier(
+                    perHandleTimeoutMs: perHandleTimeoutMs,
+                    totalBudgetMs: totalBudgetMs,
+                    maxAbandonedWorkers: maxAbandonedWorkers,
+                    cancellationToken: cancellationToken,
+                    targetNtDevicePrefix: ntDevicePath,
+                    sharedBudget: sharedBudget),
+                (kv, loopState, localQuerier) =>
                 {
-                    var r = nameQuerier.BudgetExhaustedReason;
-                    if (!string.IsNullOrWhiteSpace(r)) incompleteReasons.Add(r);
-                    break;
-                }
+                    if (sharedBudget.IsExhausted)
+                    {
+                        loopState.Stop();
+                        return localQuerier;
+                    }
 
-                if (pid <= 4)
-                {
-                    activeServices.TryGetValue(pid, out var sysSvcs);
-                    uninspectableOutput.Add(new UninspectableProcessInfo(
-                        ProcessId: pid,
-                        ProcessName: pid == 4 ? "System" : "Idle",
-                        Reason: "Windows 内核系统进程，用户态无法直接复制内核句柄",
-                        FileHandleCount: handleValues.Count,
-                        ServiceNames: sysSvcs));
-                    continue;
-                }
+                    var (pid, handleValues) = kv;
 
-                var hasVmRead = true;
-                var procHandle = Kernel32Native.OpenProcess(
-                    Kernel32Native.ProcessDupHandle | Kernel32Native.ProcessQueryLimitedInformation | Kernel32Native.ProcessVmRead,
-                    false,
-                    (uint)pid);
+                    if (pid <= 4)
+                    {
+                        activeServices.TryGetValue(pid, out var sysSvcs);
+                        lock (mergeLock)
+                        {
+                            uninspectableOutput.Add(new UninspectableProcessInfo(
+                                ProcessId: pid,
+                                ProcessName: pid == 4 ? "System" : "Idle",
+                                Reason: "Windows 内核系统进程，用户态无法直接复制内核句柄",
+                                FileHandleCount: handleValues.Count,
+                                ServiceNames: sysSvcs));
+                        }
+                        return localQuerier;
+                    }
 
-                if (procHandle == nint.Zero)
-                {
-                    hasVmRead = false;
-                    procHandle = Kernel32Native.OpenProcess(
-                        Kernel32Native.ProcessDupHandle | Kernel32Native.ProcessQueryLimitedInformation,
+                    var hasVmRead = true;
+                    var procHandle = Kernel32Native.OpenProcess(
+                        Kernel32Native.ProcessDupHandle | Kernel32Native.ProcessQueryLimitedInformation | Kernel32Native.ProcessVmRead,
                         false,
                         (uint)pid);
-                }
 
-                if (procHandle == nint.Zero)
-                {
-                    var openErr = Marshal.GetLastWin32Error();
-                    if (openErr == 87)
+                    if (procHandle == nint.Zero)
                     {
-                        continue;
+                        hasVmRead = false;
+                        procHandle = Kernel32Native.OpenProcess(
+                            Kernel32Native.ProcessDupHandle | Kernel32Native.ProcessQueryLimitedInformation,
+                            false,
+                            (uint)pid);
                     }
 
-                    var (fallbackName, _) = TryGetProcessDetails(pid);
-                    if (fallbackName is null && openErr != Win32ExceptionHelper.ErrorAccessDenied)
+                    if (procHandle == nint.Zero)
                     {
-                        continue;
+                        var openErr = Marshal.GetLastWin32Error();
+                        if (openErr == 87)
+                        {
+                            return localQuerier;
+                        }
+
+                        processNameMap.TryGetValue(pid, out var fallbackName);
+                        if (fallbackName is null && openErr != Win32ExceptionHelper.ErrorAccessDenied)
+                        {
+                            return localQuerier;
+                        }
+
+                        activeServices.TryGetValue(pid, out var svcs);
+                        var reason = openErr == Win32ExceptionHelper.ErrorAccessDenied
+                            ? "访问被拒绝（提权/受保护进程或系统服务，需管理员权限或属于 PPL 保护进程）"
+                            : $"OpenProcess 失败 (Win32 error {openErr})";
+
+                        lock (mergeLock)
+                        {
+                            uninspectableOutput.Add(new UninspectableProcessInfo(
+                                ProcessId: pid,
+                                ProcessName: fallbackName ?? $"PID {pid}",
+                                Reason: reason,
+                                FileHandleCount: handleValues.Count,
+                                ServiceNames: svcs));
+                        }
+                        return localQuerier;
                     }
 
-                    activeServices.TryGetValue(pid, out var svcs);
-                    var reason = openErr == Win32ExceptionHelper.ErrorAccessDenied
-                        ? "访问被拒绝（提权/受保护进程或系统服务，需管理员权限或属于 PPL 保护进程）"
-                        : $"OpenProcess 失败 (Win32 error {openErr})";
-
-                    uninspectableOutput.Add(new UninspectableProcessInfo(
-                        ProcessId: pid,
-                        ProcessName: fallbackName ?? $"PID {pid}",
-                        Reason: reason,
-                        FileHandleCount: handleValues.Count,
-                        ServiceNames: svcs));
-                    continue;
-                }
-
-                try
-                {
-                    var pebInfo = hasVmRead ? TryReadProcessPebInfo(procHandle) : default;
-                    var procCreationTime = ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(procHandle);
-                    var procOwnerSid = ProcessSafetyGuard.TryGetProcessOwnerSid(procHandle);
-                    string? exePath = null;
-                    string? procName = null;
-
-                    bool EnsureProcessMetaLoaded()
+                    try
                     {
-                        if (procName is not null) return true;
-                        exePath = TryQueryProcessImagePath(procHandle);
-                        if (!string.IsNullOrEmpty(exePath))
-                        {
-                            procName = Path.GetFileNameWithoutExtension(exePath);
-                        }
-                        if (string.IsNullOrEmpty(procName))
-                        {
-                            var (n, e) = TryGetProcessDetails(pid);
-                            procName = n ?? $"PID {pid}";
-                            exePath ??= e;
-                        }
-                        return true;
-                    }
+                        var pebInfo = hasVmRead ? TryReadProcessPebInfo(procHandle) : default;
+                        long? procCreationTime = null;
+                        string? procOwnerSid = null;
+                        string? exePath = null;
+                        string? procName = null;
+                        string? displayName = null;
+                        var metaLoaded = false;
 
-                    if (!string.IsNullOrWhiteSpace(pebInfo.CurrentDirectory)
-                        && PathStartsWithAnyMount(pebInfo.CurrentDirectory, normalizedMounts))
-                    {
-                        EnsureProcessMetaLoaded();
-                        var acc = GetOrCreateAccumulator(
-                            accumulators,
-                            pid,
-                            procName!,
-                            displayName: TryGetWindowTitle(pid),
-                            exePath,
-                            activeServices,
-                            protectedAncestors,
-                            procCreationTime,
-                            procOwnerSid);
-                        acc.SetCommandLineIfMissing(pebInfo.CommandLine);
-                        acc.AddSource("PebCwd");
-                        acc.AddMatchedPath(pebInfo.CurrentDirectory.TrimEnd('\\'), VolumeHandleKind.CurrentWorkingDirectory, incrementCount: false);
-                    }
-
-                    foreach (var rawHandle in handleValues)
-                    {
-                        if (nameQuerier.IsBudgetExhausted)
+                        void EnsureProcessMetaLoaded()
                         {
-                            break;
-                        }
-
-                        var dupStatus = NtDllNative.NtDuplicateObject(
-                            procHandle,
-                            unchecked((nint)rawHandle),
-                            currentProcessPseudoHandle,
-                            out var dupHandle,
-                            0,
-                            0,
-                            NtDllNative.DuplicateSameAccess);
-
-                        if (dupStatus != NtDllNative.StatusSuccess || dupHandle == nint.Zero)
-                        {
-                            dupStatus = NtDllNative.NtDuplicateObject(
-                                procHandle,
-                                unchecked((nint)rawHandle),
-                                currentProcessPseudoHandle,
-                                out dupHandle,
-                                0,
-                                0,
-                                0);
-                        }
-
-                        if (dupStatus != NtDllNative.StatusSuccess || dupHandle == nint.Zero)
-                        {
-                            continue;
-                        }
-
-                        var keepHandleOpenForAbandonedWorker = false;
-                        try
-                        {
-                            var query = nameQuerier.TryQuery(dupHandle);
-                            if (query.TimedOut)
+                            if (metaLoaded) return;
+                            metaLoaded = true;
+                            procCreationTime = ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(procHandle);
+                            procOwnerSid = ProcessSafetyGuard.TryGetProcessOwnerSid(procHandle);
+                            exePath = TryQueryProcessImagePath(procHandle);
+                            if (!string.IsNullOrEmpty(exePath))
                             {
-                                // Single atomic ownership: abandoned worker now owns dupHandle and will close it on exit.
-                                keepHandleOpenForAbandonedWorker = true;
-                                continue;
+                                procName = Path.GetFileNameWithoutExtension(exePath);
                             }
-
-                            if (query.BudgetExhausted && !query.Success)
+                            if (string.IsNullOrEmpty(procName) && processNameMap.TryGetValue(pid, out var snapName) && !string.IsNullOrEmpty(snapName))
                             {
+                                procName = snapName;
+                            }
+                            if (string.IsNullOrEmpty(procName))
+                            {
+                                procName = $"PID {pid}";
+                            }
+                            windowTitleMap.TryGetValue(pid, out displayName);
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(pebInfo.CurrentDirectory)
+                            && PathStartsWithAnyMount(pebInfo.CurrentDirectory, normalizedMounts))
+                        {
+                            EnsureProcessMetaLoaded();
+                            lock (mergeLock)
+                            {
+                                var acc = GetOrCreateAccumulator(
+                                    accumulators,
+                                    pid,
+                                    procName!,
+                                    displayName: displayName,
+                                    exePath,
+                                    activeServices,
+                                    protectedAncestors,
+                                    procCreationTime,
+                                    procOwnerSid);
+                                acc.SetCommandLineIfMissing(pebInfo.CommandLine);
+                                acc.AddSource("PebCwd");
+                                acc.AddMatchedPath(pebInfo.CurrentDirectory.TrimEnd('\\'), VolumeHandleKind.CurrentWorkingDirectory, incrementCount: false);
+                            }
+                        }
+
+                        foreach (var rawHandle in handleValues)
+                        {
+                            if (sharedBudget.IsExhausted)
+                            {
+                                loopState.Stop();
                                 break;
                             }
 
-                            if (!query.Success || string.IsNullOrEmpty(query.ObjectName))
+                            var dupStatus = NtDllNative.NtDuplicateObject(
+                                procHandle,
+                                unchecked((nint)rawHandle),
+                                currentProcessPseudoHandle,
+                                out var dupHandle,
+                                0,
+                                0,
+                                NtDllNative.DuplicateSameAccess);
+
+                            if (dupStatus != NtDllNative.StatusSuccess || dupHandle == nint.Zero)
+                            {
+                                dupStatus = NtDllNative.NtDuplicateObject(
+                                    procHandle,
+                                    unchecked((nint)rawHandle),
+                                    currentProcessPseudoHandle,
+                                    out dupHandle,
+                                    0,
+                                    0,
+                                    0);
+                            }
+
+                            if (dupStatus != NtDllNative.StatusSuccess || dupHandle == nint.Zero)
                             {
                                 continue;
                             }
 
-                            if (!TryMatchAndTranslateNtPath(
-                                    query.ObjectName,
-                                    ntDevicePath,
-                                    displayRoot,
-                                    out var translatedPath,
-                                    out var isRawVolumeHandle))
+                            var keepHandleOpenForAbandonedWorker = false;
+                            try
                             {
-                                continue;
+                                var query = localQuerier.TryQuery(dupHandle);
+                                if (query.TimedOut)
+                                {
+                                    // Single atomic ownership: abandoned worker now owns dupHandle and will close it on exit.
+                                    keepHandleOpenForAbandonedWorker = true;
+                                    continue;
+                                }
+
+                                if (query.BudgetExhausted && !query.Success)
+                                {
+                                    loopState.Stop();
+                                    break;
+                                }
+
+                                if (!query.Success || string.IsNullOrEmpty(query.ObjectName))
+                                {
+                                    continue;
+                                }
+
+                                if (!TryMatchAndTranslateNtPath(
+                                        query.ObjectName,
+                                        ntDevicePath,
+                                        displayRoot,
+                                        out var translatedPath,
+                                        out var isRawVolumeHandle))
+                                {
+                                    continue;
+                                }
+
+                                EnsureProcessMetaLoaded();
+                                var kind = ClassifyHandleKind(
+                                    rawHandle,
+                                    translatedPath,
+                                    isRawVolumeHandle,
+                                    query.IsDirectory,
+                                    pebInfo);
+
+                                lock (mergeLock)
+                                {
+                                    var acc = GetOrCreateAccumulator(
+                                        accumulators,
+                                        pid,
+                                        procName!,
+                                        displayName: displayName,
+                                        exePath,
+                                        activeServices,
+                                        protectedAncestors,
+                                        procCreationTime,
+                                        procOwnerSid);
+                                    acc.SetCommandLineIfMissing(pebInfo.CommandLine);
+                                    acc.AddSource("KernelHandleTable");
+                                    acc.AddMatchedPath(translatedPath, kind, incrementCount: true);
+                                }
                             }
-
-                            EnsureProcessMetaLoaded();
-                            var kind = ClassifyHandleKind(
-                                rawHandle,
-                                translatedPath,
-                                isRawVolumeHandle,
-                                query.IsDirectory,
-                                pebInfo);
-
-                            var acc = GetOrCreateAccumulator(
-                                accumulators,
-                                pid,
-                                procName!,
-                                displayName: TryGetWindowTitle(pid),
-                                exePath,
-                                activeServices,
-                                protectedAncestors,
-                                procCreationTime,
-                                procOwnerSid);
-                            acc.SetCommandLineIfMissing(pebInfo.CommandLine);
-                            acc.AddSource("KernelHandleTable");
-                            acc.AddMatchedPath(translatedPath, kind, incrementCount: true);
-                        }
-                        finally
-                        {
-                            if (!keepHandleOpenForAbandonedWorker)
+                            finally
                             {
-                                Kernel32Native.CloseHandle(dupHandle);
+                                if (!keepHandleOpenForAbandonedWorker)
+                                {
+                                    Kernel32Native.CloseHandle(dupHandle);
+                                }
                             }
                         }
                     }
-                }
-                finally
-                {
-                    Kernel32Native.CloseHandle(procHandle);
-                }
-            }
+                    finally
+                    {
+                        Kernel32Native.CloseHandle(procHandle);
+                    }
 
-            if (nameQuerier.IsBudgetExhausted && incompleteReasons.Count == 0)
+                    return localQuerier;
+                },
+                localQuerier => localQuerier.Dispose());
+
+            if (sharedBudget.IsExhausted)
             {
-                var r = nameQuerier.BudgetExhaustedReason;
-                if (!string.IsNullOrWhiteSpace(r)) incompleteReasons.Add(r);
+                var r = sharedBudget.ExhaustedReason;
+                if (!string.IsNullOrWhiteSpace(r) && !incompleteReasons.Contains(r, StringComparer.Ordinal))
+                {
+                    incompleteReasons.Add(r);
+                }
             }
 
             return (incompleteReasons.Count > 0, incompleteReasons.Count > 0 ? string.Join("; ", incompleteReasons) : null);
@@ -1218,6 +1310,54 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 Marshal.FreeHGlobal(snapshotBuffer);
             }
         }
+    }
+
+    private static unsafe Dictionary<int, List<nuint>> GroupFileHandlesByPid(
+        nint snapshotBuffer,
+        int headerSize,
+        int entrySize,
+        ulong handleCount,
+        ushort targetTypeIndex,
+        int currentPid,
+        nuint probeHandleVal,
+        int? excludedProcessId)
+    {
+        var handlesByPid = new Dictionary<int, List<nuint>>(512);
+        var basePtr = (byte*)snapshotBuffer + headerSize;
+
+        for (ulong i = 0; i < handleCount; i++)
+        {
+            var entry = *(NtDllNative.SystemHandleTableEntryInfoEx*)(basePtr + (long)i * entrySize);
+            if (entry.ObjectTypeIndex != targetTypeIndex)
+            {
+                continue;
+            }
+
+            var pidRaw = entry.UniqueProcessId;
+            if (pidRaw == 0 || pidRaw > int.MaxValue)
+            {
+                continue;
+            }
+
+            var pid = (int)pidRaw;
+            if (pid == currentPid && entry.HandleValue == probeHandleVal)
+            {
+                continue;
+            }
+            if (excludedProcessId.HasValue && (pid == currentPid || pid == excludedProcessId.Value))
+            {
+                continue;
+            }
+
+            if (!handlesByPid.TryGetValue(pid, out var list))
+            {
+                list = new List<nuint>(16);
+                handlesByPid[pid] = list;
+            }
+            list.Add(entry.HandleValue);
+        }
+
+        return handlesByPid;
     }
 
     private static VolumeHandleKind ClassifyHandleKind(
@@ -1314,7 +1454,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     {
         handleCount = 0;
         incompleteReason = null;
-        uint bufferSize = 4 * 1024 * 1024;
+        uint bufferSize = 8 * 1024 * 1024;
         const uint maxBufferSize = 128 * 1024 * 1024;
         var headerSize = nint.Size * 2;
         var entrySize = Marshal.SizeOf<NtDllNative.SystemHandleTableEntryInfoEx>();
@@ -1361,7 +1501,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return nint.Zero;
     }
 
-    private static ushort? DiscoverFileObjectTypeIndex(
+    private static unsafe ushort? DiscoverFileObjectTypeIndex(
         nint snapshotBuffer,
         int headerSize,
         int entrySize,
@@ -1370,6 +1510,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         nuint probeHandleVal,
         SafeFileHandle probeFileHandle)
     {
+        var basePtr = (byte*)snapshotBuffer + headerSize;
+
         // Confirm the probe handle's type name is genuinely "File" via NtQueryObject(ObjectTypeInformation).
         if (!probeFileHandle.IsInvalid && probeHandleVal != 0)
         {
@@ -1378,8 +1520,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             {
                 for (ulong i = 0; i < handleCount; i++)
                 {
-                    var entryPtr = nint.Add(snapshotBuffer, headerSize + checked((int)(i * (ulong)entrySize)));
-                    var entry = Marshal.PtrToStructure<NtDllNative.SystemHandleTableEntryInfoEx>(entryPtr);
+                    var entry = *(NtDllNative.SystemHandleTableEntryInfoEx*)(basePtr + (long)i * entrySize);
                     if (entry.UniqueProcessId == (nuint)currentPid && entry.HandleValue == probeHandleVal)
                     {
                         return entry.ObjectTypeIndex;
@@ -1392,8 +1533,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         var checkedTypes = new HashSet<ushort>();
         for (ulong i = 0; i < handleCount; i++)
         {
-            var entryPtr = nint.Add(snapshotBuffer, headerSize + checked((int)(i * (ulong)entrySize)));
-            var entry = Marshal.PtrToStructure<NtDllNative.SystemHandleTableEntryInfoEx>(entryPtr);
+            var entry = *(NtDllNative.SystemHandleTableEntryInfoEx*)(basePtr + (long)i * entrySize);
             if (entry.UniqueProcessId != (nuint)currentPid)
             {
                 continue;
@@ -1619,49 +1759,177 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return (VolumeLockProbeStatus.InUse, "Volume currently has open file or directory handles held by one or more processes (FSCTL_LOCK_VOLUME denied).");
     }
 
-    private static void CollectModuleAndCwdProcessesUnderMounts(
-        IReadOnlyList<string> normalizedMountPrefixes,
-        IReadOnlyDictionary<int, IReadOnlyList<string>> activeServices,
-        IReadOnlySet<int> protectedAncestors,
-        Dictionary<int, ProcessOccupancyAccumulator> accumulators)
+    private readonly record struct ModuleProcessHit(
+        int ProcessId,
+        string ProcessName,
+        string? DisplayName,
+        string? ExecutablePath,
+        string MatchedPath,
+        VolumeHandleKind Kind,
+        string Source);
+
+    private sealed class ModuleScanThreadScratch
     {
-        var currentPid = Environment.ProcessId;
-        foreach (var proc in Process.GetProcesses())
+        public nint[] ModuleHandles = new nint[512];
+        public readonly char[] PathBuffer = new char[1024];
+    }
+
+    private static IReadOnlyList<ModuleProcessHit> CollectModuleHitsUnderMounts(
+        IReadOnlyList<string> normalizedMountPrefixes)
+    {
+        var pids = EnumerateAllProcessIdsNative();
+        if (pids.Count == 0)
         {
-            using (proc)
+            return Array.Empty<ModuleProcessHit>();
+        }
+
+        var windowTitles = BuildWindowTitleMap();
+        var hits = new ConcurrentBag<ModuleProcessHit>();
+        var currentPid = Environment.ProcessId;
+        var maxDop = Math.Clamp(Environment.ProcessorCount, 2, 16);
+
+        Parallel.ForEach(
+            pids,
+            new ParallelOptions { MaxDegreeOfParallelism = maxDop },
+            () => new ModuleScanThreadScratch(),
+            (pid, _, scratch) =>
             {
-                if (proc.Id == currentPid || proc.Id <= 4) continue;
+                if (pid <= 4 || pid == currentPid)
+                {
+                    return scratch;
+                }
+
+                var hasVmRead = true;
+                var procHandle = Kernel32Native.OpenProcess(
+                    Kernel32Native.ProcessQueryInformation | Kernel32Native.ProcessVmRead,
+                    false,
+                    (uint)pid);
+                if (procHandle == nint.Zero)
+                {
+                    hasVmRead = false;
+                    procHandle = Kernel32Native.OpenProcess(
+                        Kernel32Native.ProcessQueryLimitedInformation,
+                        false,
+                        (uint)pid);
+                }
+
+                if (procHandle == nint.Zero)
+                {
+                    return scratch;
+                }
+
                 try
                 {
-                    var exePath = proc.MainModule?.FileName;
-                    var title = string.IsNullOrWhiteSpace(proc.MainWindowTitle) ? null : proc.MainWindowTitle;
-
-                    if (!string.IsNullOrEmpty(exePath) && PathStartsWithAnyMount(exePath, normalizedMountPrefixes))
+                    var exeLen = (uint)scratch.PathBuffer.Length;
+                    string? exePath = null;
+                    string? procName = null;
+                    if (Kernel32Native.QueryFullProcessImageNameW(procHandle, 0, scratch.PathBuffer, ref exeLen) && exeLen > 0)
                     {
-                        var acc = GetOrCreateAccumulator(accumulators, proc.Id, proc.ProcessName, title, exePath, activeServices, protectedAncestors);
-                        acc.AddSource("ProcessExecutable");
-                        acc.AddMatchedPath(exePath, VolumeHandleKind.Executable, incrementCount: true);
-                    }
-
-                    foreach (ProcessModule module in proc.Modules)
-                    {
-                        if (!string.IsNullOrEmpty(module.FileName)
-                            && !string.Equals(module.FileName, exePath, StringComparison.OrdinalIgnoreCase)
-                            && PathStartsWithAnyMount(module.FileName, normalizedMountPrefixes))
+                        var exeSpan = scratch.PathBuffer.AsSpan(0, (int)exeLen);
+                        if (PathSpanStartsWithAnyMount(exeSpan, normalizedMountPrefixes))
                         {
-                            var acc = GetOrCreateAccumulator(accumulators, proc.Id, proc.ProcessName, title, exePath, activeServices, protectedAncestors);
-                            acc.AddSource("LoadedModule");
-                            acc.AddMatchedPath(module.FileName, VolumeHandleKind.LoadedModule, incrementCount: true);
-                            break;
+                            exePath = new string(exeSpan);
+                            procName = Path.GetFileNameWithoutExtension(exePath);
+                            windowTitles.TryGetValue(pid, out var title);
+                            hits.Add(new ModuleProcessHit(
+                                pid,
+                                string.IsNullOrEmpty(procName) ? $"PID {pid}" : procName,
+                                title,
+                                exePath,
+                                exePath,
+                                VolumeHandleKind.Executable,
+                                "ProcessExecutable"));
                         }
                     }
+
+                    if (!hasVmRead)
+                    {
+                        return scratch;
+                    }
+
+                    const uint listModulesAll = 0x03;
+                    if (!FastScanNative.K32EnumProcessModulesEx(
+                            procHandle,
+                            scratch.ModuleHandles,
+                            (uint)(scratch.ModuleHandles.Length * nint.Size),
+                            out var neededBytes,
+                            listModulesAll))
+                    {
+                        return scratch;
+                    }
+
+                    var moduleCount = (int)(neededBytes / (uint)nint.Size);
+                    if (moduleCount > scratch.ModuleHandles.Length && moduleCount <= 16384)
+                    {
+                        scratch.ModuleHandles = new nint[moduleCount];
+                        if (!FastScanNative.K32EnumProcessModulesEx(
+                                procHandle,
+                                scratch.ModuleHandles,
+                                (uint)(scratch.ModuleHandles.Length * nint.Size),
+                                out neededBytes,
+                                listModulesAll))
+                        {
+                            return scratch;
+                        }
+                        moduleCount = Math.Min(scratch.ModuleHandles.Length, (int)(neededBytes / (uint)nint.Size));
+                    }
+                    else if (moduleCount > scratch.ModuleHandles.Length)
+                    {
+                        moduleCount = scratch.ModuleHandles.Length;
+                    }
+
+                    for (var i = 0; i < moduleCount; i++)
+                    {
+                        var modLen = FastScanNative.K32GetModuleFileNameExW(
+                            procHandle,
+                            scratch.ModuleHandles[i],
+                            scratch.PathBuffer,
+                            (uint)scratch.PathBuffer.Length);
+                        if (modLen == 0)
+                        {
+                            continue;
+                        }
+
+                        var modSpan = scratch.PathBuffer.AsSpan(0, (int)modLen);
+                        if (!PathSpanStartsWithAnyMount(modSpan, normalizedMountPrefixes))
+                        {
+                            continue;
+                        }
+
+                        // Skip matching the main executable a second time as a LoadedModule.
+                        if (exePath is null && exeLen > 0)
+                        {
+                            exePath = TryQueryProcessImagePath(procHandle);
+                        }
+                        if (exePath is not null && modSpan.Equals(exePath.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var modPath = new string(modSpan);
+                        procName ??= !string.IsNullOrEmpty(exePath) ? Path.GetFileNameWithoutExtension(exePath) : $"PID {pid}";
+                        windowTitles.TryGetValue(pid, out var title);
+                        hits.Add(new ModuleProcessHit(
+                            pid,
+                            string.IsNullOrEmpty(procName) ? $"PID {pid}" : procName,
+                            title,
+                            exePath,
+                            modPath,
+                            VolumeHandleKind.LoadedModule,
+                            "LoadedModule"));
+                        break;
+                    }
                 }
-                catch
+                finally
                 {
-                    // Protected/system processes cannot be inspected via Process.Modules; handled by kernel handle scan.
+                    Kernel32Native.CloseHandle(procHandle);
                 }
-            }
-        }
+
+                return scratch;
+            },
+            _ => { });
+
+        return hits.ToList();
     }
 
     internal static CheckedProbeResult<string> QueryActivePagefilePathsChecked()
@@ -1735,9 +2003,23 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     {
         try
         {
-            var mountedDisks = provider is not null
-                ? provider()
-                : VhdxDiscoveryService.QueryMountedFileBackedVirtualDisks(CancellationToken.None);
+            IReadOnlyList<MountedVirtualDiskRecord> mountedDisks;
+            if (provider is not null)
+            {
+                mountedDisks = provider();
+            }
+            else
+            {
+                try
+                {
+                    mountedDisks = QueryMountedFileBackedVirtualDisksNative();
+                }
+                catch
+                {
+                    // Fallback to Storage CIM PowerShell query if COM WMI is unavailable on this host.
+                    mountedDisks = VhdxDiscoveryService.QueryMountedFileBackedVirtualDisks(CancellationToken.None);
+                }
+            }
 
             var paths = mountedDisks
                 .Where(d => !d.IsOffline && !string.IsNullOrWhiteSpace(d.LocationPath))
@@ -1749,6 +2031,122 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         {
             return new CheckedProbeResult<string>(false, Array.Empty<string>(), ex.Message);
         }
+    }
+
+    private static IReadOnlyList<MountedVirtualDiskRecord> QueryMountedFileBackedVirtualDisksNative()
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            return Task.Run(QueryMountedFileBackedVirtualDisksViaWmiCom).GetAwaiter().GetResult();
+        }
+        return QueryMountedFileBackedVirtualDisksViaWmiCom();
+    }
+
+    private static IReadOnlyList<MountedVirtualDiskRecord> QueryMountedFileBackedVirtualDisksViaWmiCom()
+    {
+        var results = new List<MountedVirtualDiskRecord>();
+        var locator = (FastScanNative.IWbemLocator)new FastScanNative.WbemLocatorCom();
+        try
+        {
+            var hr = locator.ConnectServer(
+                @"root\Microsoft\Windows\Storage",
+                null,
+                null,
+                null,
+                0,
+                null,
+                null,
+                out var services);
+            Marshal.ThrowExceptionForHR(hr);
+
+            try
+            {
+                FastScanNative.SetWmiProxyBlanket(services, typeof(FastScanNative.IWbemServices));
+
+                // WBEM_FLAG_FORWARD_ONLY (0x20) | WBEM_FLAG_RETURN_IMMEDIATELY (0x10)
+                hr = services.ExecQuery(
+                    "WQL",
+                    "SELECT Number, Location, FriendlyName, IsOffline, Size FROM MSFT_Disk WHERE BusType = 15",
+                    0x30,
+                    null,
+                    out var enumerator);
+                Marshal.ThrowExceptionForHR(hr);
+
+                try
+                {
+                    FastScanNative.SetWmiProxyBlanket(enumerator, typeof(FastScanNative.IEnumWbemClassObject));
+
+                    var objects = new FastScanNative.IWbemClassObject[1];
+                    const int wbemNoError = 0;
+                    const int wbemFalse = 1;
+                    const int nextTimeoutMs = 5000;
+
+                    while (true)
+                    {
+                        hr = enumerator.Next(nextTimeoutMs, 1, objects, out var returned);
+                        if (hr != wbemNoError && hr != wbemFalse)
+                        {
+                            Marshal.ThrowExceptionForHR(hr);
+                        }
+                        if (returned == 0)
+                        {
+                            break;
+                        }
+
+                        var obj = objects[0];
+                        try
+                        {
+                            _ = obj.Get("Location", 0, out var locObj, out _, out _);
+                            var location = locObj as string;
+                            if (string.IsNullOrWhiteSpace(location))
+                            {
+                                continue;
+                            }
+
+                            _ = obj.Get("Number", 0, out var numObj, out _, out _);
+                            _ = obj.Get("FriendlyName", 0, out var nameObj, out _, out _);
+                            _ = obj.Get("Size", 0, out var sizeObj, out _, out _);
+                            _ = obj.Get("IsOffline", 0, out var offlineObj, out _, out _);
+
+                            var number = numObj is not null and not DBNull ? Convert.ToUInt32(numObj) : 0u;
+                            var friendlyName = nameObj as string ?? string.Empty;
+                            var size = sizeObj is not null and not DBNull ? Convert.ToUInt64(sizeObj) : 0UL;
+                            var isOffline = offlineObj is bool b && b;
+
+                            results.Add(new MountedVirtualDiskRecord(
+                                DiskNumber: number,
+                                LocationPath: location.Trim(),
+                                FriendlyName: friendlyName,
+                                SizeBytes: size,
+                                IsOffline: isOffline));
+                        }
+                        finally
+                        {
+                            Marshal.ReleaseComObject(obj);
+                        }
+
+                        if (hr == wbemFalse)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(enumerator);
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(services);
+            }
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(locator);
+        }
+
+        return results;
     }
 
     private static List<string> CollectSampleFilesForRestartManager(string rootPath, int maxFiles)
@@ -1883,16 +2281,148 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
     private static bool PathStartsWithAnyMount(string path, IReadOnlyList<string> normalizedMountPrefixes)
     {
-        var trimmed = path.Trim();
+        var trimmed = path.AsSpan().Trim();
+        return PathSpanStartsWithAnyMount(trimmed, normalizedMountPrefixes);
+    }
+
+    private static bool PathSpanStartsWithAnyMount(ReadOnlySpan<char> trimmedPath, IReadOnlyList<string> normalizedMountPrefixes)
+    {
         foreach (var prefix in normalizedMountPrefixes)
         {
-            if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                || trimmed.Equals(prefix.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            var prefixSpan = prefix.AsSpan();
+            if (trimmedPath.StartsWith(prefixSpan, StringComparison.OrdinalIgnoreCase)
+                || trimmedPath.Equals(prefixSpan.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    private static List<int> EnumerateAllProcessIdsNative()
+    {
+        var capacity = 2048;
+        while (capacity <= 65536)
+        {
+            var pids = new uint[capacity];
+            var byteLen = (uint)(pids.Length * sizeof(uint));
+            if (!FastScanNative.K32EnumProcesses(pids, byteLen, out var bytesReturned))
+            {
+                break;
+            }
+
+            if (bytesReturned < byteLen)
+            {
+                var count = (int)(bytesReturned / sizeof(uint));
+                var result = new List<int>(count);
+                for (var i = 0; i < count; i++)
+                {
+                    result.Add((int)pids[i]);
+                }
+                return result;
+            }
+
+            capacity *= 2;
+        }
+
+        var fallback = new List<int>();
+        foreach (var proc in Process.GetProcesses())
+        {
+            using (proc)
+            {
+                fallback.Add(proc.Id);
+            }
+        }
+        return fallback;
+    }
+
+    private static Dictionary<int, string> BuildProcessNameMap()
+    {
+        var map = new Dictionary<int, string>(512);
+        const uint th32csSnapProcess = 0x00000002;
+        var snap = FastScanNative.CreateToolhelp32Snapshot(th32csSnapProcess, 0);
+        if (snap == new nint(-1) || snap == nint.Zero)
+        {
+            return map;
+        }
+
+        try
+        {
+            var entry = new FastScanNative.ProcessEntry32W
+            {
+                DwSize = (uint)Marshal.SizeOf<FastScanNative.ProcessEntry32W>()
+            };
+            if (FastScanNative.Process32FirstW(snap, ref entry))
+            {
+                do
+                {
+                    var name = entry.SzExeFile ?? string.Empty;
+                    if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        name = name[..^4];
+                    }
+                    if (name.Length > 0)
+                    {
+                        map[(int)entry.Th32ProcessId] = name;
+                    }
+                }
+                while (FastScanNative.Process32NextW(snap, ref entry));
+            }
+        }
+        finally
+        {
+            Kernel32Native.CloseHandle(snap);
+        }
+
+        return map;
+    }
+
+    private static Dictionary<int, string> BuildWindowTitleMap()
+    {
+        var map = new Dictionary<int, string>(64);
+        var buf = new char[512];
+        const uint gwOwner = 4;
+
+        try
+        {
+            FastScanNative.EnumWindows((hwnd, lParam) =>
+            {
+                if (!FastScanNative.IsWindowVisible(hwnd))
+                {
+                    return true;
+                }
+                if (FastScanNative.GetWindow(hwnd, gwOwner) != nint.Zero)
+                {
+                    return true;
+                }
+                var textLen = FastScanNative.GetWindowTextLengthW(hwnd);
+                if (textLen <= 0)
+                {
+                    return true;
+                }
+                _ = FastScanNative.GetWindowThreadProcessId(hwnd, out var pid);
+                if (pid == 0 || map.ContainsKey((int)pid))
+                {
+                    return true;
+                }
+                var copied = FastScanNative.GetWindowTextW(hwnd, buf, buf.Length);
+                if (copied > 0)
+                {
+                    var title = new string(buf, 0, copied).Trim();
+                    if (title.Length > 0)
+                    {
+                        map[(int)pid] = title;
+                    }
+                }
+                return true;
+            }, nint.Zero);
+        }
+        catch
+        {
+            // Non-interactive desktop sessions may disallow EnumWindows; best-effort display titles only.
+        }
+
+        return map;
     }
 
     private static string? ExtractDosDeviceName(string volumeGuidPath)
@@ -2055,31 +2585,208 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             : null;
     }
 
-    private static string? TryGetWindowTitle(int pid)
-    {
-        try
-        {
-            using var proc = Process.GetProcessById(pid);
-            return string.IsNullOrWhiteSpace(proc.MainWindowTitle) ? null : proc.MainWindowTitle;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private static (string? Name, string? ExePath) TryGetProcessDetails(int pid)
     {
+        if (pid > 4)
+        {
+            var procHandle = Kernel32Native.OpenProcess(
+                Kernel32Native.ProcessQueryLimitedInformation,
+                false,
+                (uint)pid);
+            if (procHandle != nint.Zero)
+            {
+                try
+                {
+                    var exePath = TryQueryProcessImagePath(procHandle);
+                    if (!string.IsNullOrEmpty(exePath))
+                    {
+                        var name = Path.GetFileNameWithoutExtension(exePath);
+                        return (string.IsNullOrEmpty(name) ? null : name, exePath);
+                    }
+                }
+                finally
+                {
+                    Kernel32Native.CloseHandle(procHandle);
+                }
+            }
+        }
+
         try
         {
             using var proc = Process.GetProcessById(pid);
-            string? exe = null;
-            try { exe = proc.MainModule?.FileName; } catch { /* access denied for protected process */ }
-            return (proc.ProcessName, exe);
+            return (proc.ProcessName, null);
         }
         catch
         {
             return (null, null);
+        }
+    }
+
+    private static class FastScanNative
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct ProcessEntry32W
+        {
+            public uint DwSize;
+            public uint CntUsage;
+            public uint Th32ProcessId;
+            public nuint Th32DefaultHeapId;
+            public uint Th32ModuleId;
+            public uint CntThreads;
+            public uint Th32ParentProcessId;
+            public int PcPriClassBase;
+            public uint DwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string SzExeFile;
+        }
+
+        public delegate bool EnumWindowsProc(nint hwnd, nint lParam);
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool K32EnumProcesses([Out] uint[] lpidProcess, uint cb, out uint lpcbNeeded);
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool K32EnumProcessModulesEx(
+            nint hProcess,
+            [Out] nint[] lphModule,
+            uint cb,
+            out uint lpcbNeeded,
+            uint dwFilterFlag);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        public static extern uint K32GetModuleFileNameExW(
+            nint hProcess,
+            nint hModule,
+            [Out] char[] lpFilename,
+            uint nSize);
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        public static extern nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool Process32FirstW(nint hSnapshot, ref ProcessEntry32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool Process32NextW(nint hSnapshot, ref ProcessEntry32W lppe);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(nint hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern int GetWindowTextLengthW(nint hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern int GetWindowTextW(nint hWnd, [Out] char[] lpString, int nMaxCount);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern nint GetWindow(nint hWnd, uint uCmd);
+
+        [DllImport("ole32.dll", ExactSpelling = true)]
+        private static extern int CoSetProxyBlanket(
+            nint pProxy,
+            uint dwAuthnSvc,
+            uint dwAuthzSvc,
+            nint pServerPrincName,
+            uint dwAuthnLevel,
+            uint dwImpLevel,
+            nint pAuthInfo,
+            uint dwCapabilities);
+
+        public static void SetWmiProxyBlanket(object comObject, Type interfaceType)
+        {
+            var interfacePtr = Marshal.GetComInterfaceForObject(comObject, interfaceType);
+            try
+            {
+                // RPC_C_AUTHN_WINNT (10), RPC_C_AUTHZ_NONE (0), RPC_C_AUTHN_LEVEL_CALL (3), RPC_C_IMP_LEVEL_IMPERSONATE (3)
+                var hr = CoSetProxyBlanket(interfacePtr, 10, 0, nint.Zero, 3, 3, nint.Zero, 0);
+                Marshal.ThrowExceptionForHR(hr);
+            }
+            finally
+            {
+                Marshal.Release(interfacePtr);
+            }
+        }
+
+        [ComImport]
+        [Guid("4590f811-1d3a-11d0-891f-00aa004b2e24")]
+        public class WbemLocatorCom
+        {
+        }
+
+        [ComImport]
+        [Guid("dc12a687-737f-11cf-884d-00aa004b2e24")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IWbemLocator
+        {
+            [PreserveSig]
+            int ConnectServer(
+                [MarshalAs(UnmanagedType.BStr)] string strNetworkResource,
+                [MarshalAs(UnmanagedType.BStr)] string? strUser,
+                [MarshalAs(UnmanagedType.BStr)] string? strPassword,
+                [MarshalAs(UnmanagedType.BStr)] string? strLocale,
+                int lSecurityFlags,
+                [MarshalAs(UnmanagedType.BStr)] string? strAuthority,
+                [MarshalAs(UnmanagedType.Interface)] object? pCtx,
+                out IWbemServices ppNamespace);
+        }
+
+        [ComImport]
+        [Guid("9556dc99-828c-11cf-a37e-00aa003240c7")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IWbemServices
+        {
+            void _VtblGap1_17();
+
+            [PreserveSig]
+            int ExecQuery(
+                [MarshalAs(UnmanagedType.BStr)] string strQueryLanguage,
+                [MarshalAs(UnmanagedType.BStr)] string strQuery,
+                int lFlags,
+                [MarshalAs(UnmanagedType.Interface)] object? pCtx,
+                out IEnumWbemClassObject ppEnum);
+        }
+
+        [ComImport]
+        [Guid("027947e1-d731-11ce-a357-000000000001")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IEnumWbemClassObject
+        {
+            void _VtblGap1_1();
+
+            [PreserveSig]
+            int Next(
+                int lTimeout,
+                uint uCount,
+                [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] IWbemClassObject[] apObjects,
+                out uint puReturned);
+        }
+
+        [ComImport]
+        [Guid("dc12a681-737f-11cf-884d-00aa004b2e24")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IWbemClassObject
+        {
+            void _VtblGap1_1();
+
+            [PreserveSig]
+            int Get(
+                [MarshalAs(UnmanagedType.LPWStr)] string wszName,
+                int lFlags,
+                out object? pVal,
+                out int pType,
+                out int plFlavor);
         }
     }
 

@@ -26,7 +26,8 @@ public sealed class ElevatedDevDriveE2ETests
             registerAtBoot: true);
 
         sandbox.VolumeService.TrustDevDrive(folderMount, forceDismount: true);
-        Thread.Sleep(400);
+        sandbox.WaitForMountPointReady(folderMount);
+        VhdxTestSandbox.WaitUntil(() => sandbox.VolumeService.QueryDevDriveStatus(folderMount).IsTrusted, timeoutMs: 3000, pollIntervalMs: 50);
 
         var initialStatus = sandbox.VolumeService.QueryDevDriveStatus(folderMount);
         Assert.True(initialStatus.IsDevDrive, $"Expected formatted volume to be a Dev Drive. Raw: {initialStatus.RawQueryOutput}");
@@ -113,7 +114,8 @@ public sealed class ElevatedDevDriveE2ETests
             registerAtBoot: true);
 
         sandbox.VolumeService.TrustDevDrive(folderMount, forceDismount: true);
-        Thread.Sleep(400);
+        sandbox.WaitForMountPointReady(folderMount);
+        VhdxTestSandbox.WaitUntil(() => sandbox.VolumeService.QueryDevDriveStatus(folderMount).IsTrusted, timeoutMs: 3000, pollIntervalMs: 50);
 
         var initialStatus = sandbox.VolumeService.QueryDevDriveStatus(folderMount);
         Assert.True(initialStatus.IsDevDrive);

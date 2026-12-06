@@ -187,20 +187,26 @@ public sealed partial class VolumeService : IVolumeService
     public DevDriveStatus QueryDevDriveStatus(string? volumePath = null)
     {
         var fsutil = GetTrustedFsutilPath();
-        var globalOutput = RunProcess(fsutil, ["devdrv", "query"], throwOnError: false);
-        var systemEnabled = globalOutput.StdOut.Contains("Developer volumes are enabled", StringComparison.OrdinalIgnoreCase);
-
         if (string.IsNullOrWhiteSpace(volumePath))
         {
+            var globalOnly = RunProcess(fsutil, ["devdrv", "query"], throwOnError: false);
+            var enabledOnly = globalOnly.StdOut.Contains("Developer volumes are enabled", StringComparison.OrdinalIgnoreCase);
             return new DevDriveStatus(
-                SystemDevDriveEnabled: systemEnabled,
+                SystemDevDriveEnabled: enabledOnly,
                 IsDevDrive: false,
                 IsTrusted: false,
-                RawQueryOutput: globalOutput.StdOut.Trim());
+                RawQueryOutput: globalOnly.StdOut.Trim());
         }
 
+        // Validate target path synchronously before spawning any system process (SR-23).
         var targetArg = ValidateVolumeTargetPath(volumePath, nameof(volumePath)).TrimEnd('\\');
-        var volOutput = RunProcess(fsutil, ["devdrv", "query", targetArg], throwOnError: false);
+        var globalTask = Task.Run(() => RunProcess(fsutil, ["devdrv", "query"], throwOnError: false));
+        var volTask = Task.Run(() => RunProcess(fsutil, ["devdrv", "query", targetArg], throwOnError: false));
+        Task.WhenAll(globalTask, volTask).GetAwaiter().GetResult();
+
+        var globalOutput = globalTask.Result;
+        var volOutput = volTask.Result;
+        var systemEnabled = globalOutput.StdOut.Contains("Developer volumes are enabled", StringComparison.OrdinalIgnoreCase);
         var combined = (volOutput.StdOut + "\n" + volOutput.StdErr).Trim();
 
         var isDevDrive = volOutput.ExitCode == 0
@@ -321,9 +327,17 @@ public sealed partial class VolumeService : IVolumeService
 
     private const string StaticInitializeAndFormatScript = """
         $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
         $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
         $diskNum = [uint32]$p.diskNumber
-        $disk = Get-Disk -Number $diskNum
+        $disk = $null
+        for ($i = 0; $i -lt 100; $i++) {
+            $disk = Get-Disk -Number $diskNum -ErrorAction SilentlyContinue
+            if ($null -ne $disk) { break }
+            if ($i -eq 10 -or $i -eq 40) { try { Update-HostStorageCache } catch {} }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($null -eq $disk) { throw "Disk $diskNum did not appear in Windows Storage WMI within timeout." }
         if ($disk.IsOffline) { Set-Disk -Number $diskNum -IsOffline $false }
         if ($disk.IsReadOnly) { Set-Disk -Number $diskNum -IsReadOnly $false }
         if ($disk.PartitionStyle -eq 'RAW') {
@@ -347,6 +361,7 @@ public sealed partial class VolumeService : IVolumeService
 
     private const string StaticReTrimScript = """
         $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
         $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
         $out = @()
         if ($null -ne $p.driveLetter -and [string]$p.driveLetter -ne '') {
@@ -373,6 +388,7 @@ public sealed partial class VolumeService : IVolumeService
 
     private const string StaticGetPartitionSupportedSizeScript = """
         $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
         $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
         $r = Get-PartitionSupportedSize -DiskNumber ([uint32]$p.diskNumber) -PartitionNumber ([uint32]$p.partitionNumber)
         [PSCustomObject]@{ SizeMin = [uint64]$r.SizeMin; SizeMax = [uint64]$r.SizeMax } | ConvertTo-Json -Compress
@@ -380,6 +396,7 @@ public sealed partial class VolumeService : IVolumeService
 
     private const string StaticResizePartitionScript = """
         $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
         $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
         Resize-Partition -DiskNumber ([uint32]$p.diskNumber) -PartitionNumber ([uint32]$p.partitionNumber) -Size ([uint64]$p.newSizeBytes)
         """;
@@ -404,16 +421,17 @@ public sealed partial class VolumeService : IVolumeService
         var volPath = doc.RootElement.GetProperty("Path").GetString()
             ?? throw new InvalidOperationException("Format-Volume did not return a volume GUID path.");
 
-        // Wait briefly for MountMgr / volume handle to become ready.
-        for (var attempt = 0; attempt < 10; attempt++)
+        // Poll fast until MountMgr / volume handle reports a mounted file system, then query DevDrive once.
+        var deadline = Environment.TickCount64 + 5000;
+        while (Environment.TickCount64 < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var info = GetVolumeInfo(volPath, queryDevDrive: true);
-            if (info is not null && !string.IsNullOrEmpty(info.FileSystem))
+            var quickInfo = GetVolumeInfo(volPath, queryDevDrive: false);
+            if (quickInfo is not null && !string.IsNullOrEmpty(quickInfo.FileSystem))
             {
-                return info;
+                return GetVolumeInfo(volPath, queryDevDrive: true) ?? quickInfo;
             }
-            Thread.Sleep(250);
+            Thread.Sleep(30);
         }
 
         return GetVolumeInfo(volPath, queryDevDrive: true)
@@ -526,8 +544,8 @@ public sealed partial class VolumeService : IVolumeService
         var flushed = true;
 
         ReadOnlySpan<int> backoffMs = forceDismount
-            ? [100, 200]
-            : [200, 400, 600, 1000];
+            ? [50]
+            : [50, 100, 200, 350, 500];
         var locked = false;
         var lastLockErr = 0;
         for (var attempt = 0; attempt <= backoffMs.Length; attempt++)

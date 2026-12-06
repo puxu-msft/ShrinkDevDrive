@@ -15,7 +15,6 @@ using ShrinkDevDrive.Tests.Infrastructure;
 
 namespace ShrinkDevDrive.Tests;
 
-[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedVhdxE2ETests
 {
@@ -41,8 +40,7 @@ public sealed class ElevatedVhdxE2ETests
         var ntfsExpectedHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(ntfsKeep)));
 
         File.Delete(ntfsBloat);
-        sandbox.VhdxService.Detach(ntfsPath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(ntfsPath);
 
         var ntfsBefore = sandbox.VhdxService.GetInfo(ntfsPath);
         var ntfsCompact = orchestrator.Compact(new CompactWorkflowOptions(
@@ -56,12 +54,9 @@ public sealed class ElevatedVhdxE2ETests
         Assert.True(ntfsCompact.CompactResult.ReclaimedBytes >= 128L * 1024 * 1024,
             $"Expected at least 128 MiB reclaimed on NTFS VHDX, got {ntfsCompact.CompactResult.ReclaimedBytes} bytes. Notes={string.Join(" | ", ntfsCompact.Notes)}");
 
-        var ntfsPhys = sandbox.VhdxService.Attach(ntfsPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
-        var ntfsMounted = sandbox.VolumeService.EnumerateVolumesForDisk(sandbox.VolumeService.ParseDiskNumber(ntfsPhys), queryDevDrive: false).First();
+        var ntfsMounted = sandbox.AttachAndWaitForVolume(ntfsPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         Assert.Equal(ntfsExpectedHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(ntfsMounted.VolumeGuidPath, "retained-16m.bin")))));
-        sandbox.VhdxService.Detach(ntfsPath);
-        Thread.Sleep(300);
+        sandbox.DetachAndWait(ntfsPath);
 
         // Part B: ReFS dynamic VHDX (4 GiB) — verify ReTrim + Compact executes cleanly without data loss;
         // on 32 MiB-block dynamic ReFS VHDXs, Windows ReFS frequently pins slabs as unmovable (Allocations trimmed = 0),
@@ -82,8 +77,7 @@ public sealed class ElevatedVhdxE2ETests
 
         File.Delete(refsBloat);
         sandbox.VolumeService.FlushAndDismountVolume(refsVol.VolumeGuidPath);
-        sandbox.VhdxService.Detach(refsPath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(refsPath);
 
         var refsBefore = sandbox.VhdxService.GetInfo(refsPath);
         var refsCompact = orchestrator.Compact(new CompactWorkflowOptions(
@@ -112,9 +106,7 @@ public sealed class ElevatedVhdxE2ETests
                 $"Expected ReFS RebuildAndMigrate shrink to reclaim bloated host space: before={refsBefore.HostFileSizeBytes}, after={refsShrink.HostFileSizeAfterBytes}");
         }
 
-        var refsPhys = sandbox.VhdxService.Attach(refsPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
-        var refsMounted = sandbox.VolumeService.EnumerateVolumesForDisk(sandbox.VolumeService.ParseDiskNumber(refsPhys), queryDevDrive: false).First();
+        var refsMounted = sandbox.AttachAndWaitForVolume(refsPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         Assert.Equal(refsExpectedHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(refsMounted.VolumeGuidPath, "retained-16m.bin")))));
     }
 
@@ -209,8 +201,7 @@ public sealed class ElevatedVhdxE2ETests
         var keepHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(keepPath)));
         File.Delete(tempPath);
 
-        sandbox.VhdxService.Detach(inPlacePath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(inPlacePath);
 
         var inPlaceRes = orchestrator.Shrink(new ShrinkWorkflowOptions(
             VhdxPath: inPlacePath,
@@ -221,12 +212,9 @@ public sealed class ElevatedVhdxE2ETests
         Assert.Equal(ShrinkStrategy.NativeNtfsInPlace, inPlaceRes.ExecutedStrategy);
         Assert.Equal(1UL * 1024 * 1024 * 1024, inPlaceRes.VirtualSizeAfterBytes);
 
-        var physA = sandbox.VhdxService.Attach(inPlacePath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
-        var mountedA = sandbox.VolumeService.EnumerateVolumesForDisk(sandbox.VolumeService.ParseDiskNumber(physA), queryDevDrive: false).First();
+        var mountedA = sandbox.AttachAndWaitForVolume(inPlacePath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         Assert.Equal(keepHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(mountedA.VolumeGuidPath, "keep-24m.bin")))));
-        sandbox.VhdxService.Detach(inPlacePath);
-        Thread.Sleep(300);
+        sandbox.DetachAndWait(inPlacePath);
 
         // Part B: NTFS Explicit RebuildAndMigrate (2 GiB -> 1 GiB) with full developer payload fidelity
         var rebuildPath = sandbox.GetVhdxPath("ntfs-rebuild.vhdx");
@@ -238,8 +226,7 @@ public sealed class ElevatedVhdxE2ETests
             leaveAttached: true);
 
         var expectedB = VhdxTestSandbox.PopulateDeveloperPayload(volB.VolumeGuidPath);
-        sandbox.VhdxService.Detach(rebuildPath);
-        Thread.Sleep(400);
+        sandbox.DetachAndWait(rebuildPath);
 
         var rebuildRes = orchestrator.Shrink(new ShrinkWorkflowOptions(
             VhdxPath: rebuildPath,
@@ -253,57 +240,8 @@ public sealed class ElevatedVhdxE2ETests
         Assert.NotNull(rebuildRes.VerificationReport);
         Assert.True(rebuildRes.VerificationReport!.Passed);
 
-        var physB = sandbox.VhdxService.Attach(rebuildPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(500);
-        var mountedB = sandbox.VolumeService.EnumerateVolumesForDisk(sandbox.VolumeService.ParseDiskNumber(physB), queryDevDrive: false).First();
+        var mountedB = sandbox.AttachAndWaitForVolume(rebuildPath, new VirtualDiskAttachOptions(ReadOnly: true, NoDriveLetter: true, PermanentLifetime: true), queryDevDrive: false);
         VhdxTestSandbox.AssertDeveloperPayloadIntact(mountedB.VolumeGuidPath, expectedB);
-    }
-
-    [ElevatedFact]
-    public async Task MountedVhdx_VolumeLockDetection_BlocksShrinkAndCliReturnsVolumeLockedExitCode4()
-    {
-        using var sandbox = new VhdxTestSandbox("E2E-VolumeLock");
-        var vhdxPath = sandbox.GetVhdxPath("locked-vol.vhdx");
-        var folderMount = sandbox.CreateFolderMountPoint("lock-mnt");
-
-        var vol = sandbox.CreateFormattedVhdx(
-            vhdxPath,
-            virtualSizeBytes: 1UL * 1024 * 1024 * 1024,
-            fileSystemKind: TargetFileSystemKind.Ntfs,
-            label: "LockTest",
-            leaveAttached: true,
-            folderMountPoint: folderMount);
-
-        var heldFilePath = Path.Combine(folderMount, "held-open.dat");
-        using (var lockHandle = new FileStream(heldFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
-        {
-            lockHandle.WriteByte(0x55);
-            lockHandle.Flush(flushToDisk: true);
-
-            // 1. Direct VolumeLockInspector probe on the real mounted VHDX volume
-            var inspector = new VolumeLockInspector();
-            var occ = inspector.InspectVolumeOccupancy(vol);
-            Assert.True(occ.IsInUse, $"Expected mounted VHDX volume to report IsInUse=true. Status={occ.LockProbeStatus}, Diag={occ.DiagnosticMessage}");
-            Assert.Contains(occ.OccupyingProcesses, p => p.ProcessId == Environment.ProcessId);
-
-            // 2. CLI dry-run & execution must both exit with ExitCodes.VolumeLocked (4)
-            var dryOut = new StringWriter();
-            var appDry = new CliApplication(stdout: dryOut, stderr: new StringWriter(), isInteractiveTerminal: false);
-            var dryCode = await appDry.InvokeAsync(["shrink", vhdxPath, "--size", "512MiB", "--dry-run", "--json"]);
-            Assert.Equal(ExitCodes.VolumeLocked, dryCode);
-            using (var doc = JsonDocument.Parse(dryOut.ToString()))
-            {
-                var plan = doc.RootElement.GetProperty("plan");
-                Assert.False(plan.GetProperty("canProceed").GetBoolean());
-                Assert.Contains(plan.GetProperty("occupyingProcesses").EnumerateArray(),
-                    p => p.GetProperty("processId").GetInt32() == Environment.ProcessId);
-            }
-
-            var execOut = new StringWriter();
-            var appExec = new CliApplication(stdout: execOut, stderr: new StringWriter(), isInteractiveTerminal: false);
-            var execCode = await appExec.InvokeAsync(["shrink", vhdxPath, "--size", "512MiB", "--yes", "--json"]);
-            Assert.Equal(ExitCodes.VolumeLocked, execCode);
-        }
     }
 
     [ElevatedFact]
@@ -357,8 +295,8 @@ public sealed class ElevatedVhdxE2ETests
         // Simulate crash mid-postSwapValidator: backup holds original 1 GiB, origRec holds 512 MiB AND is attached in Windows!
         File.Move(origRec, backupRec);
         File.Move(stagingRec, origRec);
-        sandbox.VhdxService.Attach(origRec, new VirtualDiskAttachOptions(ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true));
-        Thread.Sleep(400);
+        var attachedRecPhys = sandbox.VhdxService.Attach(origRec, new VirtualDiskAttachOptions(ReadOnly: false, NoDriveLetter: true, PermanentLifetime: true));
+        sandbox.WaitForDiskReady(attachedRecPhys);
 
         var journal = new SwapJournal(origRec, stagingRec, backupRec, SwapTransactionState.Swapped, DateTimeOffset.UtcNow);
         File.WriteAllText(journalRec, JsonSerializer.Serialize(journal));
@@ -478,6 +416,90 @@ public sealed class ElevatedVhdxE2ETests
         Assert.Contains(mountedVol.MountPaths, m => string.Equals(m.TrimEnd('\\'), folderMount.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
 
         VhdxTestSandbox.AssertDeveloperPayloadIntact(folderMount, expectedPayload);
+    }
+
+    private sealed class FailOnceOnAddMountPointVolumeDecorator(IVolumeService inner) : IVolumeService
+    {
+        private bool _hasFailedOnce;
+
+        public uint ParseDiskNumber(string physicalDrivePath) => inner.ParseDiskNumber(physicalDrivePath);
+        public DiskLayoutInfo GetDiskLayout(uint diskNumber) => inner.GetDiskLayout(diskNumber);
+        public IReadOnlyList<VolumeInfo> EnumerateVolumesForDisk(uint diskNumber, bool queryDevDrive = true) => inner.EnumerateVolumesForDisk(diskNumber, queryDevDrive);
+        public VolumeInfo? GetVolumeInfo(string volumeOrRootPath, bool queryDevDrive = true) => inner.GetVolumeInfo(volumeOrRootPath, queryDevDrive);
+        public DevDriveStatus QueryDevDriveStatus(string? volumePath = null) => inner.QueryDevDriveStatus(volumePath);
+        public IReadOnlyList<AutoAttachVirtualDiskEntry> GetAutoAttachVirtualDisks() => inner.GetAutoAttachVirtualDisks();
+        public AutoAttachVirtualDiskEntry? FindAutoAttachEntry(string vhdxPath) => inner.FindAutoAttachEntry(vhdxPath);
+        public int CleanupStaleAutoAttachEntries(string vhdxPath, Guid? activeVirtualDiskId = null) => inner.CleanupStaleAutoAttachEntries(vhdxPath, activeVirtualDiskId);
+        public VolumeInfo InitializePartitionAndFormat(FormatDiskRequest request, CancellationToken cancellationToken = default) => inner.InitializePartitionAndFormat(request, cancellationToken);
+        public string ReTrimVolume(string volumeGuidOrDrivePath, CancellationToken cancellationToken = default) => inner.ReTrimVolume(volumeGuidOrDrivePath, cancellationToken);
+        public void FlushAndDismountVolume(string volumeGuidPath) => inner.FlushAndDismountVolume(volumeGuidPath);
+        public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) => inner.FlushAndDismountVolume(volumeGuidPath, forceDismount);
+        public void EnsureDiskVolumesOnline(uint diskNumber) => inner.EnsureDiskVolumesOnline(diskNumber);
+        public PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default) => inner.GetPartitionSupportedSize(diskNumber, partitionNumber, cancellationToken);
+        public void ResizePartition(uint diskNumber, uint partitionNumber, ulong newSizeBytes, CancellationToken cancellationToken = default) => inner.ResizePartition(diskNumber, partitionNumber, newSizeBytes, cancellationToken);
+        public void TrustDevDrive(string volumePath, bool forceDismount = false, CancellationToken cancellationToken = default) => inner.TrustDevDrive(volumePath, forceDismount, cancellationToken);
+        public void RemoveMountPoint(string mountPointPath) => inner.RemoveMountPoint(mountPointPath);
+
+        public void AddMountPoint(string mountPointPath, string volumeGuidPath)
+        {
+            if (!_hasFailedOnce)
+            {
+                _hasFailedOnce = true;
+                throw new InvalidOperationException("Injected post-swap mount point restoration failure.");
+            }
+            inner.AddMountPoint(mountPointPath, volumeGuidPath);
+        }
+    }
+}
+
+[Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
+public sealed class ElevatedVhdxLocksAndDismountE2ETests
+{
+    [ElevatedFact]
+    public async Task MountedVhdx_VolumeLockDetection_BlocksShrinkAndCliReturnsVolumeLockedExitCode4()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-VolumeLock");
+        var vhdxPath = sandbox.GetVhdxPath("locked-vol.vhdx");
+        var folderMount = sandbox.CreateFolderMountPoint("lock-mnt");
+
+        var vol = sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 1UL * 1024 * 1024 * 1024,
+            fileSystemKind: TargetFileSystemKind.Ntfs,
+            label: "LockTest",
+            leaveAttached: true,
+            folderMountPoint: folderMount);
+
+        var heldFilePath = Path.Combine(folderMount, "held-open.dat");
+        using (var lockHandle = new FileStream(heldFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            lockHandle.WriteByte(0x55);
+            lockHandle.Flush(flushToDisk: true);
+
+            // 1. Direct VolumeLockInspector probe on the real mounted VHDX volume
+            var inspector = new VolumeLockInspector();
+            var occ = inspector.InspectVolumeOccupancy(vol);
+            Assert.True(occ.IsInUse, $"Expected mounted VHDX volume to report IsInUse=true. Status={occ.LockProbeStatus}, Diag={occ.DiagnosticMessage}");
+            Assert.Contains(occ.OccupyingProcesses, p => p.ProcessId == Environment.ProcessId);
+
+            // 2. CLI dry-run & execution must both exit with ExitCodes.VolumeLocked (4)
+            var dryOut = new StringWriter();
+            var appDry = new CliApplication(stdout: dryOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+            var dryCode = await appDry.InvokeAsync(["shrink", vhdxPath, "--size", "512MiB", "--dry-run", "--json"]);
+            Assert.Equal(ExitCodes.VolumeLocked, dryCode);
+            using (var doc = JsonDocument.Parse(dryOut.ToString()))
+            {
+                var plan = doc.RootElement.GetProperty("plan");
+                Assert.False(plan.GetProperty("canProceed").GetBoolean());
+                Assert.Contains(plan.GetProperty("occupyingProcesses").EnumerateArray(),
+                    p => p.GetProperty("processId").GetInt32() == Environment.ProcessId);
+            }
+
+            var execOut = new StringWriter();
+            var appExec = new CliApplication(stdout: execOut, stderr: new StringWriter(), isInteractiveTerminal: false);
+            var execCode = await appExec.InvokeAsync(["shrink", vhdxPath, "--size", "512MiB", "--yes", "--json"]);
+            Assert.Equal(ExitCodes.VolumeLocked, execCode);
+        }
     }
 
     [ElevatedFact]
@@ -663,22 +685,15 @@ public sealed class ElevatedVhdxE2ETests
         var vhdxPath = sandbox.GetVhdxPath("refs-offline-online.vhdx");
         var mountDir = sandbox.CreateFolderMountPoint("mnt-offline-online");
 
-        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2UL * 1024 * 1024 * 1024, Dynamic: true));
-        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false,
-            NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
-
-        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
-        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
-            DiskNumber: diskNum,
-            FileSystemKind: TargetFileSystemKind.ReFs,
-            Label: "CompOnline",
-            AllocationUnitSizeBytes: 4096,
-            AssignDriveLetter: false));
-        sandbox.VolumeService.AddMountPoint(mountDir, vol.VolumeGuidPath);
-        Thread.Sleep(300);
+        var vol = sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 2UL * 1024 * 1024 * 1024,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: "CompOnline",
+            leaveAttached: true,
+            folderMountPoint: mountDir,
+            allocationUnitSizeBytes: 4096);
+        var diskNum = vol.DiskNumber!.Value;
 
         var testFile = Path.Combine(mountDir, "survives-offline-online.txt");
         File.WriteAllText(testFile, "COMPENSATION-INTACT-12345");
@@ -693,7 +708,7 @@ public sealed class ElevatedVhdxE2ETests
         // 2. Simulate pre-detach failure/cancellation compensation: bring volume back ONLINE via SetVolumeOnline!
         var onlineOutcome = sandbox.VolumeService.SetVolumeOnline(vol.VolumeGuidPath);
         Assert.True(onlineOutcome.OnlineSucceeded, onlineOutcome.Diagnostic);
-        Thread.Sleep(400);
+        sandbox.WaitForMountPointReady(mountDir);
 
         // 3. Verify volume and original file are completely accessible again!
         Assert.Equal("COMPENSATION-INTACT-12345", File.ReadAllText(testFile));
@@ -701,8 +716,7 @@ public sealed class ElevatedVhdxE2ETests
         // Clean unmount & detach
         sandbox.VolumeService.RemoveMountPoint(mountDir);
         sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-        Thread.Sleep(300);
-        sandbox.VhdxService.Detach(vhdxPath);
+        sandbox.DetachAndWait(vhdxPath);
         Assert.True(sandbox.VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached);
     }
 
@@ -712,28 +726,20 @@ public sealed class ElevatedVhdxE2ETests
         using var sandbox = new VhdxTestSandbox("E2E-CurlyQuoteLabel");
         var vhdxPath = sandbox.GetVhdxPath("refs-curly-label.vhdx");
 
-        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2UL * 1024 * 1024 * 1024, Dynamic: true));
-        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
-            ReadOnly: false,
-            NoDriveLetter: true,
-            PermanentLifetime: true));
-        Thread.Sleep(500);
-
         const string unicodeCurlyLabel = "Dev\u2018s\u2019Lab'1";
-        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
-        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
-            DiskNumber: diskNum,
-            FileSystemKind: TargetFileSystemKind.ReFs,
-            Label: unicodeCurlyLabel,
-            AllocationUnitSizeBytes: 4096,
-            AssignDriveLetter: false));
+        var vol = sandbox.CreateFormattedVhdx(
+            vhdxPath,
+            virtualSizeBytes: 2UL * 1024 * 1024 * 1024,
+            fileSystemKind: TargetFileSystemKind.ReFs,
+            label: unicodeCurlyLabel,
+            leaveAttached: true,
+            allocationUnitSizeBytes: 4096);
 
         Assert.Equal("ReFS", vol.FileSystem);
         Assert.Equal(unicodeCurlyLabel, vol.Label);
 
         sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
-        Thread.Sleep(300);
-        sandbox.VhdxService.Detach(vhdxPath);
+        sandbox.DetachAndWait(vhdxPath);
         Assert.True(sandbox.VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached);
     }
 
@@ -746,7 +752,7 @@ public sealed class ElevatedVhdxE2ETests
         {
             StartInfo = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
+                FileName = VolumeService.GetTrustedPowerShellPath(),
                 Arguments = $"-NoProfile -NonInteractive -Command \"{psScript}\"",
                 WorkingDirectory = workingDirectory,
                 RedirectStandardOutput = true,
@@ -794,39 +800,6 @@ public sealed class ElevatedVhdxE2ETests
         catch
         {
             // ignore
-        }
-    }
-
-    private sealed class FailOnceOnAddMountPointVolumeDecorator(IVolumeService inner) : IVolumeService
-    {
-        private bool _hasFailedOnce;
-
-        public uint ParseDiskNumber(string physicalDrivePath) => inner.ParseDiskNumber(physicalDrivePath);
-        public DiskLayoutInfo GetDiskLayout(uint diskNumber) => inner.GetDiskLayout(diskNumber);
-        public IReadOnlyList<VolumeInfo> EnumerateVolumesForDisk(uint diskNumber, bool queryDevDrive = true) => inner.EnumerateVolumesForDisk(diskNumber, queryDevDrive);
-        public VolumeInfo? GetVolumeInfo(string volumeOrRootPath, bool queryDevDrive = true) => inner.GetVolumeInfo(volumeOrRootPath, queryDevDrive);
-        public DevDriveStatus QueryDevDriveStatus(string? volumePath = null) => inner.QueryDevDriveStatus(volumePath);
-        public IReadOnlyList<AutoAttachVirtualDiskEntry> GetAutoAttachVirtualDisks() => inner.GetAutoAttachVirtualDisks();
-        public AutoAttachVirtualDiskEntry? FindAutoAttachEntry(string vhdxPath) => inner.FindAutoAttachEntry(vhdxPath);
-        public int CleanupStaleAutoAttachEntries(string vhdxPath, Guid? activeVirtualDiskId = null) => inner.CleanupStaleAutoAttachEntries(vhdxPath, activeVirtualDiskId);
-        public VolumeInfo InitializePartitionAndFormat(FormatDiskRequest request, CancellationToken cancellationToken = default) => inner.InitializePartitionAndFormat(request, cancellationToken);
-        public string ReTrimVolume(string volumeGuidOrDrivePath, CancellationToken cancellationToken = default) => inner.ReTrimVolume(volumeGuidOrDrivePath, cancellationToken);
-        public void FlushAndDismountVolume(string volumeGuidPath) => inner.FlushAndDismountVolume(volumeGuidPath);
-        public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) => inner.FlushAndDismountVolume(volumeGuidPath, forceDismount);
-        public void EnsureDiskVolumesOnline(uint diskNumber) => inner.EnsureDiskVolumesOnline(diskNumber);
-        public PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default) => inner.GetPartitionSupportedSize(diskNumber, partitionNumber, cancellationToken);
-        public void ResizePartition(uint diskNumber, uint partitionNumber, ulong newSizeBytes, CancellationToken cancellationToken = default) => inner.ResizePartition(diskNumber, partitionNumber, newSizeBytes, cancellationToken);
-        public void TrustDevDrive(string volumePath, bool forceDismount = false, CancellationToken cancellationToken = default) => inner.TrustDevDrive(volumePath, forceDismount, cancellationToken);
-        public void RemoveMountPoint(string mountPointPath) => inner.RemoveMountPoint(mountPointPath);
-
-        public void AddMountPoint(string mountPointPath, string volumeGuidPath)
-        {
-            if (!_hasFailedOnce)
-            {
-                _hasFailedOnce = true;
-                throw new InvalidOperationException("Injected post-swap mount point restoration failure.");
-            }
-            inner.AddMountPoint(mountPointPath, volumeGuidPath);
         }
     }
 }

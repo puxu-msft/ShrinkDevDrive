@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Tests.Infrastructure;
@@ -316,5 +317,66 @@ public sealed class VolumeLockAndDetachTests : IDisposable
                 try { child.Kill(entireProcessTree: true); } catch { /* ignore */ }
             }
         }
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public void SharedHandleQueryBudget_AcrossParallelQueriers_EnforcesGlobalAbandonedCapAndClosesAllHandlesOnce()
+    {
+        using var unblockGate = new ManualResetEventSlim(false);
+        var closedHandles = new ConcurrentBag<nint>();
+        var sharedBudget = new SharedHandleQueryBudget(totalBudgetMs: 5000, maxAbandonedWorkers: 2);
+
+        using (var q1 = new BoundedAtomicObjectNameQuerier(
+            perHandleTimeoutMs: 30,
+            customQuery: (_, _) => { unblockGate.Wait(2000); return (true, @"\Device\NamedPipe\Stuck1", false); },
+            customHandleCloser: h => closedHandles.Add(h),
+            sharedBudget: sharedBudget))
+        using (var q2 = new BoundedAtomicObjectNameQuerier(
+            perHandleTimeoutMs: 30,
+            customQuery: (_, _) => { unblockGate.Wait(2000); return (true, @"\Device\NamedPipe\Stuck2", false); },
+            customHandleCloser: h => closedHandles.Add(h),
+            sharedBudget: sharedBudget))
+        {
+            var r1 = q1.TryQuery((nint)0x2001);
+            Assert.True(r1.TimedOut);
+            Assert.Equal(1, sharedBudget.AbandonedWorkers);
+            Assert.False(sharedBudget.IsExhausted);
+
+            var r2 = q2.TryQuery((nint)0x2002);
+            Assert.True(r2.TimedOut);
+            Assert.Equal(2, sharedBudget.AbandonedWorkers);
+            Assert.True(sharedBudget.IsExhausted);
+            Assert.True(q1.IsBudgetExhausted);
+            Assert.True(q2.IsBudgetExhausted);
+
+            // Subsequent query on either partition MUST fail immediately with BudgetExhausted without spawning any worker!
+            var spawnedBefore = sharedBudget.SpawnedWorkers;
+            var r3 = q1.TryQuery((nint)0x2003);
+            Assert.True(r3.BudgetExhausted);
+            Assert.False(r3.TimedOut);
+            Assert.Equal(spawnedBefore, sharedBudget.SpawnedWorkers);
+        }
+
+        unblockGate.Set();
+        Assert.True(VhdxTestSandbox.WaitUntil(() => closedHandles.Count == 2, timeoutMs: 2000, pollIntervalMs: 20));
+        Assert.Equal([(nint)0x2001, (nint)0x2002], closedHandles.OrderBy(h => (long)h).ToList());
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public void FindNestedMountedVhdxPathsChecked_NativeWmiQuerySucceedsAndProviderErrorsFailClosed()
+    {
+        var live = VolumeLockInspector.FindNestedMountedVhdxPathsChecked(volume: null, provider: null);
+        Assert.True(live.Succeeded, live.ErrorMessage);
+        Assert.NotNull(live.Items);
+
+        // SR-17: Any error from the mounted-disk provider MUST fail closed (Succeeded == false).
+        var failed = VolumeLockInspector.FindNestedMountedVhdxPathsChecked(
+            volume: null,
+            provider: () => throw new InvalidOperationException("Simulated WMI failure"));
+        Assert.False(failed.Succeeded);
+        Assert.Empty(failed.Items);
+        Assert.Contains("Simulated WMI failure", failed.ErrorMessage, StringComparison.Ordinal);
     }
 }
