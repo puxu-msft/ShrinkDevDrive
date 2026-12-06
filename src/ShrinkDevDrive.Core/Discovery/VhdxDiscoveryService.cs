@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using ShrinkDevDrive.Core.Migration;
@@ -247,17 +247,23 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
 
     private static IReadOnlyList<VolumeInfo> EnumerateMountedFixedVolumes(IVolumeService volumeService)
     {
+        const int errorNoMoreFiles = 18;
         var results = new List<VolumeInfo>();
         var volNameBuf = new char[260];
         var findHandle = Kernel32Native.FindFirstVolumeW(volNameBuf, (uint)volNameBuf.Length);
         if (findHandle == new nint(-1))
         {
-            return results;
+            var err = Marshal.GetLastWin32Error();
+            if (err == errorNoMoreFiles)
+            {
+                return results;
+            }
+            throw Win32ExceptionHelper.Create(err, nameof(Kernel32Native.FindFirstVolumeW));
         }
 
         try
         {
-            do
+            while (true)
             {
                 var idx = Array.IndexOf(volNameBuf, '\0');
                 var volGuid = idx >= 0 ? new string(volNameBuf, 0, idx) : new string(volNameBuf);
@@ -265,24 +271,31 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
                 {
                     // Query basic info first without calling fsutil for non-ReFS volumes to stay fast.
                     var info = volumeService.GetVolumeInfo(volGuid, queryDevDrive: false);
-                    if (info is null || string.IsNullOrEmpty(info.FileSystem))
+                    if (info is not null && !string.IsNullOrEmpty(info.FileSystem))
                     {
-                        continue;
-                    }
+                        if (info.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            info = volumeService.GetVolumeInfo(volGuid, queryDevDrive: true) ?? info;
+                        }
 
-                    if (info.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        info = volumeService.GetVolumeInfo(volGuid, queryDevDrive: true) ?? info;
+                        results.Add(info);
                     }
-
-                    results.Add(info);
                 }
                 catch
                 {
                     // Skip inaccessible system/EFI volumes safely.
                 }
+
+                if (!Kernel32Native.FindNextVolumeW(findHandle, volNameBuf, (uint)volNameBuf.Length))
+                {
+                    var nextErr = Marshal.GetLastWin32Error();
+                    if (nextErr != errorNoMoreFiles)
+                    {
+                        throw Win32ExceptionHelper.Create(nextErr, nameof(Kernel32Native.FindNextVolumeW));
+                    }
+                    break;
+                }
             }
-            while (Kernel32Native.FindNextVolumeW(findHandle, volNameBuf, (uint)volNameBuf.Length));
         }
         finally
         {
@@ -294,10 +307,26 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
 
     internal static IReadOnlyList<MountedVirtualDiskRecord> QueryMountedFileBackedVirtualDisks(CancellationToken cancellationToken)
     {
+        var (succeeded, records, error) = TryGetMountedVirtualDisksWithStatus(cancellationToken);
+        if (!succeeded)
+        {
+            throw new InvalidOperationException(error ?? "Failed to query mounted virtual disks via Windows Storage CIM.");
+        }
+        return records;
+    }
+
+    /// <summary>
+    /// Queries Windows Storage CIM (MSFT_Disk where BusType == 15) and strictly distinguishes a genuine
+    /// zero-record success (<c>Succeeded == true, Records.Count == 0</c>) from process non-zero exit,
+    /// empty/null stdout, JSON parse error, or execution exception (SR-17).
+    /// </summary>
+    public static (bool Succeeded, IReadOnlyList<MountedVirtualDiskRecord> Records, string? Error)
+        TryGetMountedVirtualDisksWithStatus(CancellationToken cancellationToken = default)
+    {
         const string script = """
             $ErrorActionPreference = 'Stop'
             $disks = @(Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk |
-                Where-Object { $_.BusType -eq 15 -and -not [string]::IsNullOrWhiteSpace($_.Location) } |
+                Where-Object { $null -ne $_ -and $_.BusType -eq 15 -and -not [string]::IsNullOrWhiteSpace($_.Location) } |
                 ForEach-Object {
                     [PSCustomObject]@{
                         Number = [uint32]$_.Number
@@ -307,53 +336,89 @@ public sealed class VhdxDiscoveryService : IVhdxDiscoveryService
                         IsOffline = [bool]$_.IsOffline
                     }
                 })
-            ConvertTo-Json -InputObject $disks -Compress
+            if ($disks.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $disks -Compress }
             """;
 
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        using var proc = new Process
+        try
         {
-            StartInfo = new ProcessStartInfo
+            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            var run = VolumeService.RunProcess(
+                VolumeService.GetTrustedPowerShellPath(),
+                ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                throwOnError: false,
+                cancellationToken: cancellationToken);
+
+            return ParseMountedVirtualDisksProcessOutput(run.ExitCode, run.StdOut, run.StdErr);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, Array.Empty<MountedVirtualDiskRecord>(), $"Windows Storage CIM query failed: {ex.Message}");
+        }
+    }
+
+    internal static (bool Succeeded, IReadOnlyList<MountedVirtualDiskRecord> Records, string? Error)
+        ParseMountedVirtualDisksProcessOutput(int exitCode, string? stdOut, string? stdErr)
+    {
+        if (exitCode != 0)
+        {
+            var errText = string.IsNullOrWhiteSpace(stdErr) ? stdOut?.Trim() : stdErr.Trim();
+            return (
+                false,
+                Array.Empty<MountedVirtualDiskRecord>(),
+                $"Windows Storage CIM query exited with code {exitCode}{(string.IsNullOrWhiteSpace(errText) ? string.Empty : $": {errText}")}.");
+        }
+
+        var trimmed = stdOut?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed) || string.Equals(trimmed, "null", StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                false,
+                Array.Empty<MountedVirtualDiskRecord>(),
+                "Windows Storage CIM query returned empty or null output despite exit code 0.");
+        }
+
+        try
+        {
+            var results = new List<MountedVirtualDiskRecord>();
+            using var doc = JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
+                foreach (var elem in doc.RootElement.EnumerateArray())
+                {
+                    if (elem.ValueKind != JsonValueKind.Object)
+                    {
+                        return (
+                            false,
+                            Array.Empty<MountedVirtualDiskRecord>(),
+                            $"Windows Storage CIM output array contained unexpected JSON token '{elem.ValueKind}'.");
+                    }
+                    results.Add(ParseMountedDisk(elem));
+                }
+                return (true, results, null);
             }
-        };
 
-        proc.Start();
-        var stdOutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        proc.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
-
-        var stdOut = stdOutTask.GetAwaiter().GetResult().Trim();
-        _ = stdErrTask.GetAwaiter().GetResult();
-
-        if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdOut) || stdOut == "null")
-        {
-            return Array.Empty<MountedVirtualDiskRecord>();
-        }
-
-        var results = new List<MountedVirtualDiskRecord>();
-        using var doc = JsonDocument.Parse(stdOut);
-        if (doc.RootElement.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var elem in doc.RootElement.EnumerateArray())
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                results.Add(ParseMountedDisk(elem));
+                results.Add(ParseMountedDisk(doc.RootElement));
+                return (true, results, null);
             }
-        }
-        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-        {
-            results.Add(ParseMountedDisk(doc.RootElement));
-        }
 
-        return results;
+            return (
+                false,
+                Array.Empty<MountedVirtualDiskRecord>(),
+                $"Windows Storage CIM output had unexpected JSON root kind '{doc.RootElement.ValueKind}'.");
+        }
+        catch (Exception ex)
+        {
+            return (
+                false,
+                Array.Empty<MountedVirtualDiskRecord>(),
+                $"Failed to parse Windows Storage CIM mounted virtual disk JSON: {ex.Message}");
+        }
     }
 
     private static MountedVirtualDiskRecord ParseMountedDisk(JsonElement elem) => new(

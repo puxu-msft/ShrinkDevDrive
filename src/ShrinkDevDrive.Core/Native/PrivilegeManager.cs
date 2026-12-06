@@ -40,6 +40,101 @@ public sealed record PrivilegeHardeningReport(
 
 public static class PrivilegeManager
 {
+    private sealed class TemporaryPrivilegeFailureState
+    {
+        public readonly object SyncRoot = new();
+        public readonly HashSet<string> Unrestored = new(StringComparer.OrdinalIgnoreCase);
+        public string? LastError;
+    }
+
+    private static readonly TemporaryPrivilegeFailureState ProcessWideTemporaryPrivilegeState = new();
+    private static readonly AsyncLocal<TemporaryPrivilegeFailureState?> TestScopedTemporaryPrivilegeState = new();
+
+    private static TemporaryPrivilegeFailureState ActiveTemporaryPrivilegeState =>
+        TestScopedTemporaryPrivilegeState.Value ?? ProcessWideTemporaryPrivilegeState;
+
+    /// <summary>
+    /// True whenever a temporary privilege scope (e.g. SeDebugPrivilege for read-only handle inspection)
+    /// failed to restore/disable its privilege on Dispose (or failed post-restore token verification).
+    /// Mutating command gates (<see cref="EnsureHardenedOrThrow"/> and <see cref="HardenProcessPrivileges"/>)
+    /// refuse to reuse a process in this tainted state (SR-27).
+    /// </summary>
+    public static bool HasUnrestoredTemporaryPrivilege
+    {
+        get
+        {
+            var state = ActiveTemporaryPrivilegeState;
+            lock (state.SyncRoot)
+            {
+                return state.Unrestored.Count > 0;
+            }
+        }
+    }
+
+    public static IReadOnlyList<string> UnrestoredTemporaryPrivileges
+    {
+        get
+        {
+            var state = ActiveTemporaryPrivilegeState;
+            lock (state.SyncRoot)
+            {
+                return state.Unrestored
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+    }
+
+    public static string? LastTemporaryPrivilegeRestoreError
+    {
+        get
+        {
+            var state = ActiveTemporaryPrivilegeState;
+            lock (state.SyncRoot)
+            {
+                return state.LastError;
+            }
+        }
+    }
+
+    internal static IDisposable BeginIsolatedTemporaryPrivilegeTestScope()
+    {
+        var previous = TestScopedTemporaryPrivilegeState.Value;
+        TestScopedTemporaryPrivilegeState.Value = new TemporaryPrivilegeFailureState();
+        return new TestScopeReset(previous);
+    }
+
+    internal static void ResetUnrestoredTemporaryPrivilegeStateForTests()
+    {
+        var state = ActiveTemporaryPrivilegeState;
+        lock (state.SyncRoot)
+        {
+            state.Unrestored.Clear();
+            state.LastError = null;
+        }
+    }
+
+    private sealed class TestScopeReset(TemporaryPrivilegeFailureState? previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            TestScopedTemporaryPrivilegeState.Value = previous;
+        }
+    }
+
+    private static void RecordUnrestoredTemporaryPrivilege(string privilegeName, string reason)
+    {
+        var state = ActiveTemporaryPrivilegeState;
+        lock (state.SyncRoot)
+        {
+            state.Unrestored.Add(privilegeName);
+            state.LastError = reason;
+        }
+    }
+
     /// <summary>
     /// Strict minimal privilege whitelist retained by elevated ShrinkDevDrive CLI / Worker processes.
     /// Every other token privilege (including SeDebugPrivilege, SeLoadDriverPrivilege, SeShutdownPrivilege,
@@ -266,10 +361,23 @@ public static class PrivilegeManager
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var unexpectedRetained = ComputePrivilegesToRemove(retained, whitelist);
-        var verified = failed.Count == 0 && unexpectedRetained.Count == 0;
-        var failureReason = verified
-            ? null
-            : $"Privilege hardening incomplete: failedToRemove=[{string.Join(", ", failed)}], unexpectedRetained=[{string.Join(", ", unexpectedRetained)}].";
+        var hasUnrestoredTemp = HasUnrestoredTemporaryPrivilege;
+        var verified = failed.Count == 0 && unexpectedRetained.Count == 0 && !hasUnrestoredTemp;
+
+        string? failureReason = null;
+        if (!verified)
+        {
+            var reasonParts = new List<string>();
+            if (failed.Count > 0 || unexpectedRetained.Count > 0)
+            {
+                reasonParts.Add($"failedToRemove=[{string.Join(", ", failed)}], unexpectedRetained=[{string.Join(", ", unexpectedRetained)}]");
+            }
+            if (hasUnrestoredTemp)
+            {
+                reasonParts.Add($"unrestoredTemporaryPrivileges=[{string.Join(", ", UnrestoredTemporaryPrivileges)}] ({LastTemporaryPrivilegeRestoreError ?? "restore failed"})");
+            }
+            failureReason = $"Privilege hardening incomplete: {string.Join("; ", reasonParts)}.";
+        }
 
         return new PrivilegeHardeningReport(
             IsAdministrator: isAdmin,
@@ -284,7 +392,7 @@ public static class PrivilegeManager
 
     /// <summary>
     /// Enforces privilege hardening and throws <see cref="InvalidOperationException"/> if querying,
-    /// stripping, or post-verification failed (SR-27 hard gate before mutating commands).
+    /// stripping, post-verification, or a prior temporary privilege restoration failed (SR-27 hard gate before mutating commands).
     /// </summary>
     public static PrivilegeHardeningReport HardenProcessPrivilegesOrThrow(IReadOnlySet<string>? allowedWhitelist = null)
     {
@@ -296,6 +404,12 @@ public static class PrivilegeManager
     public static void EnsureHardenedOrThrow(PrivilegeHardeningReport report)
     {
         ArgumentNullException.ThrowIfNull(report);
+        if (HasUnrestoredTemporaryPrivilege)
+        {
+            var leaked = string.Join(", ", UnrestoredTemporaryPrivileges);
+            throw new InvalidOperationException(
+                $"Refusing to execute mutating command because a prior temporary privilege scope failed to restore token state (unrestored=[{leaked}]: {LastTemporaryPrivilegeRestoreError ?? "unknown restore failure"}). Terminate and restart this process.");
+        }
         if (!report.IsFullyHardened)
         {
             throw new InvalidOperationException(
@@ -303,30 +417,138 @@ public static class PrivilegeManager
         }
     }
 
-    /// <summary>
-    /// Temporarily enables a single privilege (such as SeDebugPrivilege for read-only handle inspection)
-    /// and ALWAYS disables it in Dispose/finally so the process never leaks elevated diagnostic rights (SR-27).
-    /// </summary>
-    public static IDisposable AcquireTemporaryPrivilegeScope(string privilegeName, out bool acquired)
+    public sealed class TemporaryPrivilegeScope : IDisposable
     {
-        var wasAlreadyEnabled = GetTokenPrivileges()
-            .Any(p => p.Name.Equals(privilegeName, StringComparison.OrdinalIgnoreCase) && p.IsEnabled);
-        acquired = wasAlreadyEnabled || TryEnablePrivilege(privilegeName);
-        return new TemporaryPrivilegeScope(privilegeName, shouldDisableOnDispose: acquired && !wasAlreadyEnabled);
-    }
-
-    private sealed class TemporaryPrivilegeScope(string privilegeName, bool shouldDisableOnDispose) : IDisposable
-    {
+        private readonly string _privilegeName;
+        private readonly bool _shouldDisableOnDispose;
+        private readonly Func<string, bool> _disablePrivilege;
+        private readonly Func<TokenPrivilegesQueryResult> _queryPrivileges;
         private bool _disposed;
+
+        internal TemporaryPrivilegeScope(
+            string privilegeName,
+            bool wasAlreadyEnabled,
+            bool acquired,
+            bool shouldDisableOnDispose,
+            Func<string, bool> disablePrivilege,
+            Func<TokenPrivilegesQueryResult> queryPrivileges)
+        {
+            _privilegeName = privilegeName;
+            WasAlreadyEnabled = wasAlreadyEnabled;
+            Acquired = acquired;
+            _shouldDisableOnDispose = shouldDisableOnDispose;
+            _disablePrivilege = disablePrivilege;
+            _queryPrivileges = queryPrivileges;
+            RestoreSucceeded = !shouldDisableOnDispose;
+        }
+
+        public string PrivilegeName => _privilegeName;
+        public bool WasAlreadyEnabled { get; }
+        public bool Acquired { get; }
+        public bool RestoreAttempted { get; private set; }
+        public bool RestoreSucceeded { get; private set; }
+        public string? RestoreFailureReason { get; private set; }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            if (shouldDisableOnDispose)
+            if (!_shouldDisableOnDispose)
             {
-                _ = TryDisablePrivilege(privilegeName);
+                return;
             }
+
+            RestoreAttempted = true;
+            bool disabled;
+            try
+            {
+                disabled = _disablePrivilege(_privilegeName);
+            }
+            catch (Exception ex)
+            {
+                RestoreSucceeded = false;
+                RestoreFailureReason = $"Disabling temporary privilege '{_privilegeName}' threw {ex.GetType().Name}: {ex.Message}";
+                RecordUnrestoredTemporaryPrivilege(_privilegeName, RestoreFailureReason);
+                return;
+            }
+
+            if (!disabled)
+            {
+                RestoreSucceeded = false;
+                RestoreFailureReason = $"AdjustTokenPrivileges failed to disable temporary privilege '{_privilegeName}' on scope exit.";
+                RecordUnrestoredTemporaryPrivilege(_privilegeName, RestoreFailureReason);
+                return;
+            }
+
+            // Re-verify token state after AdjustTokenPrivileges to ensure the privilege is genuinely disabled (SR-27).
+            var afterQuery = _queryPrivileges();
+            if (!afterQuery.Succeeded)
+            {
+                RestoreSucceeded = false;
+                RestoreFailureReason = $"Post-restore token verification failed for temporary privilege '{_privilegeName}': {afterQuery.ErrorMessage ?? "query failed"}";
+                RecordUnrestoredTemporaryPrivilege(_privilegeName, RestoreFailureReason);
+                return;
+            }
+
+            var stillEnabled = afterQuery.Privileges.Any(p =>
+                p.Name.Equals(_privilegeName, StringComparison.OrdinalIgnoreCase) && p.IsEnabled);
+            if (stillEnabled)
+            {
+                RestoreSucceeded = false;
+                RestoreFailureReason = $"Temporary privilege '{_privilegeName}' remained enabled in the process token after restore attempt.";
+                RecordUnrestoredTemporaryPrivilege(_privilegeName, RestoreFailureReason);
+                return;
+            }
+
+            RestoreSucceeded = true;
         }
+    }
+
+    /// <summary>
+    /// Temporarily enables a single privilege (such as SeDebugPrivilege for read-only handle inspection)
+    /// and strictly verifies that Dispose disables it (checking both AdjustTokenPrivileges and post-restore
+    /// token state). Any restoration failure sets <see cref="HasUnrestoredTemporaryPrivilege"/> so mutating
+    /// command gates refuse to reuse this process (SR-27).
+    /// </summary>
+    public static IDisposable AcquireTemporaryPrivilegeScope(string privilegeName, out bool acquired) =>
+        AcquireTemporaryPrivilegeScopeCore(
+            privilegeName,
+            out acquired,
+            queryPrivileges: GetTokenPrivilegesChecked,
+            enablePrivilege: TryEnablePrivilege,
+            disablePrivilege: TryDisablePrivilege);
+
+    internal static TemporaryPrivilegeScope AcquireTemporaryPrivilegeScopeCore(
+        string privilegeName,
+        out bool acquired,
+        Func<TokenPrivilegesQueryResult> queryPrivileges,
+        Func<string, bool> enablePrivilege,
+        Func<string, bool> disablePrivilege)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(privilegeName);
+        var beforeQuery = queryPrivileges();
+        if (!beforeQuery.Succeeded)
+        {
+            acquired = false;
+            return new TemporaryPrivilegeScope(
+                privilegeName,
+                wasAlreadyEnabled: false,
+                acquired: false,
+                shouldDisableOnDispose: false,
+                disablePrivilege: disablePrivilege,
+                queryPrivileges: queryPrivileges);
+        }
+
+        var wasAlreadyEnabled = beforeQuery.Privileges
+            .Any(p => p.Name.Equals(privilegeName, StringComparison.OrdinalIgnoreCase) && p.IsEnabled);
+        acquired = wasAlreadyEnabled || enablePrivilege(privilegeName);
+        return new TemporaryPrivilegeScope(
+            privilegeName,
+            wasAlreadyEnabled: wasAlreadyEnabled,
+            acquired: acquired,
+            shouldDisableOnDispose: acquired && !wasAlreadyEnabled,
+            disablePrivilege: disablePrivilege,
+            queryPrivileges: queryPrivileges);
     }
 
     public static bool TryDisablePrivilege(string privilegeName) =>

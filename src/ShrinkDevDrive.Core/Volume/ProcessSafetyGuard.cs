@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.Volume;
@@ -287,6 +288,90 @@ public static class ProcessSafetyGuard
         return Kernel32Native.ProcessIdToSessionId((uint)processId, out var sessionId) ? (int)sessionId : null;
     }
 
+    public static string? TryGetCurrentUserOwnerSid()
+    {
+        var fromHandle = TryGetProcessOwnerSid(Kernel32Native.GetCurrentProcess());
+        if (!string.IsNullOrWhiteSpace(fromHandle))
+        {
+            return fromHandle.Trim();
+        }
+
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var sid = identity.User?.Value;
+            return string.IsNullOrWhiteSpace(sid) ? null : sid.Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static int? TryGetCurrentProcessSessionId() =>
+        TryGetProcessSessionId(Environment.ProcessId);
+
+    /// <summary>
+    /// Enforces same-user owner SID and same interactive session boundaries (SR-15), failing closed
+    /// whenever either target or caller ownership/session cannot be verified.
+    /// </summary>
+    internal static (bool Allowed, string? RefusalReason) EvaluateOwnerAndSessionBoundary(
+        string processName,
+        int processId,
+        string? targetOwnerSid,
+        int? targetSessionId,
+        string? callerOwnerSid,
+        int? callerSessionId)
+    {
+        // Session 0 hosts system services/daemons, never interactive user apps
+        if (!targetSessionId.HasValue || targetSessionId.Value <= 0)
+        {
+            return (false,
+                $"Refused: '{processName}' (PID {processId}) runs in Session {targetSessionId?.ToString() ?? "unknown"} (Session 0 system/service processes cannot be terminated).");
+        }
+
+        if (!callerSessionId.HasValue || callerSessionId.Value <= 0)
+        {
+            return (false,
+                $"Refused (fail-closed): unable to verify requesting interactive user session (caller session={callerSessionId?.ToString() ?? "unknown"}) before terminating '{processName}' (PID {processId}).");
+        }
+
+        if (targetSessionId.Value != callerSessionId.Value)
+        {
+            return (false,
+                $"Refused: '{processName}' (PID {processId}) runs in Session {targetSessionId.Value}, which differs from requesting user's Session {callerSessionId.Value} (cross-session termination forbidden).");
+        }
+
+        // Verify process owner SID (fail-closed on unknown SID or SYSTEM/service SIDs)
+        if (string.IsNullOrWhiteSpace(targetOwnerSid))
+        {
+            return (false,
+                $"Refused (fail-closed): unable to verify owner SID of '{processName}' (PID {processId}).");
+        }
+
+        var trimmedTargetSid = targetOwnerSid.Trim();
+        if (IsProtectedServiceOrSystemSid(trimmedTargetSid))
+        {
+            return (false,
+                $"Refused: '{processName}' (PID {processId}) is owned by protected system/service SID '{trimmedTargetSid}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(callerOwnerSid))
+        {
+            return (false,
+                $"Refused (fail-closed): unable to determine requesting user's owner SID to verify same-user boundary for '{processName}' (PID {processId}).");
+        }
+
+        var trimmedCallerSid = callerOwnerSid.Trim();
+        if (!string.Equals(trimmedTargetSid, trimmedCallerSid, StringComparison.OrdinalIgnoreCase))
+        {
+            return (false,
+                $"Refused: '{processName}' (PID {processId}) belongs to a different user SID ('{trimmedTargetSid}') than the requesting user ('{trimmedCallerSid}').");
+        }
+
+        return (true, null);
+    }
+
     public static IReadOnlyDictionary<int, IReadOnlyList<string>> QueryActiveServiceProcessMap() =>
         QueryActiveServiceProcessMapChecked().ServicesByPid;
 
@@ -405,14 +490,16 @@ public static class ProcessSafetyGuard
     /// Verifies and terminates a user-mode process strictly bound to:
     ///   (1) a live volume occupancy confirmation on the target volume,
     ///   (2) exact (ProcessId, CreationTimeFileTime) instance identity verified on the SAME OS handle used to terminate,
-    ///   (3) fail-closed SCM service attribution, Windows IsProcessCritical check, Session &gt; 0 &amp; non-SYSTEM owner SID check (SR-15).
+    ///   (3) fail-closed SCM service attribution, Windows IsProcessCritical check, and same-user owner SID +
+    ///       same interactive session boundary verification defaulting to the current user's real SID/session (SR-15).
     /// </summary>
     public static TerminatedProcessOutcome TryTerminateVerifiedProcess(
         TerminateProcessTarget target,
         IReadOnlyDictionary<int, OccupyingProcessInfo> liveVolumeOccupiers,
         IReadOnlySet<int>? protectedAncestors = null,
         ServiceProcessMapResult? serviceMapResult = null,
-        string? callerOwnerSid = null)
+        string? callerOwnerSid = null,
+        int? callerSessionId = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(liveVolumeOccupiers);
@@ -520,35 +607,25 @@ public static class ProcessSafetyGuard
                     actualCreation.Value);
             }
 
-            // Session 0 hosts system services/daemons, never interactive user apps
+            // SR-15: Enforce same-user owner SID & same interactive session boundary by default
+            // (resolving current logged-in / elevated interactive user's real SID & session when not overridden).
             var sessionId = TryGetProcessSessionId(pid);
-            if (!sessionId.HasValue || sessionId.Value == 0)
-            {
-                return new TerminatedProcessOutcome(pid, procName, false,
-                    $"Refused: '{procName}' (PID {pid}) runs in Session {sessionId?.ToString() ?? "unknown"} (Session 0 system/service processes cannot be terminated).",
-                    actualCreation.Value);
-            }
-
-            // Verify process owner SID (fail-closed on unknown SID or SYSTEM/service SIDs)
             var ownerSid = TryGetProcessOwnerSid(procHandle);
-            if (string.IsNullOrWhiteSpace(ownerSid))
+            var effectiveCallerOwnerSid = !string.IsNullOrWhiteSpace(callerOwnerSid)
+                ? callerOwnerSid.Trim()
+                : TryGetCurrentUserOwnerSid();
+            var effectiveCallerSessionId = callerSessionId ?? TryGetCurrentProcessSessionId();
+
+            var (boundaryOk, boundaryRefusal) = EvaluateOwnerAndSessionBoundary(
+                procName,
+                pid,
+                ownerSid,
+                sessionId,
+                effectiveCallerOwnerSid,
+                effectiveCallerSessionId);
+            if (!boundaryOk)
             {
-                return new TerminatedProcessOutcome(pid, procName, false,
-                    $"Refused (fail-closed): unable to verify owner SID of '{procName}' (PID {pid}).",
-                    actualCreation.Value);
-            }
-            if (IsProtectedServiceOrSystemSid(ownerSid))
-            {
-                return new TerminatedProcessOutcome(pid, procName, false,
-                    $"Refused: '{procName}' (PID {pid}) is owned by protected system/service SID '{ownerSid}'.",
-                    actualCreation.Value);
-            }
-            if (!string.IsNullOrWhiteSpace(callerOwnerSid)
-                && !string.Equals(ownerSid, callerOwnerSid, StringComparison.OrdinalIgnoreCase))
-            {
-                return new TerminatedProcessOutcome(pid, procName, false,
-                    $"Refused: '{procName}' (PID {pid}) belongs to a different user SID ('{ownerSid}') than the requesting user ('{callerOwnerSid}').",
-                    actualCreation.Value);
+                return new TerminatedProcessOutcome(pid, procName, false, boundaryRefusal!, actualCreation.Value);
             }
 
             // Try graceful CloseMainWindow ONLY if the process is still the exact same creation-time instance

@@ -12,6 +12,14 @@ namespace ShrinkDevDrive.Core.Volume;
 public sealed partial class VolumeService : IVolumeService
 {
     private const string AutoAttachRegistryPath = @"SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks";
+    private const int ErrorNoMoreFiles = 18;
+
+    internal readonly record struct VolumeExtentQueryOutcome(
+        bool Succeeded,
+        IReadOnlyList<Kernel32Native.DiskExtent> Extents,
+        int? Win32ErrorCode = null,
+        string? Diagnostic = null,
+        bool IsBenignNonDiskVolume = false);
 
     [GeneratedRegex(@"PhysicalDrive(\d+)$", RegexOptions.IgnoreCase)]
     private static partial Regex PhysicalDriveRegex();
@@ -144,33 +152,115 @@ public sealed partial class VolumeService : IVolumeService
     public IReadOnlyList<VolumeInfo> EnumerateVolumesForDisk(uint diskNumber, bool queryDevDrive = true)
     {
         var results = new List<VolumeInfo>();
-        var volumeNameBuf = new char[260];
-        var findHandle = Kernel32Native.FindFirstVolumeW(volumeNameBuf, (uint)volumeNameBuf.Length);
-        if (findHandle == new nint(-1))
+        foreach (var volumeGuidPath in EnumerateAllSystemVolumeGuidsChecked())
         {
-            Win32ExceptionHelper.ThrowLastWin32Error(nameof(Kernel32Native.FindFirstVolumeW));
-        }
-
-        try
-        {
-            do
+            var extentRes = TryGetVolumeDiskExtentsChecked(volumeGuidPath);
+            if (!extentRes.Succeeded)
             {
-                var volumeGuidPath = ExtractNullTerminated(volumeNameBuf);
-                var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
-                if (extent is { } ext && ext.DiskNumber == diskNumber)
+                continue;
+            }
+
+            foreach (var ext in extentRes.Extents)
+            {
+                if (ext.DiskNumber == diskNumber)
                 {
                     var volInfo = BuildVolumeInfo(volumeGuidPath, ext, queryDevDrive);
                     if (volInfo is not null)
                     {
                         results.Add(volInfo);
                     }
+                    break;
                 }
             }
-            while (Kernel32Native.FindNextVolumeW(findHandle, volumeNameBuf, (uint)volumeNameBuf.Length));
+        }
+
+        return results;
+    }
+
+    internal static IReadOnlyList<string> EnumerateAllSystemVolumeGuidsChecked()
+    {
+        var volumeNameBuf = new char[260];
+        var findHandle = Kernel32Native.FindFirstVolumeW(volumeNameBuf, (uint)volumeNameBuf.Length);
+        if (findHandle == new nint(-1))
+        {
+            var firstErr = Marshal.GetLastWin32Error();
+            if (firstErr == ErrorNoMoreFiles)
+            {
+                return Array.Empty<string>();
+            }
+            throw Win32ExceptionHelper.Create(firstErr, nameof(Kernel32Native.FindFirstVolumeW));
+        }
+
+        try
+        {
+            var firstGuid = ExtractNullTerminated(volumeNameBuf);
+            var firstConsumed = false;
+            return CollectEnumeratedVolumeGuidsOrThrow(
+                findFirst: () =>
+                {
+                    firstConsumed = true;
+                    return (true, firstGuid, Win32ExceptionHelper.ErrorSuccess);
+                },
+                findNext: () =>
+                {
+                    if (!firstConsumed)
+                    {
+                        firstConsumed = true;
+                        return (true, firstGuid, Win32ExceptionHelper.ErrorSuccess);
+                    }
+                    if (Kernel32Native.FindNextVolumeW(findHandle, volumeNameBuf, (uint)volumeNameBuf.Length))
+                    {
+                        return (true, ExtractNullTerminated(volumeNameBuf), Win32ExceptionHelper.ErrorSuccess);
+                    }
+                    return (false, null, Marshal.GetLastWin32Error());
+                });
         }
         finally
         {
             Kernel32Native.FindVolumeClose(findHandle);
+        }
+    }
+
+    /// <summary>
+    /// Collects volume GUIDs from FindFirstVolumeW/FindNextVolumeW, treating ONLY ERROR_NO_MORE_FILES (18)
+    /// as normal termination and throwing on any other enumeration error (SR-14).
+    /// </summary>
+    internal static IReadOnlyList<string> CollectEnumeratedVolumeGuidsOrThrow(
+        Func<(bool Ok, string? VolumeGuid, int ErrorCode)> findFirst,
+        Func<(bool Ok, string? VolumeGuid, int ErrorCode)> findNext)
+    {
+        var results = new List<string>();
+        var first = findFirst();
+        if (!first.Ok)
+        {
+            if (first.ErrorCode == ErrorNoMoreFiles)
+            {
+                return results;
+            }
+            throw Win32ExceptionHelper.Create(first.ErrorCode, nameof(Kernel32Native.FindFirstVolumeW));
+        }
+
+        if (!string.IsNullOrWhiteSpace(first.VolumeGuid))
+        {
+            results.Add(first.VolumeGuid);
+        }
+
+        while (true)
+        {
+            var next = findNext();
+            if (!next.Ok)
+            {
+                if (next.ErrorCode != ErrorNoMoreFiles)
+                {
+                    throw Win32ExceptionHelper.Create(next.ErrorCode, nameof(Kernel32Native.FindNextVolumeW));
+                }
+                break;
+            }
+
+            if (!string.IsNullOrWhiteSpace(next.VolumeGuid))
+            {
+                results.Add(next.VolumeGuid);
+            }
         }
 
         return results;
@@ -494,10 +584,14 @@ public sealed partial class VolumeService : IVolumeService
                 volumeGuidPath.EndsWith('\\') ? volumeGuidPath : volumeGuidPath + "\\");
             var ntDevice = volInfo is not null ? VolumeLockInspector.TryResolveNtDevicePath(volInfo) : null;
 
-            // Never drop active pagefile or nested VHDX probes at the low-level gate (SR-17)!
+            // Never drop active pagefile or nested VHDX probes at the low-level pre-execution strong gate (SR-17 & SR-27)!
             var pagefileProbe = safetyContext?.ActivePagefilePaths is not null
                 ? new CheckedProbeResult<string>(!safetyContext.ActivePagefilesProbeFailed, safetyContext.ActivePagefilePaths)
                 : VolumeLockInspector.QueryActivePagefilePathsChecked();
+            var rootActivePagefiles = VolumeLockInspector.ProbeRootActivePagefiles(mountPaths, volInfo?.VolumeGuidPath ?? volumeGuidPath);
+            var combinedPagefiles = rootActivePagefiles.Count > 0
+                ? pagefileProbe.Items.Concat(rootActivePagefiles).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                : pagefileProbe.Items;
             var nestedProbe = safetyContext?.NestedMountedVhdxPaths is not null
                 ? new CheckedProbeResult<string>(!safetyContext.NestedVhdxProbeFailed, safetyContext.NestedMountedVhdxPaths)
                 : VolumeLockInspector.FindNestedMountedVhdxPathsChecked(volInfo, provider: null);
@@ -509,7 +603,7 @@ public sealed partial class VolumeService : IVolumeService
                 systemRootPath: Environment.SystemDirectory,
                 currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
                 stagingDirectory: safetyContext?.StagingDirectory,
-                activePagefilePaths: pagefileProbe.Items,
+                activePagefilePaths: combinedPagefiles,
                 nestedMountedVhdxPaths: nestedProbe.Items,
                 resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath,
                 activePagefilesProbeFailed: !pagefileProbe.Succeeded,
@@ -711,46 +805,128 @@ public sealed partial class VolumeService : IVolumeService
         return new VolumeOnlineOutcome(volumeGuidPath, OnlineSucceeded: true);
     }
 
-    public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(uint diskNumber)
+    public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(uint diskNumber) =>
+        EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids: null, requireAtLeastOneVolume: true);
+
+    public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
+        uint diskNumber,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
+        bool requireAtLeastOneVolume = true)
+    {
+        return EnsureDiskVolumesOnlineCore(
+            diskNumber: diskNumber,
+            enumerateSystemVolumes: EnumerateAllSystemVolumeGuidsChecked,
+            queryExtents: TryGetVolumeDiskExtentsChecked,
+            setVolumeOnline: SetVolumeOnline,
+            expectedVolumeGuids: expectedVolumeGuids,
+            requireAtLeastOneVolume: requireAtLeastOneVolume);
+    }
+
+    internal static IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineCore(
+        uint diskNumber,
+        Func<IReadOnlyList<string>> enumerateSystemVolumes,
+        Func<string, VolumeExtentQueryOutcome> queryExtents,
+        Func<string, VolumeOnlineOutcome> setVolumeOnline,
+        IReadOnlyCollection<string>? expectedVolumeGuids = null,
+        bool requireAtLeastOneVolume = true)
     {
         var outcomes = new List<VolumeOnlineOutcome>();
-        var volumeNameBuf = new char[260];
-        var findHandle = Kernel32Native.FindFirstVolumeW(volumeNameBuf, (uint)volumeNameBuf.Length);
-        if (findHandle == new nint(-1))
+        var discoveredVolumes = enumerateSystemVolumes();
+
+        var normalizedExpected = expectedVolumeGuids is { Count: > 0 }
+            ? expectedVolumeGuids
+                .Where(g => !string.IsNullOrWhiteSpace(g))
+                .Select(NormalizeVolumeGuidWithTrailingSlash)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList()
+            : new List<string>();
+
+        var matchedVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var extentFailures = new Dictionary<string, VolumeExtentQueryOutcome>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var volumeGuidPath in discoveredVolumes)
         {
-            var err = Marshal.GetLastWin32Error();
-            throw new System.ComponentModel.Win32Exception(err, $"FindFirstVolumeW failed while bringing disk {diskNumber} volumes online.");
+            var normalizedGuid = NormalizeVolumeGuidWithTrailingSlash(volumeGuidPath);
+            var extentRes = queryExtents(volumeGuidPath);
+            if (!extentRes.Succeeded)
+            {
+                if (!extentRes.IsBenignNonDiskVolume)
+                {
+                    extentFailures[normalizedGuid] = extentRes;
+                }
+                continue;
+            }
+
+            if (extentRes.Extents.Any(ext => ext.DiskNumber == diskNumber))
+            {
+                matchedVolumes.Add(normalizedGuid);
+                outcomes.Add(setVolumeOnline(volumeGuidPath));
+            }
         }
 
-        try
+        var extentSummary = extentFailures.Count > 0
+            ? $" Extent query failed on {extentFailures.Count} volume(s): {string.Join("; ", extentFailures.Take(5).Select(kv => $"{kv.Key} ({kv.Value.Diagnostic ?? $"Win32 error {kv.Value.Win32ErrorCode}"})"))}"
+            : string.Empty;
+
+        if (normalizedExpected.Count > 0)
         {
-            do
+            foreach (var expectedGuid in normalizedExpected)
             {
-                var volumeGuidPath = ExtractNullTerminated(volumeNameBuf);
-                var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
-                if (extent is { } ext && ext.DiskNumber == diskNumber)
+                if (matchedVolumes.Contains(expectedGuid))
                 {
-                    outcomes.Add(SetVolumeOnline(volumeGuidPath));
+                    continue;
                 }
+
+                extentFailures.TryGetValue(expectedGuid, out var matchedExtentErr);
+                outcomes.Add(new VolumeOnlineOutcome(
+                    VolumeGuidPath: expectedGuid,
+                    OnlineSucceeded: false,
+                    Win32ErrorCode: matchedExtentErr.Win32ErrorCode,
+                    Diagnostic: $"Expected volume '{expectedGuid}' was not discovered/ready on disk {diskNumber} during online recovery.{extentSummary}"));
             }
-            while (Kernel32Native.FindNextVolumeW(findHandle, volumeNameBuf, (uint)volumeNameBuf.Length));
         }
-        finally
+        else
         {
-            Kernel32Native.FindVolumeClose(findHandle);
+            // Without an explicit expected volume list, any non-benign extent query error means we cannot prove
+            // whether that unreadable volume belongs to diskNumber (SR-14).
+            foreach (var (unreadableGuid, err) in extentFailures)
+            {
+                outcomes.Add(new VolumeOnlineOutcome(
+                    VolumeGuidPath: unreadableGuid,
+                    OnlineSucceeded: false,
+                    Win32ErrorCode: err.Win32ErrorCode,
+                    Diagnostic: $"Failed to query disk extents for volume '{unreadableGuid}' while bringing disk {diskNumber} volumes online: {err.Diagnostic ?? $"Win32 error {err.Win32ErrorCode}"}"));
+            }
+
+            if (matchedVolumes.Count == 0 && requireAtLeastOneVolume)
+            {
+                outcomes.Add(new VolumeOnlineOutcome(
+                    VolumeGuidPath: $@"\\.\PhysicalDrive{diskNumber}",
+                    OnlineSucceeded: false,
+                    Win32ErrorCode: null,
+                    Diagnostic: $"No volumes were discovered on disk {diskNumber} during EnsureDiskVolumesOnlineChecked (zero-hit is not treated as success).{extentSummary}"));
+            }
         }
 
         return outcomes;
     }
 
+    private static string NormalizeVolumeGuidWithTrailingSlash(string volumeGuid)
+    {
+        var trimmed = volumeGuid.Trim();
+        return trimmed.EndsWith('\\') ? trimmed : trimmed + "\\";
+    }
+
     public void EnsureDiskVolumesOnline(uint diskNumber)
     {
-        var outcomes = EnsureDiskVolumesOnlineChecked(diskNumber);
+        var outcomes = EnsureDiskVolumesOnlineChecked(diskNumber, expectedVolumeGuids: null, requireAtLeastOneVolume: true);
         var failed = outcomes.Where(o => !o.OnlineSucceeded).ToList();
-        if (failed.Count > 0)
+        if (failed.Count > 0 || outcomes.Count == 0)
         {
-            var details = string.Join("; ", failed.Select(f => f.Diagnostic ?? f.VolumeGuidPath));
-            throw new InvalidOperationException($"Failed to bring {failed.Count} volume(s) online on disk {diskNumber}: {details}");
+            var details = failed.Count > 0
+                ? string.Join("; ", failed.Select(f => f.Diagnostic ?? f.VolumeGuidPath))
+                : $"no volumes were discovered on disk {diskNumber}";
+            throw new InvalidOperationException($"Failed to bring {Math.Max(1, failed.Count)} volume(s) online on disk {diskNumber}: {details}");
         }
     }
 
@@ -908,6 +1084,12 @@ public sealed partial class VolumeService : IVolumeService
 
     private static Kernel32Native.DiskExtent? TryGetPrimaryDiskExtent(string volumePath)
     {
+        var res = TryGetVolumeDiskExtentsChecked(volumePath);
+        return res.Succeeded && res.Extents.Count > 0 ? res.Extents[0] : null;
+    }
+
+    internal static VolumeExtentQueryOutcome TryGetVolumeDiskExtentsChecked(string volumePath)
+    {
         var devicePath = volumePath.TrimEnd('\\');
         if (devicePath.Length == 2 && devicePath[1] == ':')
         {
@@ -925,34 +1107,97 @@ public sealed partial class VolumeService : IVolumeService
 
         if (handle.IsInvalid)
         {
-            return null;
+            var openErr = Marshal.GetLastWin32Error();
+            return new VolumeExtentQueryOutcome(
+                Succeeded: false,
+                Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                Win32ErrorCode: openErr,
+                Diagnostic: $"CreateFileW('{devicePath}') failed with Win32 error {openErr}.",
+                IsBenignNonDiskVolume: IsBenignNonDiskVolumeError(openErr));
         }
 
-        var size = Marshal.SizeOf<Kernel32Native.VolumeDiskExtents>();
-        var buffer = Marshal.AllocHGlobal(size);
+        var extentSize = Marshal.SizeOf<Kernel32Native.DiskExtent>();
+        var initialSize = Marshal.SizeOf<Kernel32Native.VolumeDiskExtents>();
+        var buffer = Marshal.AllocHGlobal(initialSize);
         try
         {
-            if (!Kernel32Native.DeviceIoControl(
+            if (Kernel32Native.DeviceIoControl(
                     handle,
                     Kernel32Native.IoctlVolumeGetVolumeDiskExtents,
                     nint.Zero,
                     0,
                     buffer,
-                    (uint)size,
+                    (uint)initialSize,
                     out _,
                     nint.Zero))
             {
-                return null;
+                var single = Marshal.PtrToStructure<Kernel32Native.VolumeDiskExtents>(buffer);
+                return single.NumberOfDiskExtents > 0
+                    ? new VolumeExtentQueryOutcome(true, [single.FirstExtent])
+                    : new VolumeExtentQueryOutcome(true, Array.Empty<Kernel32Native.DiskExtent>());
             }
 
-            var extents = Marshal.PtrToStructure<Kernel32Native.VolumeDiskExtents>(buffer);
-            return extents.NumberOfDiskExtents > 0 ? extents.FirstExtent : null;
+            var ioctlErr = Marshal.GetLastWin32Error();
+            if (ioctlErr == Win32ExceptionHelper.ErrorMoreData)
+            {
+                var count = (uint)Marshal.ReadInt32(buffer, 0);
+                if (count is > 0 and <= 256)
+                {
+                    var totalBytes = checked(8 + (int)count * extentSize);
+                    var bigBuf = Marshal.AllocHGlobal(totalBytes);
+                    try
+                    {
+                        if (Kernel32Native.DeviceIoControl(
+                                handle,
+                                Kernel32Native.IoctlVolumeGetVolumeDiskExtents,
+                                nint.Zero,
+                                0,
+                                bigBuf,
+                                (uint)totalBytes,
+                                out _,
+                                nint.Zero))
+                        {
+                            var actualCount = Math.Min((uint)Marshal.ReadInt32(bigBuf, 0), count);
+                            var extents = new List<Kernel32Native.DiskExtent>((int)actualCount);
+                            for (var i = 0; i < actualCount; i++)
+                            {
+                                var ptr = nint.Add(bigBuf, 8 + i * extentSize);
+                                extents.Add(Marshal.PtrToStructure<Kernel32Native.DiskExtent>(ptr));
+                            }
+                            return new VolumeExtentQueryOutcome(true, extents);
+                        }
+                        ioctlErr = Marshal.GetLastWin32Error();
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(bigBuf);
+                    }
+                }
+            }
+
+            return new VolumeExtentQueryOutcome(
+                Succeeded: false,
+                Extents: Array.Empty<Kernel32Native.DiskExtent>(),
+                Win32ErrorCode: ioctlErr,
+                Diagnostic: $"IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS('{devicePath}') failed with Win32 error {ioctlErr}.",
+                IsBenignNonDiskVolume: IsBenignNonDiskVolumeError(ioctlErr));
         }
         finally
         {
             Marshal.FreeHGlobal(buffer);
         }
     }
+
+    private static bool IsBenignNonDiskVolumeError(int win32Error) => win32Error is
+        1    // ERROR_INVALID_FUNCTION (optical/virtual/non-disk volumes)
+        or 2 // ERROR_FILE_NOT_FOUND
+        or 3 // ERROR_PATH_NOT_FOUND
+        or 21 // ERROR_NOT_READY (empty removable media)
+        or 31 // ERROR_GEN_FAILURE
+        or 50 // ERROR_NOT_SUPPORTED
+        or 87 // ERROR_INVALID_PARAMETER
+        or 1112 // ERROR_NO_MEDIA_IN_DRIVE
+        or 1167; // ERROR_DEVICE_NOT_CONNECTED
 
     private static string NormalizeAutoAttachPath(string rawPath)
     {
@@ -1041,14 +1286,17 @@ public sealed partial class VolumeService : IVolumeService
 
     /// <summary>
     /// Runs a trusted system executable via ArgumentList (zero shell interpolation) and GUARANTEES
-    /// terminating the entire child process tree (and waiting for exit!) if cancellation fires (SR-18 &amp; SR-23).
+    /// terminating the entire child process tree and verifying OS exit confirmation if cancellation fires (SR-14 &amp; SR-18 &amp; SR-23).
+    /// Throws an explicit <see cref="TimeoutException"/> if child process termination cannot be confirmed so callers
+    /// know a background storage operation may still be running.
     /// </summary>
     internal static ProcessRunResult RunProcess(
         string fileName,
         IReadOnlyList<string> arguments,
         bool throwOnError,
         IReadOnlyDictionary<string, string>? environmentOverrides = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int killWaitTimeoutMs = 5000)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -1076,6 +1324,7 @@ public sealed partial class VolumeService : IVolumeService
 
         using var process = new Process { StartInfo = psi };
         process.Start();
+        var childPid = process.Id;
 
         var stdOutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
         var stdErrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
@@ -1084,30 +1333,21 @@ public sealed partial class VolumeService : IVolumeService
         {
             process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException oce)
         {
-            // SR-18: NEVER abandon a running Format-Volume / Resize-Partition / Optimize-Volume child!
-            // Kill the entire child process tree and wait until the OS confirms exit before returning!
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch
-            {
-                // Process may have exited concurrently.
-            }
-
-            try
-            {
-                process.WaitForExit(5000);
-            }
-            catch
-            {
-            }
-
+            // SR-14 / SR-18: NEVER abandon a running Format-Volume / Resize-Partition / Optimize-Volume child
+            // and NEVER ignore Kill or WaitForExit failure!
+            var effectiveWaitMs = Math.Max(10, killWaitTimeoutMs);
+            var (confirmedExited, terminationError) = IsolatedHandleScannerClient.TerminateProcessTreeAndConfirmExit(
+                process,
+                effectiveWaitMs);
+            EnsureChildProcessTerminationConfirmedOrThrow(
+                Path.GetFileName(fileName),
+                childPid,
+                confirmedExited,
+                terminationError,
+                effectiveWaitMs,
+                oce);
             throw;
         }
 
@@ -1121,6 +1361,25 @@ public sealed partial class VolumeService : IVolumeService
         }
 
         return new ProcessRunResult(process.ExitCode, stdOut, stdErr);
+    }
+
+    internal static void EnsureChildProcessTerminationConfirmedOrThrow(
+        string processName,
+        int? childPid,
+        bool confirmedExited,
+        string? terminationError,
+        int waitTimeoutMs,
+        Exception triggerException)
+    {
+        if (confirmedExited)
+        {
+            return;
+        }
+
+        var pidText = childPid.HasValue ? $" (PID {childPid.Value})" : string.Empty;
+        throw new TimeoutException(
+            $"Cancellation was requested for storage child process '{processName}'{pidText}, but terminating the child process tree could NOT be confirmed within {waitTimeoutMs} ms ({terminationError ?? "unknown termination failure"}). Background storage subprocess may still be running.",
+            triggerException);
     }
 
     internal readonly record struct ProcessRunResult(int ExitCode, string StdOut, string StdErr);

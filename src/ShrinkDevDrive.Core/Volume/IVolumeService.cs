@@ -109,6 +109,19 @@ public interface IVolumeService
     }
 
     /// <summary>
+    /// Ensures volumes residing on <paramref name="diskNumber"/> are brought back online and explicitly verifies
+    /// every expected volume GUID (or at least one discovered volume when <paramref name="requireAtLeastOneVolume"/> is true)
+    /// so zero-hit enumeration or extent query errors are never treated as success (SR-14).
+    /// </summary>
+    IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(
+        uint diskNumber,
+        IReadOnlyCollection<string>? expectedVolumeGuids,
+        bool requireAtLeastOneVolume = true)
+    {
+        return EnsureDiskVolumesOnlineChecked(diskNumber);
+    }
+
+    /// <summary>
     /// Ensures any volumes residing on <paramref name="diskNumber"/> are brought back online via IOCTL_VOLUME_ONLINE.
     /// Throws if any discovered volume fails to come online.
     /// </summary>

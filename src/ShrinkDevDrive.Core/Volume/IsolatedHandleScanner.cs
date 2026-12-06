@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using ShrinkDevDrive.Core.Native;
 
@@ -80,6 +81,8 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
     private readonly Action<nint>? _customHandleCloser;
     private readonly string? _normalizedTargetDevicePrefix;
     private readonly SharedHandleQueryBudget _budget;
+    private readonly Action<long>? _onWorkerBeforeSignalResponse;
+    private readonly int _responseDrainTimeoutMs;
 
     private WorkerSlot? _activeSlot;
     private bool _disposed;
@@ -97,7 +100,9 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         CustomQueryDelegate? customQuery = null,
         Action<nint>? customHandleCloser = null,
         string? targetNtDevicePrefix = null,
-        SharedHandleQueryBudget? sharedBudget = null)
+        SharedHandleQueryBudget? sharedBudget = null,
+        Action<long>? onWorkerBeforeSignalResponse = null,
+        int responseDrainTimeoutMs = 500)
     {
         _perHandleTimeoutMs = Math.Max(5, perHandleTimeoutMs);
         _cancellationToken = cancellationToken;
@@ -106,6 +111,8 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         var trimmedPrefix = targetNtDevicePrefix?.TrimEnd('\\');
         _normalizedTargetDevicePrefix = string.IsNullOrEmpty(trimmedPrefix) ? null : trimmedPrefix;
         _budget = sharedBudget ?? new SharedHandleQueryBudget(totalBudgetMs, maxAbandonedWorkers, cancellationToken);
+        _onWorkerBeforeSignalResponse = onWorkerBeforeSignalResponse;
+        _responseDrainTimeoutMs = Math.Max(10, responseDrainTimeoutMs);
     }
 
     /// <summary>
@@ -125,9 +132,15 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         var remainingMs = Math.Max(1, _budget.RemainingBudgetMs);
         var effectiveTimeoutMs = Math.Min(_perHandleTimeoutMs, remainingMs);
 
-        if (_activeSlot is null)
+        if (_activeSlot is null || !_activeSlot.IsReusable)
         {
-            _activeSlot = new WorkerSlot(_customQuery, _customHandleCloser, _normalizedTargetDevicePrefix);
+            _activeSlot?.RetireAfterCompletion();
+            _activeSlot = new WorkerSlot(
+                _customQuery,
+                _customHandleCloser,
+                _normalizedTargetDevicePrefix,
+                _onWorkerBeforeSignalResponse,
+                _responseDrainTimeoutMs);
             _budget.RecordSpawnedWorker();
         }
 
@@ -136,6 +149,13 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         {
             _budget.RecordAbandonedWorker();
             _activeSlot = null; // Worker owns its own resources & handle and will self-clean on exit.
+        }
+        else if (!_activeSlot.IsReusable)
+        {
+            // R2-08: If previous response event could not be confirmed drained within the drain window,
+            // retire this slot immediately rather than risking a stale wakeup on the next query.
+            _activeSlot.RetireAfterCompletion();
+            _activeSlot = null;
         }
 
         return result with { BudgetExhausted = _budget.IsExhausted };
@@ -160,25 +180,38 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         private readonly CustomQueryDelegate? _customQuery;
         private readonly Action<nint>? _customHandleCloser;
         private readonly string? _normalizedTargetDevicePrefix;
+        private readonly Action<long>? _onWorkerBeforeSignalResponse;
+        private readonly int _responseDrainTimeoutMs;
         private readonly AutoResetEvent _requestReady = new(false);
         private readonly AutoResetEvent _responseReady = new(false);
         private readonly Thread _thread;
 
         private int _requestState = StateIdle;
+        private long _requestGeneration;
+        private long _completedGeneration;
         private nint _currentHandle;
         private bool _lastSuccess;
         private string? _lastName;
         private bool? _lastIsDir;
         private volatile bool _stop;
+        private volatile bool _retired;
+        private volatile bool _workerOwnsWaitHandlesOnExit;
+        private int _handlesDisposed;
+
+        public bool IsReusable => !_retired;
 
         public WorkerSlot(
             CustomQueryDelegate? customQuery,
             Action<nint>? customHandleCloser,
-            string? normalizedTargetDevicePrefix)
+            string? normalizedTargetDevicePrefix,
+            Action<long>? onWorkerBeforeSignalResponse,
+            int responseDrainTimeoutMs)
         {
             _customQuery = customQuery;
             _customHandleCloser = customHandleCloser;
             _normalizedTargetDevicePrefix = normalizedTargetDevicePrefix;
+            _onWorkerBeforeSignalResponse = onWorkerBeforeSignalResponse;
+            _responseDrainTimeoutMs = responseDrainTimeoutMs;
             _thread = new Thread(Loop)
             {
                 IsBackground = true,
@@ -189,6 +222,9 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
 
         public HandleQueryOutcome Execute(nint handle, int timeoutMs, CancellationToken ct)
         {
+            // R2-08: Bind every request to a strictly monotonic generation number so a stale response
+            // signal from an earlier generation can NEVER falsely wake or abandon a later request.
+            var generation = Interlocked.Increment(ref _requestGeneration);
             _currentHandle = handle;
             _lastSuccess = false;
             _lastName = null;
@@ -197,26 +233,67 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             Volatile.Write(ref _requestState, StateRunning);
             _requestReady.Set();
 
-            var signaled = WaitHandleOrCancel(_responseReady, timeoutMs, ct);
-            if (signaled)
+            var deadlineTick = Environment.TickCount64 + timeoutMs;
+            while (true)
             {
-                if (Volatile.Read(ref _requestState) == StateCompleted)
+                var remainingMs = (int)Math.Max(0, deadlineTick - Environment.TickCount64);
+                var signaled = WaitHandleOrCancel(_responseReady, remainingMs, ct);
+                if (!signaled)
+                {
+                    break;
+                }
+
+                // Consume completion ONLY when BOTH state == Completed AND completedGeneration matches THIS generation.
+                if (Volatile.Read(ref _requestState) == StateCompleted
+                    && Volatile.Read(ref _completedGeneration) == generation)
                 {
                     Volatile.Write(ref _requestState, StateIdle);
                     return new HandleQueryOutcome(_lastSuccess, _lastName, _lastIsDir, TimedOut: false, BudgetExhausted: false);
                 }
+
+                // Stale signal from an earlier generation: ignore and continue waiting until deadline or cancel.
+                if (ct.IsCancellationRequested || Environment.TickCount64 >= deadlineTick)
+                {
+                    break;
+                }
             }
 
-            // Atomically claim abandonment; if worker JUST finished in the race window, accept completion cleanly!
+            // Atomically claim abandonment; if worker JUST finished this exact generation in the race window,
+            // accept completion cleanly AND drain/reset _responseReady before allowing slot reuse (R2-08).
             var prior = Interlocked.CompareExchange(ref _requestState, StateAbandoned, StateRunning);
-            if (prior == StateCompleted)
+            if (prior == StateCompleted && Volatile.Read(ref _completedGeneration) == generation)
             {
-                Volatile.Write(ref _requestState, StateIdle);
-                return new HandleQueryOutcome(_lastSuccess, _lastName, _lastIsDir, TimedOut: false, BudgetExhausted: false);
+                var ok = _lastSuccess;
+                var name = _lastName;
+                var isDir = _lastIsDir;
+
+                // Worker already won CAS to StateCompleted and is guaranteed to call _responseReady.Set().
+                // Wait to consume & reset that exact completion signal before marking the slot Idle/reusable.
+                if (_responseReady.WaitOne(_responseDrainTimeoutMs))
+                {
+                    Volatile.Write(ref _requestState, StateIdle);
+                }
+                else
+                {
+                    // Could not confirm the prior event was consumed within the drain window; retire slot
+                    // so the next query gets a clean slot with a fresh AutoResetEvent.
+                    _retired = true;
+                }
+
+                return new HandleQueryOutcome(ok, name, isDir, TimedOut: false, BudgetExhausted: false);
             }
 
             // Worker saw or will see StateAbandoned and is now sole owner of `handle`, `_requestReady`, `_responseReady`.
+            _retired = true;
             return new HandleQueryOutcome(false, null, null, TimedOut: true, BudgetExhausted: false);
+        }
+
+        public void RetireAfterCompletion()
+        {
+            _retired = true;
+            _workerOwnsWaitHandlesOnExit = true;
+            _stop = true;
+            try { _requestReady.Set(); } catch { }
         }
 
         private static bool WaitHandleOrCancel(WaitHandle waitHandle, int timeoutMs, CancellationToken ct)
@@ -265,6 +342,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                         return;
                     }
 
+                    var generation = Volatile.Read(ref _requestGeneration);
                     var h = _currentHandle;
                     bool success = false;
                     string? name = null;
@@ -296,6 +374,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                     _lastSuccess = success;
                     _lastName = name;
                     _lastIsDir = isDir;
+                    Volatile.Write(ref _completedGeneration, generation);
 
                     // Single atomic handoff: only transition Running -> Completed!
                     // If caller already transitioned Running -> Abandoned, WE own `h` and wait handles and MUST exit immediately!
@@ -307,6 +386,7 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                         return;
                     }
 
+                    _onWorkerBeforeSignalResponse?.Invoke(generation);
                     _responseReady.Set();
                 }
             }
@@ -316,11 +396,19 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
                 {
                     Marshal.FreeHGlobal(buffer);
                 }
-                if (abandonedSelfOwned)
+                if (abandonedSelfOwned || _workerOwnsWaitHandlesOnExit)
                 {
-                    try { _requestReady.Dispose(); } catch { }
-                    try { _responseReady.Dispose(); } catch { }
+                    DisposeWaitHandlesOnce();
                 }
+            }
+        }
+
+        private void DisposeWaitHandlesOnce()
+        {
+            if (Interlocked.Exchange(ref _handlesDisposed, 1) == 0)
+            {
+                try { _requestReady.Dispose(); } catch { }
+                try { _responseReady.Dispose(); } catch { }
             }
         }
 
@@ -383,19 +471,16 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
             if (status == NtDllNative.StatusSuccess)
             {
                 var ustr = *(NtDllNative.UnicodeString*)buffer;
-                // Validate UNICODE_STRING bounds inside our allocated buffer (SR-29)
-                var bufStart = (ulong)buffer;
-                var bufEnd = bufStart + (ulong)bufferSize;
-                var strStart = (ulong)ustr.Buffer;
-                if (ustr.Length > 0
-                    && (ustr.Length & 1) == 0
-                    && ustr.Length <= ustr.MaximumLength
-                    && ustr.Buffer != nint.Zero
-                    && strStart >= bufStart
-                    && strStart + ustr.Length <= bufEnd)
+                // SR-29: Validate UNICODE_STRING strictly inside the actual returned byte range (requiredLen).
+                if (VolumeLockInspector.TryValidateNtUnicodeStringBuffer(
+                        buffer,
+                        (uint)bufferSize,
+                        requiredLen,
+                        ustr,
+                        out var charCount))
                 {
                     gotValidNtName = true;
-                    var nameSpan = new ReadOnlySpan<char>((void*)ustr.Buffer, ustr.Length / 2);
+                    var nameSpan = new ReadOnlySpan<char>((void*)ustr.Buffer, charCount);
                     if (normalizedTargetDevicePrefix is not null
                         && !MatchesNtDevicePrefix(nameSpan, normalizedTargetDevicePrefix))
                     {
@@ -444,11 +529,14 @@ internal sealed class BoundedAtomicObjectNameQuerier : IDisposable
         public void Dispose()
         {
             _stop = true;
-            _requestReady.Set();
+            try { _requestReady.Set(); } catch { }
             if (_thread.Join(150))
             {
-                _requestReady.Dispose();
-                _responseReady.Dispose();
+                DisposeWaitHandlesOnce();
+            }
+            else
+            {
+                _workerOwnsWaitHandlesOnExit = true;
             }
         }
     }
@@ -484,12 +572,16 @@ public sealed record IsolatedHandleScanResult(
     IReadOnlyList<UninspectableProcessInfo> UninspectableProcesses,
     bool IsIncomplete,
     string? IncompleteReason,
-    int? HelperProcessId = null);
+    int? HelperProcessId = null,
+    bool HelperTerminationUnconfirmed = false,
+    bool HelperUnavailable = false,
+    int CrossBitnessProcessCount = 0);
 
 /// <summary>
 /// Executes kernel handle enumeration inside a short-lived isolated child process (<c>shrinkdevdrive.exe --internal-handle-scan</c>)
 /// so that if any wedged kernel IRP or hanging pipe stalls NtQueryObject/GetFileType, the parent terminates the helper
-/// process tree after the hard budget and the OS guarantees zero leaked threads, zero leaked handles, and zero leaked memory (SR-16).
+/// process tree after the single unified hard budget (covering startup + stdin + stdout/stderr + exit) and verifies exit
+/// before reporting termination (SR-16). Never silently falls back to unisolated host-process scanning.
 /// </summary>
 public static class IsolatedHandleScannerClient
 {
@@ -501,28 +593,63 @@ public static class IsolatedHandleScannerClient
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     public static string? TryFindHelperExecutable()
     {
         var candidate = Path.Combine(AppContext.BaseDirectory, "shrinkdevdrive.exe");
         return File.Exists(candidate) ? candidate : null;
     }
 
-    public static IsolatedHandleScanResult? TryRunInIsolatedHelper(
+    public static IsolatedHandleScanResult TryRunInIsolatedHelper(
         IsolatedHandleScanRequest request,
         string? helperExePath = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? hardTimeoutOverrideMs = null,
+        int terminationWaitMs = 1500)
     {
-        var exe = helperExePath ?? TryFindHelperExecutable();
-        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (cancellationToken.IsCancellationRequested)
         {
-            return null;
+            return new IsolatedHandleScanResult(
+                [],
+                [],
+                IsIncomplete: true,
+                IncompleteReason: "Isolated kernel handle scan helper was cancelled before startup.");
         }
 
         // Prevent infinite recursion if we ARE already inside the helper process
         if (string.Equals(Environment.GetEnvironmentVariable("SHRINKDEVDRIVE_INTERNAL_HANDLE_SCAN"), "1", StringComparison.Ordinal))
         {
-            return null;
+            return new IsolatedHandleScanResult(
+                [],
+                [],
+                IsIncomplete: true,
+                IncompleteReason: "Refused recursive isolated kernel handle scan inside helper process.",
+                HelperUnavailable: true);
         }
+
+        var exe = helperExePath ?? TryFindHelperExecutable();
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        {
+            return new IsolatedHandleScanResult(
+                [],
+                [],
+                IsIncomplete: true,
+                IncompleteReason: $"Isolated kernel handle scan helper executable was not found ('{exe ?? "shrinkdevdrive.exe"}'); refusing unisolated in-process kernel handle scan to prevent host thread/handle leaks (SR-16).",
+                HelperUnavailable: true);
+        }
+
+        var hardWaitMs = hardTimeoutOverrideMs.HasValue
+            ? Math.Max(50, hardTimeoutOverrideMs.Value)
+            : Math.Clamp(request.TotalBudgetMs + 2500, 1000, 30000);
+        var effectiveTermWaitMs = Math.Max(10, terminationWaitMs);
+
+        // SR-16: Single unified deadline covering process startup, stdin write, stdout/stderr read, and process exit.
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineCts.CancelAfter(hardWaitMs);
+        var deadlineToken = deadlineCts.Token;
 
         var psi = new ProcessStartInfo
         {
@@ -531,84 +658,324 @@ public static class IsolatedHandleScannerClient
             CreateNoWindow = true,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
         psi.ArgumentList.Add(InternalCliFlag);
         psi.Environment["SHRINKDEVDRIVE_INTERNAL_HANDLE_SCAN"] = "1";
 
-        using var proc = new Process { StartInfo = psi };
+        var proc = new Process { StartInfo = psi };
+        var disposeProcOnReturn = true;
         int? helperPid = null;
         try
         {
-            if (!proc.Start())
-            {
-                return null;
-            }
-            helperPid = proc.Id;
-        }
-        catch
-        {
-            return null;
-        }
-
-        try
-        {
-            var payload = JsonSerializer.Serialize(request, JsonOpts);
-            proc.StandardInput.Write(payload);
-            proc.StandardInput.Flush();
-            proc.StandardInput.Close();
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
-            var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
-
-            var hardWaitMs = Math.Clamp(request.TotalBudgetMs + 2500, 1000, 30000);
-            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            waitCts.CancelAfter(hardWaitMs);
-
-            var exitedCleanly = false;
-            try
-            {
-                proc.WaitForExitAsync(waitCts.Token).GetAwaiter().GetResult();
-                exitedCleanly = true;
-            }
-            catch (OperationCanceledException)
-            {
-                exitedCleanly = false;
-            }
-
-            if (!exitedCleanly || !proc.HasExited)
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                try { proc.WaitForExit(1500); } catch { }
-
-                var reason = cancellationToken.IsCancellationRequested
-                    ? "Isolated kernel handle scan helper was cancelled and terminated cleanly."
-                    : $"Isolated kernel handle scan helper exceeded hard timeout ({hardWaitMs} ms) and was terminated to prevent thread/handle leaks.";
-                return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: reason, HelperProcessId: helperPid);
-            }
-
-            var stdout = stdoutTask.Wait(1500) ? stdoutTask.Result : string.Empty;
-            _ = stderrTask.Wait(500);
-
-            if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+            if (deadlineToken.IsCancellationRequested)
             {
                 return new IsolatedHandleScanResult(
                     [],
                     [],
                     IsIncomplete: true,
-                    IncompleteReason: $"Isolated kernel handle scan helper exited with code {proc.ExitCode}.",
+                    IncompleteReason: cancellationToken.IsCancellationRequested
+                        ? "Isolated kernel handle scan helper was cancelled before startup."
+                        : $"Isolated kernel handle scan helper exceeded hard deadline ({hardWaitMs} ms) before startup.");
+            }
+
+            // SR-16: Bound process startup itself under the SAME unified deadline so a stalled CreateProcess
+            // (e.g. AV/filter driver delay) cannot bypass hardWaitMs.
+            var startTask = Task.Run(() => proc.Start());
+            bool started;
+            try
+            {
+                started = startTask.WaitAsync(deadlineToken).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                // Startup timed out / cancelled before CreateProcess returned. Do NOT dispose `proc` while
+                // startTask still holds it; attach cleanup so if Start() completes later, it kills & disposes cleanly.
+                disposeProcOnReturn = false;
+                _ = startTask.ContinueWith(
+                    t =>
+                    {
+                        try
+                        {
+                            if (t.Status == TaskStatus.RanToCompletion && t.Result)
+                            {
+                                _ = TerminateProcessTreeAndConfirmExit(proc, effectiveTermWaitMs);
+                            }
+                        }
+                        finally
+                        {
+                            try { proc.Dispose(); } catch { }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+
+                var trigger = cancellationToken.IsCancellationRequested
+                    ? "was cancelled during startup"
+                    : $"exceeded unified hard deadline ({hardWaitMs} ms) during startup";
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: $"Isolated kernel handle scan helper {trigger}; helper creation/termination could NOT be confirmed (HelperTerminationUnconfirmed).",
+                    HelperTerminationUnconfirmed: true);
+            }
+
+            if (!started)
+            {
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: $"Isolated kernel handle scan helper failed to start ('{exe}'); refusing unisolated in-process kernel handle scan (SR-16).",
+                    HelperUnavailable: true);
+            }
+            helperPid = proc.Id;
+        }
+        catch (Exception startEx)
+        {
+            return new IsolatedHandleScanResult(
+                [],
+                [],
+                IsIncomplete: true,
+                IncompleteReason: $"Isolated kernel handle scan helper failed to start ('{exe}'): {startEx.Message}; refusing unisolated in-process kernel handle scan (SR-16).",
+                HelperUnavailable: true);
+        }
+        finally
+        {
+            if (disposeProcOnReturn && helperPid is null)
+            {
+                proc.Dispose();
+            }
+        }
+
+        using (proc)
+        try
+        {
+            var payloadBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(request, JsonOpts));
+            var (completedWithinDeadline, stdout, stderr, ioError) = RunHelperIoUnderDeadlineAsync(
+                proc,
+                payloadBytes,
+                deadlineToken).GetAwaiter().GetResult();
+
+            if (!completedWithinDeadline || !SafeHasExited(proc))
+            {
+                var (confirmedExited, termError) = TerminateProcessTreeAndConfirmExit(proc, effectiveTermWaitMs);
+                var trigger = cancellationToken.IsCancellationRequested
+                    ? "was cancelled"
+                    : $"exceeded unified hard deadline ({hardWaitMs} ms)";
+
+                var reason = confirmedExited
+                    ? $"Isolated kernel handle scan helper {trigger} and was confirmed terminated to prevent thread/handle leaks."
+                    : $"Isolated kernel handle scan helper {trigger}, but termination could NOT be confirmed (HelperTerminationUnconfirmed): {termError}";
+
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: reason,
+                    HelperProcessId: helperPid,
+                    HelperTerminationUnconfirmed: !confirmedExited);
+            }
+
+            if (ioError is not null)
+            {
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: $"Isolated kernel handle scan helper I/O failed: {ioError}",
+                    HelperProcessId: helperPid);
+            }
+
+            if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+            {
+                var errSuffix = string.IsNullOrWhiteSpace(stderr) ? string.Empty : $" StdErr: {stderr.Trim()}";
+                return new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: $"Isolated kernel handle scan helper exited with code {proc.ExitCode}.{errSuffix}",
                     HelperProcessId: helperPid);
             }
 
             var parsed = JsonSerializer.Deserialize<IsolatedHandleScanResult>(stdout, JsonOpts);
             return parsed is not null
                 ? parsed with { HelperProcessId = helperPid }
-                : new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: "Isolated helper returned empty JSON result.", HelperProcessId: helperPid);
+                : new IsolatedHandleScanResult(
+                    [],
+                    [],
+                    IsIncomplete: true,
+                    IncompleteReason: "Isolated helper returned empty JSON result.",
+                    HelperProcessId: helperPid);
         }
         catch (Exception ex)
         {
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            return new IsolatedHandleScanResult([], [], IsIncomplete: true, IncompleteReason: $"Isolated handle scan failed: {ex.Message}", HelperProcessId: helperPid);
+            var (confirmedExited, termError) = TerminateProcessTreeAndConfirmExit(proc, effectiveTermWaitMs);
+            var reason = confirmedExited
+                ? $"Isolated handle scan failed ({ex.Message}); helper process was confirmed terminated."
+                : $"Isolated handle scan failed ({ex.Message}) and helper termination could NOT be confirmed (HelperTerminationUnconfirmed): {termError}";
+            return new IsolatedHandleScanResult(
+                [],
+                [],
+                IsIncomplete: true,
+                IncompleteReason: reason,
+                HelperProcessId: helperPid,
+                HelperTerminationUnconfirmed: !confirmedExited);
+        }
+    }
+
+    private static async Task<(bool CompletedWithinDeadline, string StdOut, string StdErr, string? IoError)>
+        RunHelperIoUnderDeadlineAsync(Process proc, byte[] payloadBytes, CancellationToken deadlineToken)
+    {
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(deadlineToken);
+        var stderrTask = proc.StandardError.ReadToEndAsync(deadlineToken);
+        var exitTask = proc.WaitForExitAsync(deadlineToken);
+
+        // Execute stdin write on a background task and gate it with WaitAsync(deadlineToken) so a stalled
+        // child that never drains stdin can NEVER block past the unified deadline (SR-16).
+        // IMPORTANT: On timeout/cancel, do NOT call proc.StandardInput.Close() before killing the child tree —
+        // on Windows, closing a synchronous pipe stream while another thread is blocked inside WriteFile deadlocks!
+        // Killing the child process closes the pipe's read end and immediately unblocks WriteFile with ERROR_BROKEN_PIPE.
+        var stdinTask = Task.Run(() =>
+        {
+            const int chunkBytes = 4096;
+            try
+            {
+                var offset = 0;
+                while (offset < payloadBytes.Length && !deadlineToken.IsCancellationRequested)
+                {
+                    var toWrite = Math.Min(chunkBytes, payloadBytes.Length - offset);
+                    proc.StandardInput.BaseStream.Write(payloadBytes, offset, toWrite);
+                    offset += toWrite;
+                }
+                if (!deadlineToken.IsCancellationRequested)
+                {
+                    proc.StandardInput.BaseStream.Flush();
+                }
+                return (string?)null;
+            }
+            catch (IOException)
+            {
+                // Broken pipe if child exited early or was killed on deadline expiry.
+                return (string?)null;
+            }
+            catch (ObjectDisposedException)
+            {
+                return (string?)null;
+            }
+            catch (Exception ex)
+            {
+                return ex.Message;
+            }
+            finally
+            {
+                try { proc.StandardInput.Close(); } catch { }
+            }
+        });
+
+        try
+        {
+            await Task.WhenAll(stdinTask, exitTask, stdoutTask, stderrTask).WaitAsync(deadlineToken).ConfigureAwait(false);
+            return (true, await stdoutTask.ConfigureAwait(false), await stderrTask.ConfigureAwait(false), await stdinTask.ConfigureAwait(false));
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, string.Empty, string.Empty, null);
+        }
+    }
+
+    internal static (bool ConfirmedExited, string? FailureDetail) TerminateProcessTreeAndConfirmExit(
+        Process proc,
+        int waitExitMs = 1500)
+    {
+        if (SafeHasExited(proc))
+        {
+            return (true, null);
+        }
+
+        Exception? killEx = null;
+        try
+        {
+            proc.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex)
+        {
+            killEx = ex;
+        }
+
+        var waitReturnedTrue = false;
+        Exception? waitEx = null;
+        try
+        {
+            waitReturnedTrue = proc.WaitForExit(waitExitMs);
+        }
+        catch (Exception ex)
+        {
+            waitEx = ex;
+        }
+
+        var hasExitedAfter = SafeHasExited(proc);
+        return EvaluateProcessTerminationOutcome(
+            hasExitedBeforeKill: false,
+            killException: killEx,
+            waitForExitReturnedTrue: waitReturnedTrue,
+            waitException: waitEx,
+            hasExitedAfterWait: hasExitedAfter,
+            waitExitMs: waitExitMs);
+    }
+
+    internal static (bool ConfirmedExited, string? FailureDetail) EvaluateProcessTerminationOutcome(
+        bool hasExitedBeforeKill,
+        Exception? killException,
+        bool waitForExitReturnedTrue,
+        Exception? waitException,
+        bool hasExitedAfterWait,
+        int waitExitMs)
+    {
+        if (hasExitedBeforeKill || (waitForExitReturnedTrue && hasExitedAfterWait))
+        {
+            return (true, null);
+        }
+
+        if (hasExitedAfterWait && waitException is null)
+        {
+            return (true, null);
+        }
+
+        var parts = new List<string>();
+        if (killException is not null)
+        {
+            parts.Add($"Kill failed ({killException.GetType().Name}: {killException.Message})");
+        }
+        if (waitException is not null)
+        {
+            parts.Add($"WaitForExit failed ({waitException.GetType().Name}: {waitException.Message})");
+        }
+        if (!waitForExitReturnedTrue)
+        {
+            parts.Add($"WaitForExit({waitExitMs} ms) timed out");
+        }
+        if (!hasExitedAfterWait)
+        {
+            parts.Add("process HasExited is still false");
+        }
+
+        return (false, string.Join("; ", parts));
+    }
+
+    private static bool SafeHasExited(Process proc)
+    {
+        try
+        {
+            return proc.HasExited;
+        }
+        catch
+        {
+            return false;
         }
     }
 }
