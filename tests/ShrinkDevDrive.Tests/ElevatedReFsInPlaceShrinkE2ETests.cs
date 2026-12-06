@@ -91,9 +91,12 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
             {
                 File.Delete(fp);
             }
-            // Wait until refs.sys commits asynchronous extent deallocations for the 1.75 GiB deleted filler before dismount
+            // Wait until refs.sys commits asynchronous extent deallocations for the 1.75 GiB deleted filler,
+            // then advance BOTH Active and Standby checkpoints past the deleted fillers before final dismount.
             try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
-            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountDir, freeBeforeDelete, (ulong)fillerPaths.Count * 64 * MiB);
+            VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountDir, freeBeforeDelete, (ulong)fillerPaths.Count * 64 * MiB, timeoutMs: 20000, minReclaimedRatio: 0.95);
+            ReFsInPlaceE2EHelpers.AdvanceReFsDualCheckpoints(sandbox, vol.VolumeGuidPath, mountDir);
 
             sandbox.VolumeService.RemoveMountPoint(mountDir);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
@@ -1272,7 +1275,8 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
             }
             try { sandbox.VolumeService.ReTrimVolume(vol.VolumeGuidPath); } catch { /* best effort */ }
             VhdxTestSandbox.TryFlushVolumeBuffers(vol.VolumeGuidPath);
-            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB, timeoutMs: 15000, minReclaimedRatio: 0.95);
+            VhdxTestSandbox.WaitForReFsFreeSpaceCommit(mountInit, freeBeforeDelete, (ulong)fillers.Count * 64 * MiB, timeoutMs: 20000, minReclaimedRatio: 0.95);
+            ReFsInPlaceE2EHelpers.AdvanceReFsDualCheckpoints(sandbox, vol.VolumeGuidPath, mountInit);
 
             sandbox.VolumeService.RemoveMountPoint(mountInit);
             sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
@@ -1666,6 +1670,26 @@ internal static class ReFsInPlaceE2EHelpers
     {
         using var fs = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(fs));
+    }
+
+    /// <summary>
+    /// Forces a clean dismount + remount + tiny write/delete cycle before the caller's final dismount
+    /// so Windows <c>refs.sys</c> advances BOTH Active and Standby Checkpoints past recently deleted
+    /// filler extents (preventing Standby CHKP from still pinning deleted low-region filler bands).
+    /// </summary>
+    public static void AdvanceReFsDualCheckpoints(VhdxTestSandbox sandbox, string volumeGuidPath, string mountDir)
+    {
+        sandbox.VolumeService.FlushAndDismountVolume(volumeGuidPath);
+        sandbox.WaitForMountPointReady(mountDir, expectedVolumeGuid: volumeGuidPath);
+
+        var sentinel = Path.Combine(mountDir, ".refs-chkp-advance.tmp");
+        using (var fs = new FileStream(sentinel, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            fs.Write(new byte[4096]);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Delete(sentinel);
+        VhdxTestSandbox.TryFlushVolumeBuffers(volumeGuidPath);
     }
 
     public static string QueryRecentReFsErrorEvents(DateTime startUtc)
