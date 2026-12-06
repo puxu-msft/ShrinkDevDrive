@@ -65,14 +65,14 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.True(locksResp.Ok, locksResp.ErrorMessage);
         Assert.False(locksResp.Data!.Value.GetProperty("isAttached").GetBoolean());
 
-        // 1c. terminateProcess refuses protected system/self PIDs safely in-process (bound to target + creationTimeFileTime, SR-15)
-        var selfCreation = ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(Environment.ProcessId) ?? 1L;
+        // 1c. terminateProcess without host confirmation snapshot is rejected (SR-20)
+        var selfCreation = (ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(Environment.ProcessId) ?? 1L).ToString(System.Globalization.CultureInfo.InvariantCulture);
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
             new BridgeRequest("r-term-self", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(detachedVhdx, Environment.ProcessId, selfCreation))),
             IpcFrameCodec.JsonOptions));
         var termResp = Assert.Single(outbound, m => m.RequestId == "r-term-self");
-        Assert.True(termResp.Ok);
-        Assert.False(termResp.Data!.Value.GetProperty("terminated").GetBoolean());
+        Assert.False(termResp.Ok);
+        Assert.Equal("CONFIRMATION_SNAPSHOT_REQUIRED", termResp.ErrorCode);
 
         // 2. Native picker + theme actions
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest("r1", "pickVhdxFile"), IpcFrameCodec.JsonOptions));
@@ -143,9 +143,17 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.Equal(1UL * 1024 * 1024 * 1024,
             inspectMsg.Data!.Value.GetProperty("report").GetProperty("diskInfo").GetProperty("virtualSizeBytes").GetUInt64());
 
-        // 2. Compact (detached + no-retrim) routed through real shrinkdevdrive.exe worker over Named Pipe with streamed progress + log
+        // 2. PlanCompact -> host issues one-time ConfirmationSnapshotId -> Compact routed through real shrinkdevdrive.exe worker over Named Pipe
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
-            new BridgeRequest("req-compact", "compact", IpcFrameCodec.SerializePayloadToElement(new BridgeCompactPayload(vhdxPath, ReTrimBeforeCompact: false, ZeroScan: true))),
+            new BridgeRequest("req-plan-compact", "planCompact", IpcFrameCodec.SerializePayloadToElement(new BridgeCompactPayload(vhdxPath, ReTrimBeforeCompact: false, ZeroScan: true))),
+            IpcFrameCodec.JsonOptions));
+        var planCompactResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-plan-compact");
+        Assert.True(planCompactResp.Ok, planCompactResp.ErrorMessage);
+        var compactSnapId = planCompactResp.Data!.Value.GetProperty("confirmationSnapshot").GetProperty("snapshotId").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(compactSnapId));
+
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-compact", "compact", IpcFrameCodec.SerializePayloadToElement(new BridgeCompactPayload(vhdxPath, ReTrimBeforeCompact: false, ZeroScan: true, ConfirmationSnapshotId: compactSnapId))),
             IpcFrameCodec.JsonOptions));
 
         var compactResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-compact");
@@ -153,7 +161,7 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.Contains(outbound, m => m.Type == "progress" && m.RequestId == "req-compact");
         Assert.Contains(outbound, m => m.Type == "log" && m.RequestId == "req-compact");
 
-        // 3. Recovery scan + apply via real worker
+        // 3. Recovery scan + identity-bound manifest apply via real worker (SR-20 & SR-21)
         var recDir = Path.Combine(_tempDir, "rec");
         Directory.CreateDirectory(recDir);
         var orig = Path.Combine(recDir, "disk.vhdx");
@@ -171,15 +179,56 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.True(scanResp.Ok, scanResp.ErrorMessage);
         Assert.Equal(1, scanResp.Data!.Value.GetProperty("journals").GetArrayLength());
 
-        // Rollback + cleanup detached files via worker (non-elevated override: Elevated=false when files are not attached)
+        var recSnap = scanResp.Data!.Value.GetProperty("recoveryConfirmationSnapshot");
+        var recSnapId = recSnap.GetProperty("snapshotId").GetString();
+        var approvedItems = recSnap.GetProperty("approvedRecoveryItems").Deserialize<List<RecoveryApprovedItem>>(IpcFrameCodec.JsonOptions);
+        Assert.NotNull(approvedItems);
+        Assert.Single(approvedItems!);
+
+        // Rollback swap journal via worker using host-issued snapshot + identity-bound manifest
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
-            new BridgeRequest("req-rec-apply", "recoverApply", IpcFrameCodec.SerializePayloadToElement(new BridgeRecoverApplyPayload(recDir, Rollback: true, CleanupStaging: true, DeleteJournal: true, Elevated: false))),
+            new BridgeRequest("req-rec-apply", "recoverApply", IpcFrameCodec.SerializePayloadToElement(
+                new BridgeRecoverApplyPayload(
+                    recDir,
+                    Rollback: true,
+                    CleanupStaging: false,
+                    DeleteJournal: true,
+                    Elevated: false,
+                    ApprovedManifest: new RecoveryApprovalManifest(ApprovedItems: approvedItems),
+                    ConfirmationSnapshotId: recSnapId))),
             IpcFrameCodec.JsonOptions));
         var applyResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-rec-apply");
         Assert.True(applyResp.Ok, applyResp.ErrorMessage);
         Assert.Equal("ORIGINAL-GOOD", File.ReadAllText(orig));
-        Assert.False(File.Exists(staging));
+        Assert.True(File.Exists(staging));
         Assert.False(File.Exists(journalPath));
+
+        // Second scan discovers restored orphan staging file -> clean up with fresh snapshot + identity-bound manifest
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-rec-scan2", "recoverScan", IpcFrameCodec.SerializePayloadToElement(new BridgeRecoverScanPayload(recDir))),
+            IpcFrameCodec.JsonOptions));
+        var scanResp2 = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-rec-scan2");
+        Assert.True(scanResp2.Ok, scanResp2.ErrorMessage);
+        var recSnap2 = scanResp2.Data!.Value.GetProperty("recoveryConfirmationSnapshot");
+        var recSnapId2 = recSnap2.GetProperty("snapshotId").GetString();
+        var approvedItems2 = recSnap2.GetProperty("approvedRecoveryItems").Deserialize<List<RecoveryApprovedItem>>(IpcFrameCodec.JsonOptions);
+        Assert.NotNull(approvedItems2);
+        Assert.Single(approvedItems2!);
+
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-rec-clean", "recoverApply", IpcFrameCodec.SerializePayloadToElement(
+                new BridgeRecoverApplyPayload(
+                    recDir,
+                    Rollback: false,
+                    CleanupStaging: true,
+                    DeleteJournal: false,
+                    Elevated: false,
+                    ApprovedManifest: new RecoveryApprovalManifest(ApprovedItems: approvedItems2),
+                    ConfirmationSnapshotId: recSnapId2))),
+            IpcFrameCodec.JsonOptions));
+        var cleanResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-rec-clean");
+        Assert.True(cleanResp.Ok, cleanResp.ErrorMessage);
+        Assert.False(File.Exists(staging));
     }
 
     [Fact]
@@ -206,7 +255,8 @@ public sealed class AppBridgeDispatcherTests : IDisposable
             j.Flush();
         }
 
-        // Write checkpoint with intentionally mismatched SequenceNumber so real non-elevated worker rejects with RESUME_FINGERPRINT_MISMATCH
+        // Write matching checkpoint first so recoverScan issues a valid resumeConfirmationSnapshot,
+        // THEN mutate the VHDX header sequence before calling resume so real non-elevated worker detects RESUME_FINGERPRINT_MISMATCH!
         using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPath))
         {
             ShrinkResumeCheckpoint.SaveAtomic(cpPath, new ShrinkResumeCheckpoint(
@@ -219,7 +269,7 @@ public sealed class AppBridgeDispatcherTests : IDisposable
                 UndoJournalPath: undoPath,
                 UndoJournalValidLengthBytes: new FileInfo(undoPath).Length,
                 Phase: ShrinkResumePhase.Stage1RelocatingContainers,
-                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber + 777,
+                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
                 ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
                 ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
                 ExpectedHostFileLength: ro.HostFileSizeBytes,
@@ -252,9 +302,24 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.True(pauseResp.Ok);
         Assert.False(pauseResp.Data!.Value.GetProperty("paused").GetBoolean());
 
-        // 2. resume action runs non-elevated worker and surfaces RESUME_FINGERPRINT_MISMATCH
+        // 2. recoverScan issues one-time resumeConfirmationSnapshot for this checkpoint
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
-            new BridgeRequest("req-resume", "resume", IpcFrameCodec.SerializePayloadToElement(new BridgeResumePayload(cpPath))),
+            new BridgeRequest("req-resume-scan", "recoverScan", IpcFrameCodec.SerializePayloadToElement(new BridgeRecoverScanPayload(cpPath))),
+            IpcFrameCodec.JsonOptions));
+        var scanResumeResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-resume-scan");
+        Assert.True(scanResumeResp.Ok, scanResumeResp.ErrorMessage);
+        var resumeSnapId = scanResumeResp.Data!.Value.GetProperty("resumeConfirmationSnapshots").GetProperty(cpPath).GetProperty("snapshotId").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(resumeSnapId));
+
+        // Mutate the VHDX header sequence number in-place (preserving FileId) so worker rejects with RESUME_FINGERPRINT_MISMATCH
+        using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+        {
+            rw.EnsurePreWriteGuidBarrier(dataContentChanging: true);
+        }
+
+        // 3. resume action runs non-elevated worker and surfaces RESUME_FINGERPRINT_MISMATCH
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-resume", "resume", IpcFrameCodec.SerializePayloadToElement(new BridgeResumePayload(cpPath, ConfirmationSnapshotId: resumeSnapId))),
             IpcFrameCodec.JsonOptions));
         var resumeResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-resume");
         Assert.False(resumeResp.Ok);

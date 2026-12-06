@@ -384,7 +384,9 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
         var rogueWorkerTask = Task.Run(async () =>
         {
             using var wl = new SemaphoreSlim(1, 1);
-            await IpcFrameCodec.WriteFrameAsync(client, new IpcAuthFrame("auth", authToken), wl);
+            var clientNonce = IpcFrameCodec.GenerateNonceHex();
+            var clientProof = IpcFrameCodec.ComputeClientAuthProof(authToken, clientNonce);
+            await IpcFrameCodec.WriteFrameAsync(client, new IpcAuthFrame("auth", clientNonce, clientProof), wl);
             _ = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(client); // auth_ok
             var req = await IpcFrameCodec.ReadFrameAsync<IpcRequestFrame>(client);
             // Flood progress events continuously without ever sending a terminal frame!
@@ -769,8 +771,17 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
         Assert.Contains("CONFIRMATION_SNAPSHOT_DRIFT", driftResp.ErrorMessage, StringComparison.OrdinalIgnoreCase);
 
         // SR-24: Per-target exclusive operation lease + duplicate RequestId rejection!
+        // First issue a valid terminateConfirmationSnapshot via inspectLocks (SR-20)
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-locks", "inspectLocks", IpcFrameCodec.SerializePayloadToElement(new BridgeInspectLocksPayload(vhdxPath))),
+            IpcFrameCodec.JsonOptions));
+        var locksResp = Assert.Single(outbound, m => m.RequestId == "req-locks");
+        Assert.True(locksResp.Ok, locksResp.ErrorMessage);
+        var termSnapId = locksResp.Data!.Value.GetProperty("terminateConfirmationSnapshots").GetProperty("12345:133500000000000000").GetProperty("snapshotId").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(termSnapId));
+
         var firstTask = dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
-            new BridgeRequest("req-active", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(vhdxPath, 12345, 133500000000000000L))),
+            new BridgeRequest("req-active", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(vhdxPath, 12345, "133500000000000000", ExpectedProcessName: "proc", ConfirmationSnapshotId: termSnapId))),
             IpcFrameCodec.JsonOptions));
         Assert.True(entered.Wait(3000));
         Assert.True(dispatcher.HasActiveMutatingOperations);
@@ -940,7 +951,22 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
         public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false) => new(
             new VirtualDiskInfo(vhdxPath, VirtualDiskFormat.Vhdx, VirtualDiskAllocationType.Dynamic, 64UL * 1024 * 1024, 4UL * 1024 * 1024, 4UL * 1024 * 1024, 32 * 1024 * 1024, 512, 4096, Guid.NewGuid(), Guid.NewGuid(), true, false, 0, null),
             false, null, null, [], null);
-        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null) => throw new NotSupportedException();
+        public VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null) => new(
+            InputPath: vhdxOrVolumePath,
+            VhdxPath: vhdxOrVolumePath,
+            IsAttached: true,
+            PhysicalDrivePath: @"\\.\PhysicalDrive9",
+            IsAdministrator: true,
+            HasElevatedHandleScanPrivilege: true,
+            Volumes: [],
+            OccupyingProcesses: [new OccupyingProcessInfo(12345, "proc", null, null, "Stub", CreationTimeFileTime: 133500000000000000L)],
+            Reasons: [],
+            UninspectableProcessCount: 0,
+            UninspectableProcesses: [],
+            RequiresElevationForFullHandleScan: false,
+            AnyVolumeInUse: true,
+            CanForceDismount: true,
+            ForceDismountSafetyBlockers: []);
         public TerminatedProcessOutcome TerminateOccupyingProcess(string vhdxOrVolumePath, TerminateProcessTarget target, string? stagingDirectory = null, CancellationToken cancellationToken = default)
         {
             entered.Set();

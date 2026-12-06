@@ -11,7 +11,9 @@ public sealed record WorkerLaunchOptions(
     string WorkerExecutablePath,
     bool Elevated = false,
     TimeSpan? ConnectTimeout = null,
-    string? TokenDirectory = null);
+    string? TokenDirectory = null,
+    TimeSpan? WorkerExitTimeout = null,
+    bool HostLeaseAcquired = false);
 
 public sealed record WorkerExecutionOutcome(
     bool Success,
@@ -23,7 +25,8 @@ public sealed record WorkerExecutionOutcome(
     PrivilegeHardeningReport? WorkerPrivileges,
     IReadOnlyList<IpcProgressPayload> ProgressHistory,
     IReadOnlyList<IpcLogPayload> Logs,
-    WorkerTerminalState TerminalState = WorkerTerminalState.Unknown)
+    WorkerTerminalState TerminalState = WorkerTerminalState.Unknown,
+    bool WorkerProcessExited = true)
 {
     public T? DeserializeResult<T>() =>
         Result is { } elem ? elem.Deserialize<T>(IpcFrameCodec.JsonOptions) : default;
@@ -31,13 +34,15 @@ public sealed record WorkerExecutionOutcome(
 
 /// <summary>
 /// Host-side Named Pipe IPC server and short-lived worker launcher (supports both non-elevated
-/// and UAC-elevated `Verb = "runas"` workers with zero local TCP ports, peer PID/SID verification,
-/// async bounded control-frame delivery, and overall cancel/pause terminal-state deadlines, SR-18 &amp; SR-26).
+/// and UAC-elevated `Verb = "runas"` workers with zero local TCP ports, local-only PIPE_REJECT_REMOTE_CLIENTS,
+/// mutual HMAC-SHA256 challenge-response handshake, peer PID/SessionId/SID verification,
+/// async bounded control-frame delivery, and verified worker-exit terminal-state barriers, SR-18 &amp; SR-26).
 /// </summary>
 public sealed class WorkerIpcClient
 {
     private const int Win32ErrorCancelled = 1223;
     private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultWorkerExitTimeout = TimeSpan.FromSeconds(5);
 
     public async Task<WorkerExecutionOutcome> ExecuteAsync(
         IpcCommand command,
@@ -58,59 +63,104 @@ public sealed class WorkerIpcClient
         Process? workerProcess = null;
         try
         {
-            using var server = PipeSecurityHelper.CreateRestrictedServerStream(pipeName);
             var needUac = launchOptions.Elevated && !PrivilegeManager.IsAdministrator();
-            workerProcess = LaunchWorkerProcess(launchOptions, pipeName, tokenFilePath);
+            WorkerExecutionOutcome outcome;
 
-            var connectTimeout = launchOptions.ConnectTimeout ?? TimeSpan.FromSeconds(launchOptions.Elevated ? 60 : 15);
-            await WaitForWorkerConnectionAsync(server, workerProcess, connectTimeout, cancellationToken).ConfigureAwait(false);
+            using (var server = PipeSecurityHelper.CreateRestrictedServerStream(pipeName))
+            {
+                workerProcess = LaunchWorkerProcess(launchOptions, pipeName, tokenFilePath);
 
-            // SR-26: Verify local peer PID immediately on connect (exact match on non-UAC direct spawn),
-            // then verify peer SID via ImpersonateNamedPipeClient right after reading the auth frame (before auth_ok)!
-            _ = PipeSecurityHelper.VerifyConnectedPipeClientPid(server, expectedChildPid: needUac ? null : workerProcess.Id);
+                var connectTimeout = launchOptions.ConnectTimeout ?? TimeSpan.FromSeconds(launchOptions.Elevated ? 60 : 15);
+                await WaitForWorkerConnectionAsync(server, workerProcess, connectTimeout, cancellationToken).ConfigureAwait(false);
 
-            var request = new IpcRequestFrame(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: command,
-                Payload: IpcFrameCodec.SerializePayloadToElement(payload));
+                // SR-26: Verify local peer PID (exact match on non-UAC direct spawn) AND SessionId immediately on connect,
+                // then verify peer User SID (+ Admin role on elevated) and one-time token consumption right after reading auth frame!
+                _ = PipeSecurityHelper.VerifyConnectedPipeClientPid(server, expectedChildPid: needUac ? null : workerProcess.Id);
+                _ = PipeSecurityHelper.VerifyConnectedPipeClientSessionId(server);
 
-            return await RunServerSessionAsync(
-                server,
-                authToken,
-                request,
-                onProgress,
-                onLog,
-                cancellationToken,
-                pauseToken,
-                afterAuthReadHook: () => PipeSecurityHelper.VerifyConnectedPipePeerSid(server)).ConfigureAwait(false);
+                var request = new IpcRequestFrame(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: command,
+                    Payload: IpcFrameCodec.SerializePayloadToElement(payload),
+                    HostLeaseAcquired: launchOptions.HostLeaseAcquired);
+
+                outcome = await RunServerSessionAsync(
+                    server,
+                    authToken,
+                    request,
+                    onProgress,
+                    onLog,
+                    cancellationToken,
+                    pauseToken,
+                    pipeContext: pipeName,
+                    afterAuthReadHook: () =>
+                    {
+                        PipeSecurityHelper.VerifyConnectedPipePeerSid(server, requireElevated: needUac);
+                        if (File.Exists(tokenFilePath))
+                        {
+                            throw new UnauthorizedAccessException(
+                                "Refusing IPC connection: one-time token file was not exclusively consumed and destroyed by the connecting worker.");
+                        }
+                    }).ConfigureAwait(false);
+            }
+
+            // SR-18: Wait for the child worker process to actually exit and CHECK the boolean WaitForExit result!
+            // If the worker did not exit within the deadline, surface WorkerStillRunning so callers retain leases & warn honestly.
+            var exitTimeout = launchOptions.WorkerExitTimeout ?? DefaultWorkerExitTimeout;
+            var exitedConfirmed = WaitForProcessExitConfirmed(workerProcess, exitTimeout);
+            return ApplyWorkerExitOutcome(outcome, exitedConfirmed);
         }
         finally
         {
             PipeSecurityHelper.SecureDeleteTokenFile(tokenFilePath);
-            if (workerProcess is not null)
-            {
-                try
-                {
-                    if (!workerProcess.HasExited)
-                    {
-                        workerProcess.WaitForExit(3000);
-                    }
-                }
-                catch
-                {
-                    // Ignore wait errors on elevated processes.
-                }
-                finally
-                {
-                    workerProcess.Dispose();
-                }
-            }
+            workerProcess?.Dispose();
         }
     }
 
+    internal static bool WaitForProcessExitConfirmed(Process workerProcess, TimeSpan timeout)
+    {
+        try
+        {
+            if (workerProcess.HasExited)
+            {
+                return true;
+            }
+            var ms = Math.Clamp((int)timeout.TotalMilliseconds, 0, int.MaxValue);
+            return workerProcess.WaitForExit(ms) && workerProcess.HasExited;
+        }
+        catch
+        {
+            // Cannot verify exit status (e.g., restricted handle on elevated worker) -> never assume exited!
+            return false;
+        }
+    }
+
+    internal static WorkerExecutionOutcome ApplyWorkerExitOutcome(WorkerExecutionOutcome outcome, bool workerProcessExited)
+    {
+        if (workerProcessExited)
+        {
+            return outcome with { WorkerProcessExited = true };
+        }
+
+        var messageSuffix = "Worker process did not exit within the verification deadline; underlying operation state may still be in progress. Transaction artifacts and target leases are retained.";
+        var combinedMessage = string.IsNullOrWhiteSpace(outcome.ErrorMessage)
+            ? messageSuffix
+            : $"{outcome.ErrorMessage} {messageSuffix}";
+
+        return outcome with
+        {
+            Success = false,
+            ExitCode = outcome.ExitCode == 0 ? 1 : outcome.ExitCode,
+            ErrorCode = string.IsNullOrWhiteSpace(outcome.ErrorCode) ? "WORKER_STILL_RUNNING" : outcome.ErrorCode,
+            ErrorMessage = combinedMessage,
+            TerminalState = WorkerTerminalState.WorkerStillRunning,
+            WorkerProcessExited = false
+        };
+    }
+
     /// <summary>
-    /// Executes the authenticated NDJSON protocol over an already-connected server stream.
-    /// Exposed for deterministic unit testing of auth rejection, framing, and cancellation deadlines (SR-18).
+    /// Executes the mutually authenticated HMAC-SHA256 NDJSON protocol over an already-connected server stream.
+    /// Exposed for deterministic unit testing of mutual handshake rejection, framing, and cancellation deadlines (SR-18 &amp; SR-26).
     /// </summary>
     public static async Task<WorkerExecutionOutcome> RunServerSessionAsync(
         Stream serverStream,
@@ -122,23 +172,44 @@ public sealed class WorkerIpcClient
         CancellationToken pauseToken = default,
         TimeSpan? cancelGraceTimeout = null,
         TimeSpan? pauseGraceTimeout = null,
-        Action? afterAuthReadHook = null)
+        Action? afterAuthReadHook = null,
+        string pipeContext = "")
     {
         using var writeLock = new SemaphoreSlim(1, 1);
 
+        // SR-26: Mutual HMAC-SHA256 challenge-response handshake (no raw auth token on the wire!)
         var authFrame = await IpcFrameCodec.ReadFrameAsync<IpcAuthFrame>(serverStream, cancellationToken: cancellationToken).ConfigureAwait(false);
         // Verify peer SID via ImpersonateNamedPipeClient now that the first pipe read completed (before auth_ok!)
         afterAuthReadHook?.Invoke();
         if (authFrame is null
             || !string.Equals(authFrame.Type, "auth", StringComparison.OrdinalIgnoreCase)
-            || !IpcFrameCodec.VerifyAuthToken(expectedAuthToken, authFrame.AuthToken))
+            || !IpcFrameCodec.IsValidNonceHex(authFrame.ClientNonce)
+            || string.IsNullOrEmpty(authFrame.ClientProof))
         {
-            throw new UnauthorizedAccessException("IPC worker failed one-time token authentication.");
+            throw new UnauthorizedAccessException("IPC worker failed mutual HMAC challenge-response authentication (invalid auth frame).");
         }
+
+        var expectedClientProof = IpcFrameCodec.ComputeClientAuthProof(expectedAuthToken, authFrame.ClientNonce!, pipeContext);
+        if (!IpcFrameCodec.VerifyAuthProof(expectedClientProof, authFrame.ClientProof))
+        {
+            throw new UnauthorizedAccessException("IPC worker failed mutual HMAC-SHA256 proof verification.");
+        }
+
+        var serverNonce = IpcFrameCodec.GenerateNonceHex();
+        var serverProof = IpcFrameCodec.ComputeServerAuthProof(
+            expectedAuthToken,
+            authFrame.ClientNonce!,
+            serverNonce,
+            request.RequestId,
+            pipeContext);
 
         await IpcFrameCodec.WriteFrameAsync(
             serverStream,
-            new IpcEventFrame(Type: "auth_ok", RequestId: request.RequestId),
+            new IpcEventFrame(
+                Type: "auth_ok",
+                RequestId: request.RequestId,
+                ServerNonce: serverNonce,
+                ServerProof: serverProof),
             writeLock,
             cancellationToken).ConfigureAwait(false);
 
@@ -206,8 +277,6 @@ public sealed class WorkerIpcClient
             IpcEventFrame? ev;
             try
             {
-                // Read is bound to the single overall readDeadlineCts — an in-flight read immediately aborts
-                // when the overall cancel/pause grace budget expires, even if the worker floods progress frames or stalls!
                 ev = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(
                     serverStream,
                     cancellationToken: readDeadlineCts.Token).ConfigureAwait(false);
@@ -277,16 +346,18 @@ public sealed class WorkerIpcClient
                     WorkerPrivileges: ev.PrivilegeHardening,
                     ProgressHistory: progressList,
                     Logs: logs,
-                    TerminalState: ev.TerminalState ?? WorkerTerminalState.Committed);
+                    TerminalState: ev.TerminalState ?? WorkerTerminalState.Completed);
             }
 
             if (string.Equals(ev.Type, "error", StringComparison.OrdinalIgnoreCase))
             {
+                // R2-09: NEVER fabricate RolledBack when the worker did not supply an explicit TerminalState!
                 var inferredState = ev.TerminalState ?? ev.ErrorCode switch
                 {
-                    "SHRINK_PAUSED" => WorkerTerminalState.Paused,
-                    "CANCELLED" => WorkerTerminalState.RolledBack,
-                    "PRIVILEGE_HARDENING_FAILED" or "ELEVATION_REQUIRED" or "VOLUME_IN_USE" or "INVALID_INPUT" => WorkerTerminalState.Rejected,
+                    "SHRINK_PAUSED" or "PAUSED" => WorkerTerminalState.Paused,
+                    "PRIVILEGE_HARDENING_FAILED" or "ELEVATION_REQUIRED" or "VOLUME_IN_USE" or "INVALID_INPUT"
+                        or "RECOVERY_MANIFEST_REQUIRED" or "TARGET_OPERATION_IN_PROGRESS" => WorkerTerminalState.Rejected,
+                    "CANCELLED" => WorkerTerminalState.Unknown,
                     _ => WorkerTerminalState.RecoveryRequired
                 };
                 return new WorkerExecutionOutcome(

@@ -39,7 +39,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         "resume",
         "detach",
         "terminateprocess",
-        "recoverapply"
+        "recoverapply",
+        "rollback"
     };
 
     private sealed class ActiveOperationTokens : IDisposable
@@ -54,6 +55,8 @@ public sealed class AppBridgeDispatcher : IDisposable
         public CancellationToken CancelToken => _cancelCts.Token;
         public CancellationToken PauseToken => _pauseCts.Token;
         public Task CompletionTask => _completionTcs.Task;
+        public WorkerTerminalState? LastObservedTerminalState { get; set; }
+        public bool WorkerExitConfirmed { get; set; } = true;
 
         public ActiveOperationTokens(string action)
         {
@@ -107,8 +110,12 @@ public sealed class AppBridgeDispatcher : IDisposable
     private readonly Func<PrivilegeActivationResult> _privilegeProvider;
     private readonly string? _tokenDirectory;
     private readonly ConcurrentDictionary<string, ActiveOperationTokens> _activeOperations = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _targetLeases = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CrossProcessTargetLease.CrossProcessTargetLeaseHandle> _retainedUnknownLeases = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ExecutionConfirmationSnapshot> _issuedSnapshots = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _latestGenerationByScope = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedSnapshotIds = new(StringComparer.Ordinal);
+    private long _planGeneration;
+    private int _shuttingDown;
 
     public AppBridgeDispatcher(
         Action<string> postMessageJson,
@@ -141,6 +148,16 @@ public sealed class AppBridgeDispatcher : IDisposable
     public bool HasActiveOperations => !_activeOperations.IsEmpty;
 
     public bool HasActiveMutatingOperations => _activeOperations.Values.Any(v => MutatingActions.Contains(v.Action));
+
+    public bool IsShuttingDown => Volatile.Read(ref _shuttingDown) != 0;
+
+    public bool HasUnsettledOrRunningWorkers => !_retainedUnknownLeases.IsEmpty;
+
+    /// <summary>
+    /// Opens the shutdown admission gate (SR-24): immediately rejects any newly arriving or queued mutating
+    /// bridge requests so no write can start while the host window is closing.
+    /// </summary>
+    public void BeginShutdown() => Interlocked.Exchange(ref _shuttingDown, 1);
 
     public static bool ShouldElevateInspect(bool attachReadOnly) => attachReadOnly;
 
@@ -232,18 +249,34 @@ public sealed class AppBridgeDispatcher : IDisposable
 
     /// <summary>
     /// Waits up to <paramref name="timeout"/> for all currently tracked operations to reach a settled terminal state (SR-18).
-    /// Returns true if all active operations settled before the timeout, false if any remain running/unknown.
+    /// Returns true ONLY when all active operations settled AND no unknown/still-running worker leases remain.
     /// </summary>
     public async Task<bool> WaitForActiveOperationsAsync(TimeSpan timeout)
     {
-        var tasks = _activeOperations.Values.Select(v => v.CompletionTask).ToArray();
-        if (tasks.Length == 0)
+        var result = await WaitForActiveOperationsWithStatusAsync(timeout).ConfigureAwait(false);
+        return result.AllSettled && !result.AnyUnknownOrStillRunning;
+    }
+
+    public async Task<ShutdownWaitResult> WaitForActiveOperationsWithStatusAsync(TimeSpan timeout)
+    {
+        var snapshot = _activeOperations.ToArray();
+        var tasks = snapshot.Select(kv => kv.Value.CompletionTask).ToArray();
+        var allSettled = true;
+        if (tasks.Length > 0)
         {
-            return true;
+            var all = Task.WhenAll(tasks);
+            var finished = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+            allSettled = finished == all;
         }
-        var all = Task.WhenAll(tasks);
-        var finished = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
-        return finished == all;
+
+        var unsettled = _activeOperations.Values.Select(v => v.Action).ToList();
+        var anyUnknown = !allSettled
+            || HasUnsettledOrRunningWorkers
+            || snapshot.Any(kv =>
+                !kv.Value.WorkerExitConfirmed
+                || kv.Value.LastObservedTerminalState is WorkerTerminalState.Unknown or WorkerTerminalState.WorkerStillRunning);
+
+        return new ShutdownWaitResult(allSettled && unsettled.Count == 0, anyUnknown, unsettled);
     }
 
     public async Task HandleRawMessageAsync(string rawJson)
@@ -296,6 +329,20 @@ public sealed class AppBridgeDispatcher : IDisposable
             return;
         }
 
+        var isMutating = MutatingActions.Contains(request.Action);
+
+        // SR-24: Reject newly arriving or queued mutating requests once shutdown gate is closed!
+        if (isMutating && IsShuttingDown)
+        {
+            PostError(
+                request.RequestId,
+                5,
+                "APP_SHUTTING_DOWN",
+                $"Refusing mutating action '{request.Action}': application shutdown is in progress.",
+                terminalState: WorkerTerminalState.Rejected);
+            return;
+        }
+
         // SR-24: Reject duplicate RequestId via TryAdd (never overwrite an active CTS!)
         var tokens = new ActiveOperationTokens(request.Action);
         if (!_activeOperations.TryAdd(request.RequestId, tokens))
@@ -305,34 +352,46 @@ public sealed class AppBridgeDispatcher : IDisposable
             return;
         }
 
-        string? acquiredLeaseKey = null;
+        CrossProcessTargetLease.CrossProcessTargetLeaseHandle? leaseHandle = null;
         try
         {
-            // SR-24: Acquire per-target exclusive operation lease for ALL mutating actions (keyed by FileIdentity or canonical path)!
-            if (MutatingActions.Contains(request.Action))
+            // Double-check shutdown gate AFTER registration to close any race with BeginShutdown()!
+            if (isMutating && IsShuttingDown)
             {
-                var leaseKey = TryResolveLeaseKey(request);
-                if (!string.IsNullOrEmpty(leaseKey))
+                PostError(
+                    request.RequestId,
+                    5,
+                    "APP_SHUTTING_DOWN",
+                    $"Refusing mutating action '{request.Action}': application shutdown is in progress.",
+                    terminalState: WorkerTerminalState.Rejected);
+                return;
+            }
+
+            // SR-24: Acquire cross-process named-mutex target lease (keyed by OS FileIdentity + linked sidecar targets)
+            // for ALL mutating actions across App, Worker, and CLI!
+            if (isMutating)
+            {
+                var leaseKeys = ResolveLeaseKeysForRequest(request);
+                if (leaseKeys.Count > 0)
                 {
-                    if (!_targetLeases.TryAdd(leaseKey, request.RequestId))
+                    if (!CrossProcessTargetLease.TryAcquire(leaseKeys, out leaseHandle, out var conflictingKey))
                     {
-                        _targetLeases.TryGetValue(leaseKey, out var existingReqId);
                         PostError(
                             request.RequestId,
                             4,
                             "TARGET_OPERATION_IN_PROGRESS",
-                            $"Target disk/path already has an active mutating operation (request '{existingReqId}'). Wait for it to finish before starting '{request.Action}'.",
+                            $"Target disk/artifact ({conflictingKey}) already has an active mutating operation in this or another ShrinkDevDrive process. Wait for it to finish before starting '{request.Action}'.",
                             terminalState: WorkerTerminalState.Rejected);
                         return;
                     }
-                    acquiredLeaseKey = leaseKey;
                 }
             }
 
-            await DispatchActionAsync(request, tokens.CancelToken, tokens.PauseToken).ConfigureAwait(false);
+            await DispatchActionAsync(request, tokens, leaseHandle, tokens.CancelToken, tokens.PauseToken).ConfigureAwait(false);
         }
         catch (ShrinkPausedException ex)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Paused;
             var summary = new IpcPausedSummary(
                 CheckpointPath: ex.CheckpointPath,
                 VhdxPath: ex.Checkpoint.VhdxPath,
@@ -346,37 +405,69 @@ public sealed class AppBridgeDispatcher : IDisposable
         }
         catch (ResumeFingerprintMismatchException ex)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Rejected;
             PostError(request.RequestId, 2, ex.ErrorCode, ex.Message, terminalState: WorkerTerminalState.Rejected);
         }
         catch (ResumeRequiresRollbackException ex)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.RecoveryRequired;
             PostError(request.RequestId, 2, ex.ErrorCode, ex.Message, terminalState: WorkerTerminalState.RecoveryRequired);
         }
         catch (ElevationRequiredException ex)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Rejected;
             PostError(request.RequestId, 3, "ELEVATION_REQUIRED", ex.Message, terminalState: WorkerTerminalState.Rejected);
         }
         catch (VolumeInUseException ex)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Rejected;
             PostError(request.RequestId, 4, "VOLUME_IN_USE", ex.Message, ex.OccupyingProcesses, terminalState: WorkerTerminalState.Rejected);
         }
         catch (OperationCanceledException ex)
         {
-            PostError(request.RequestId, 5, "CANCELLED", string.IsNullOrWhiteSpace(ex.Message) ? "Operation cancelled." : ex.Message, terminalState: WorkerTerminalState.RolledBack);
+            // R2-09: NEVER fabricate RolledBack for local cancellation!
+            var cancelState = ex is ITerminalStateException structured
+                ? structured.TerminalState
+                : isMutating
+                    ? WorkerTerminalState.RecoveryRequired
+                    : WorkerTerminalState.Rejected;
+            tokens.LastObservedTerminalState = cancelState;
+            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "CANCELLED";
+            PostError(request.RequestId, 5, errCode, string.IsNullOrWhiteSpace(ex.Message) ? "Operation cancelled." : ex.Message, terminalState: cancelState);
+        }
+        catch (Exception ex) when (TryExtractStructuredRejectionErrorCode(ex, out var rejectionCode))
+        {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Rejected;
+            PostError(request.RequestId, 2, rejectionCode, ex.Message, terminalState: WorkerTerminalState.Rejected);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or FileNotFoundException or UnauthorizedAccessException)
         {
+            tokens.LastObservedTerminalState = WorkerTerminalState.Rejected;
             PostError(request.RequestId, 2, "INVALID_INPUT", ex.Message, terminalState: WorkerTerminalState.Rejected);
         }
         catch (Exception ex)
         {
-            PostError(request.RequestId, 1, "EXECUTION_FAILED", ex.Message, terminalState: WorkerTerminalState.RecoveryRequired);
+            var errState = ex is ITerminalStateException structured
+                ? structured.TerminalState
+                : isMutating
+                    ? WorkerTerminalState.RecoveryRequired
+                    : WorkerTerminalState.Rejected;
+            tokens.LastObservedTerminalState = errState;
+            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "EXECUTION_FAILED";
+            PostError(request.RequestId, 1, errCode, ex.Message, terminalState: errState);
         }
         finally
         {
-            if (acquiredLeaseKey is not null)
+            if (leaseHandle is not null)
             {
-                _targetLeases.TryRemove(new KeyValuePair<string, string>(acquiredLeaseKey, request.RequestId));
+                if (leaseHandle.IsRetained)
+                {
+                    _retainedUnknownLeases[request.RequestId] = leaseHandle;
+                }
+                else
+                {
+                    leaseHandle.Dispose();
+                }
             }
             _activeOperations.TryRemove(new KeyValuePair<string, ActiveOperationTokens>(request.RequestId, tokens));
             tokens.MarkCompleted();
@@ -384,11 +475,45 @@ public sealed class AppBridgeDispatcher : IDisposable
         }
     }
 
-    private static string? TryResolveLeaseKey(BridgeRequest request)
+    private static bool TryExtractStructuredRejectionErrorCode(Exception ex, out string code)
     {
-        if (request.Payload is null) return null;
-        string? rawTarget = null;
+        var msg = ex.Message ?? string.Empty;
+        foreach (var prefix in new[]
+        {
+            "CONFIRMATION_SNAPSHOT_REQUIRED",
+            "CONFIRMATION_SNAPSHOT_REPLAY",
+            "CONFIRMATION_SNAPSHOT_DRIFT",
+            "RECOVERY_MANIFEST_REQUIRED",
+            "TARGET_FILE_IDENTITY_UNAVAILABLE"
+        })
+        {
+            if (msg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                code = prefix;
+                return true;
+            }
+        }
+
+        code = string.Empty;
+        return false;
+    }
+
+    private static IReadOnlyList<string> ResolveLeaseKeysForRequest(BridgeRequest request)
+    {
+        if (request.Payload is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        var action = request.Action.Trim().ToLowerInvariant();
+        if (action is "recoverapply" or "rollback")
+        {
+            var p = IpcFrameCodec.DeserializePayload<BridgeRecoverApplyPayload>(request.Payload);
+            return CrossProcessTargetLease.ExpandLeaseKeys(p.Path, p.ApprovedManifest);
+        }
+
         var el = request.Payload.Value;
+        string? rawTarget = null;
         foreach (var prop in new[] { "vhdxPath", "checkpointOrVhdxPath", "targetVhdxOrVolumePath", "vhdxOrVolumePath", "path" })
         {
             if (el.TryGetProperty(prop, out var val) && val.ValueKind == JsonValueKind.String)
@@ -397,28 +522,44 @@ public sealed class AppBridgeDispatcher : IDisposable
                 if (!string.IsNullOrWhiteSpace(rawTarget)) break;
             }
         }
-        if (string.IsNullOrWhiteSpace(rawTarget)) return null;
-        return ComputeCanonicalTargetKey(rawTarget);
-    }
 
-    internal static string ComputeCanonicalTargetKey(string rawPath)
-    {
-        var full = Path.GetFullPath(rawPath.Trim());
-        if (File.Exists(full))
+        if (string.IsNullOrWhiteSpace(rawTarget))
         {
-            var id = FileIdentityHelper.TryGetFromPath(full);
-            if (id.IsValid)
-            {
-                return $"FID:{id.VolumeSerialNumber:X16}:{id.FileIdHigh:X16}:{id.FileIdLow:X16}";
-            }
+            return Array.Empty<string>();
         }
-        return $"PATH:{full.TrimEnd('\\').ToUpperInvariant()}";
+
+        return CrossProcessTargetLease.ExpandLeaseKeys(rawTarget);
     }
 
-    private ExecutionConfirmationSnapshot IssueConfirmationSnapshot(string action, string targetPath, string paramsFingerprint, bool forceDismount)
+    internal static string ComputeCanonicalTargetKey(string rawPath, bool allowDirectoryOrVolumeFallback = false) =>
+        CrossProcessTargetLease.ResolveStrictTargetIdentityKey(
+            rawPath,
+            allowDirectoryOrVolumeFallback: allowDirectoryOrVolumeFallback,
+            allowMissingPendingPathContract: false);
+
+    private static string BuildSnapshotScopeKey(string action, string targetIdentity, string? subScope = null) =>
+        string.IsNullOrWhiteSpace(subScope)
+            ? $"{action.ToUpperInvariant()}|{targetIdentity}"
+            : $"{action.ToUpperInvariant()}|{targetIdentity}|{subScope.ToUpperInvariant()}";
+
+    private ExecutionConfirmationSnapshot IssueConfirmationSnapshot(
+        string action,
+        string targetPath,
+        string paramsFingerprint,
+        bool forceDismount,
+        bool allowDirectoryOrVolumeFallback = false,
+        bool canForceDismount = true,
+        string? subScope = null,
+        IReadOnlyList<RecoveryApprovedItem>? approvedRecoveryItems = null)
     {
-        var full = Path.GetFullPath(targetPath);
-        var identity = ComputeCanonicalTargetKey(full);
+        var full = targetPath.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
+            ? targetPath.Trim()
+            : Path.GetFullPath(targetPath);
+        var identity = ComputeCanonicalTargetKey(full, allowDirectoryOrVolumeFallback);
+        var generation = Interlocked.Increment(ref _planGeneration);
+        var scopeKey = BuildSnapshotScopeKey(action, identity, subScope);
+        _latestGenerationByScope[scopeKey] = generation;
+
         var snapshot = new ExecutionConfirmationSnapshot(
             SnapshotId: Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant(),
             Action: action,
@@ -426,32 +567,68 @@ public sealed class AppBridgeDispatcher : IDisposable
             TargetFileIdentity: identity,
             ParametersFingerprint: paramsFingerprint,
             ForceDismount: forceDismount,
-            CreatedUtc: DateTimeOffset.UtcNow);
+            CreatedUtc: DateTimeOffset.UtcNow,
+            PlanGeneration: generation,
+            CanForceDismount: canForceDismount,
+            ApprovedRecoveryItems: approvedRecoveryItems);
 
-        if (_issuedSnapshots.Count > 64)
+        if (_issuedSnapshots.Count > 128)
         {
-            var oldest = _issuedSnapshots.OrderBy(kv => kv.Value.CreatedUtc).Take(16).Select(kv => kv.Key).ToList();
+            var oldest = _issuedSnapshots.OrderBy(kv => kv.Value.CreatedUtc).Take(32).Select(kv => kv.Key).ToList();
             foreach (var k in oldest) _issuedSnapshots.TryRemove(k, out _);
         }
         _issuedSnapshots[snapshot.SnapshotId] = snapshot;
         return snapshot;
     }
 
-    private void ValidateConfirmationSnapshotOrThrow(string? snapshotId, string action, string targetPath, string paramsFingerprint, bool forceDismount)
+    private ExecutionConfirmationSnapshot ConsumeAndValidateConfirmationSnapshotOrThrow(
+        string? snapshotId,
+        string action,
+        string targetPath,
+        string paramsFingerprint,
+        bool forceDismount,
+        bool allowDirectoryOrVolumeFallback = false,
+        string? subScope = null)
     {
+        // SR-20 & SR-28: NEVER permit mutating operations without an explicit host-issued one-time snapshot!
         if (string.IsNullOrWhiteSpace(snapshotId))
         {
-            return;
+            throw new UnauthorizedAccessException(
+                $"CONFIRMATION_SNAPSHOT_REQUIRED: Mutating action '{action}' requires a host-issued one-time ConfirmationSnapshotId from preview/Dry-Run.");
         }
 
-        if (!_issuedSnapshots.TryGetValue(snapshotId, out var snap))
+        // One-time atomic consumption: TryRemove guarantees each snapshot can be attempted AT MOST ONCE!
+        if (!_issuedSnapshots.TryRemove(snapshotId, out var snap))
+        {
+            if (_consumedSnapshotIds.ContainsKey(snapshotId))
+            {
+                throw new UnauthorizedAccessException(
+                    $"CONFIRMATION_SNAPSHOT_REPLAY: Confirmation snapshot '{snapshotId}' was already consumed and cannot be replayed. Re-run preview/Dry-Run to obtain a fresh approval snapshot.");
+            }
+
+            throw new InvalidOperationException(
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Confirmation snapshot '{snapshotId}' is missing or expired. Re-run preview/Dry-Run before executing.");
+        }
+
+        if (_consumedSnapshotIds.Count > 512)
+        {
+            var oldestConsumed = _consumedSnapshotIds.OrderBy(kv => kv.Value).Take(128).Select(kv => kv.Key).ToList();
+            foreach (var k in oldestConsumed) _consumedSnapshotIds.TryRemove(k, out _);
+        }
+        _consumedSnapshotIds[snapshotId] = DateTimeOffset.UtcNow;
+
+        var full = targetPath.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
+            ? targetPath.Trim()
+            : Path.GetFullPath(targetPath);
+        var currentIdentity = ComputeCanonicalTargetKey(full, allowDirectoryOrVolumeFallback);
+        var scopeKey = BuildSnapshotScopeKey(action, currentIdentity, subScope);
+
+        if (!_latestGenerationByScope.TryGetValue(scopeKey, out var latestGen) || snap.PlanGeneration != latestGen)
         {
             throw new InvalidOperationException(
-                "CONFIRMATION_SNAPSHOT_DRIFT: Confirmation snapshot is missing or expired. Re-run Dry-Run before executing.");
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Confirmation snapshot '{snapshotId}' (generation {snap.PlanGeneration}) has been superseded by a newer plan generation ({latestGen}). Re-confirm the latest preview.");
         }
 
-        var full = Path.GetFullPath(targetPath);
-        var currentIdentity = ComputeCanonicalTargetKey(full);
         if (!string.Equals(snap.Action, action, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(snap.TargetPath, full, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(snap.TargetFileIdentity, currentIdentity, StringComparison.OrdinalIgnoreCase)
@@ -459,23 +636,274 @@ public sealed class AppBridgeDispatcher : IDisposable
             || snap.ForceDismount != forceDismount)
         {
             throw new InvalidOperationException(
-                $"CONFIRMATION_SNAPSHOT_DRIFT: Execution parameters or target disk changed since Dry-Run snapshot '{snapshotId}'. Re-run Dry-Run and re-confirm.");
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Execution parameters or target file identity changed since confirmation snapshot '{snapshotId}'. Re-run preview/Dry-Run and re-confirm.");
         }
+
+        return snap;
     }
 
-    private static string HashShrinkParameters(BridgeShrinkPayload p, ulong resolvedBytes)
+    private static string HashShrinkParameters(BridgeShrinkPayload p, string targetFileIdentity, ulong resolvedBytes)
     {
-        var canonical = $"shrink|{Path.GetFullPath(p.VhdxPath).ToUpperInvariant()}|{resolvedBytes}|{p.Strategy}|{p.AllowRebuildFallbackForNtfs}|{p.VerifyContentHashes}|{p.KeepBackup}|{p.RestoreDriveLetter}|{p.DowngradeDevDriveToStandardReFs}|{p.AllowOnlineSource}|{p.StagingDirectory?.Trim() ?? ""}|{p.ReclaimExcessMetadataPools}|{p.ReclaimFreeLowRegionVhdxBlocks}|{p.ForceDismount}";
+        var canonical = string.Join('|',
+            "shrink",
+            Path.GetFullPath(p.VhdxPath).ToUpperInvariant(),
+            targetFileIdentity,
+            resolvedBytes,
+            p.Strategy,
+            p.AllowRebuildFallbackForNtfs,
+            p.VerifyContentHashes,
+            p.KeepBackup,
+            p.RestoreDriveLetter,
+            p.DowngradeDevDriveToStandardReFs,
+            p.AllowOnlineSource,
+            p.StagingDirectory?.Trim() ?? string.Empty,
+            p.ReclaimExcessMetadataPools,
+            p.ReclaimFreeLowRegionVhdxBlocks,
+            p.PreserveCheckpointOnCancel,
+            p.ForceDismount,
+            p.ProbeActiveVolumeLock);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
-    private static string HashCompactParameters(BridgeCompactPayload p)
+    private static string HashCompactParameters(BridgeCompactPayload p, string targetFileIdentity)
     {
-        var canonical = $"compact|{Path.GetFullPath(p.VhdxPath).ToUpperInvariant()}|{p.ReTrimBeforeCompact}|{p.ZeroScan}|{p.ForceDismount}";
+        var canonical = string.Join('|',
+            "compact",
+            Path.GetFullPath(p.VhdxPath).ToUpperInvariant(),
+            targetFileIdentity,
+            p.ReTrimBeforeCompact,
+            p.ZeroScan,
+            p.ForceDismount,
+            p.ProbeActiveVolumeLock);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
-    private async Task DispatchActionAsync(BridgeRequest request, CancellationToken ct, CancellationToken pauseToken)
+    private static string HashDetachParameters(string vhdxPath, string targetFileIdentity, bool canForceDismount)
+    {
+        var canonical = string.Join('|',
+            "detach",
+            Path.GetFullPath(vhdxPath).ToUpperInvariant(),
+            targetFileIdentity,
+            canForceDismount);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private static string HashTerminateProcessParameters(
+        string targetPath,
+        string targetFileIdentity,
+        int processId,
+        string creationTimeFileTimeText,
+        string? expectedProcessName)
+    {
+        var canonical = string.Join('|',
+            "terminateProcess",
+            targetPath.Trim().ToUpperInvariant(),
+            targetFileIdentity,
+            processId,
+            creationTimeFileTimeText.Trim(),
+            expectedProcessName?.Trim().ToUpperInvariant() ?? string.Empty);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private static string HashResumeParameters(
+        string checkpointPath,
+        string checkpointIdentity,
+        string targetVhdxPath,
+        string targetIdentity,
+        string? transactionId)
+    {
+        var canonical = string.Join('|',
+            "resume",
+            Path.GetFullPath(checkpointPath).ToUpperInvariant(),
+            checkpointIdentity,
+            Path.GetFullPath(targetVhdxPath).ToUpperInvariant(),
+            targetIdentity,
+            transactionId ?? string.Empty);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private static string HashRecoveryScanScope(string scannedPath, string scopeIdentity, RecoveryScanScope scope)
+    {
+        var canonical = string.Join('|',
+            "recoverApply",
+            Path.GetFullPath(scannedPath).ToUpperInvariant(),
+            scopeIdentity,
+            scope);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private (ExecutionConfirmationSnapshot? DetachSnapshot, Dictionary<string, ExecutionConfirmationSnapshot> TerminateSnapshots) IssueLockActionSnapshots(
+        string requestedTarget,
+        VhdxLockInspectionReport report)
+    {
+        ExecutionConfirmationSnapshot? detachSnapshot = null;
+        var terminateSnapshots = new Dictionary<string, ExecutionConfirmationSnapshot>(StringComparer.Ordinal);
+
+        var detachTargetPath = !string.IsNullOrWhiteSpace(report.VhdxPath) ? report.VhdxPath : requestedTarget;
+        if (!string.IsNullOrWhiteSpace(detachTargetPath) && File.Exists(detachTargetPath))
+        {
+            var detachTargetId = ComputeCanonicalTargetKey(detachTargetPath, allowDirectoryOrVolumeFallback: false);
+            detachSnapshot = IssueConfirmationSnapshot(
+                action: "detach",
+                targetPath: detachTargetPath,
+                paramsFingerprint: HashDetachParameters(detachTargetPath, detachTargetId, report.CanForceDismount),
+                forceDismount: false,
+                allowDirectoryOrVolumeFallback: false,
+                canForceDismount: report.CanForceDismount);
+        }
+
+        var termTargetPath = !string.IsNullOrWhiteSpace(report.VhdxPath) && File.Exists(report.VhdxPath)
+            ? report.VhdxPath
+            : requestedTarget;
+        if (!string.IsNullOrWhiteSpace(termTargetPath))
+        {
+            var termTargetId = ComputeCanonicalTargetKey(termTargetPath, allowDirectoryOrVolumeFallback: true);
+            foreach (var proc in report.OccupyingProcesses)
+            {
+                if (proc.CreationTimeFileTime is not > 0)
+                {
+                    continue;
+                }
+                var ftText = IpcFrameCodec.FormatFileTimeText(proc.CreationTimeFileTime.Value);
+                var procKey = $"{proc.ProcessId}:{ftText}";
+                var fp = HashTerminateProcessParameters(termTargetPath, termTargetId, proc.ProcessId, ftText, proc.ProcessName);
+                terminateSnapshots[procKey] = IssueConfirmationSnapshot(
+                    action: "terminateProcess",
+                    targetPath: termTargetPath,
+                    paramsFingerprint: fp,
+                    forceDismount: false,
+                    allowDirectoryOrVolumeFallback: true,
+                    subScope: procKey);
+            }
+        }
+
+        return (detachSnapshot, terminateSnapshots);
+    }
+
+    private object BuildLockReportEnvelope(string requestedTarget, VhdxLockInspectionReport report)
+    {
+        var (detachSnap, termSnaps) = IssueLockActionSnapshots(requestedTarget, report);
+        return new
+        {
+            inputPath = report.InputPath,
+            vhdxPath = report.VhdxPath,
+            isAttached = report.IsAttached,
+            physicalDrivePath = report.PhysicalDrivePath,
+            isAdministrator = report.IsAdministrator,
+            hasElevatedHandleScanPrivilege = report.HasElevatedHandleScanPrivilege,
+            volumes = report.Volumes,
+            occupyingProcesses = report.OccupyingProcesses,
+            reasons = report.Reasons,
+            uninspectableProcessCount = report.UninspectableProcessCount,
+            uninspectableProcesses = report.UninspectableProcesses,
+            requiresElevationForFullHandleScan = report.RequiresElevationForFullHandleScan,
+            anyVolumeInUse = report.AnyVolumeInUse,
+            canForceDismount = report.CanForceDismount,
+            forceDismountSafetyBlockers = report.ForceDismountSafetyBlockers,
+            anyScanIncomplete = report.AnyScanIncomplete,
+            scanIncompleteReasons = report.ScanIncompleteReasons,
+            detachConfirmationSnapshot = detachSnap,
+            terminateConfirmationSnapshots = termSnaps
+        };
+    }
+
+    private object BuildRecoveryScanEnvelope(RecoveryScanResult scan)
+    {
+        var allItems = new List<RecoveryApprovedItem>();
+        var fullManifest = RecoveryService.BuildApprovalManifest(scan, rollback: true, cleanupStaging: true);
+        if (fullManifest.ApprovedItems is not null)
+        {
+            allItems.AddRange(fullManifest.ApprovedItems);
+        }
+
+        // Also include undo journals referenced by rollbackable checkpoints in case they were not duplicated in UndoJournals
+        foreach (var cp in scan.ResumeCheckpointsOrEmpty.Where(c => c.CanRollback && !string.IsNullOrWhiteSpace(c.UndoJournalPath)))
+        {
+            var fullUndo = Path.GetFullPath(cp.UndoJournalPath!);
+            if (File.Exists(fullUndo) && !allItems.Any(i =>
+                i.ApprovedAction == RecoveryApprovedAction.RollbackUndoJournal
+                && string.Equals(Path.GetFullPath(i.Path), fullUndo, StringComparison.OrdinalIgnoreCase)))
+            {
+                var uScan = _recoveryService.Scan(fullUndo).UndoJournalsOrEmpty.FirstOrDefault();
+                if (uScan is { NeedsRollback: true, NeedsManualReview: false })
+                {
+                    allItems.Add(new RecoveryApprovedItem(
+                        Path: uScan.JournalPath,
+                        ApprovedAction: RecoveryApprovedAction.RollbackUndoJournal,
+                        ArtifactFileIdentity: uScan.ArtifactFileIdentity ?? RecoveryService.TryGetFileIdentityString(uScan.JournalPath),
+                        TransactionId: uScan.TransactionId,
+                        TargetPath: uScan.TargetVhdxPath,
+                        TargetFileIdentity: uScan.TargetFileIdentity));
+                }
+            }
+        }
+
+        // Also include all cleanable stale undo journals and stale checkpoints when user chooses cleanup-only
+        var cleanupOnlyManifest = RecoveryService.BuildApprovalManifest(scan, rollback: false, cleanupStaging: true);
+        if (cleanupOnlyManifest.ApprovedItems is not null)
+        {
+            foreach (var item in cleanupOnlyManifest.ApprovedItems)
+            {
+                if (!allItems.Any(existing =>
+                    existing.ApprovedAction == item.ApprovedAction
+                    && string.Equals(Path.GetFullPath(existing.Path), Path.GetFullPath(item.Path), StringComparison.OrdinalIgnoreCase)))
+                {
+                    allItems.Add(item);
+                }
+            }
+        }
+
+        var scopeId = ComputeCanonicalTargetKey(scan.ScannedPath, allowDirectoryOrVolumeFallback: true);
+        var recoverySnapshot = IssueConfirmationSnapshot(
+            action: "recoverApply",
+            targetPath: scan.ScannedPath,
+            paramsFingerprint: HashRecoveryScanScope(scan.ScannedPath, scopeId, scan.Scope),
+            forceDismount: false,
+            allowDirectoryOrVolumeFallback: true,
+            approvedRecoveryItems: allItems);
+
+        var resumeSnapshots = new Dictionary<string, ExecutionConfirmationSnapshot>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cp in scan.ResumeCheckpointsOrEmpty.Where(c => c.CanResume && File.Exists(c.CheckpointPath)))
+        {
+            var cpIdentity = ComputeCanonicalTargetKey(cp.CheckpointPath, allowDirectoryOrVolumeFallback: false);
+            var effectiveVhdx = !string.IsNullOrWhiteSpace(cp.IsolatedWorkingVhdxPath) && File.Exists(cp.IsolatedWorkingVhdxPath)
+                ? cp.IsolatedWorkingVhdxPath
+                : cp.VhdxPath;
+            if (!File.Exists(effectiveVhdx))
+            {
+                continue;
+            }
+            var vhdxIdentity = ComputeCanonicalTargetKey(effectiveVhdx, allowDirectoryOrVolumeFallback: false);
+            var fp = HashResumeParameters(cp.CheckpointPath, cpIdentity, effectiveVhdx, vhdxIdentity, cp.TransactionId);
+            resumeSnapshots[cp.CheckpointPath] = IssueConfirmationSnapshot(
+                action: "resume",
+                targetPath: cp.CheckpointPath,
+                paramsFingerprint: fp,
+                forceDismount: false,
+                allowDirectoryOrVolumeFallback: false,
+                subScope: cpIdentity);
+        }
+
+        return new
+        {
+            scannedPath = scan.ScannedPath,
+            journals = scan.Journals,
+            orphanStagingFiles = scan.OrphanStagingFiles,
+            backupFiles = scan.BackupFiles,
+            undoJournals = scan.UndoJournalsOrEmpty,
+            resumeCheckpoints = scan.ResumeCheckpointsOrEmpty,
+            scope = scan.Scope,
+            recoveryConfirmationSnapshot = recoverySnapshot,
+            resumeConfirmationSnapshots = resumeSnapshots
+        };
+    }
+
+    private async Task DispatchActionAsync(
+        BridgeRequest request,
+        ActiveOperationTokens opTokens,
+        CrossProcessTargetLease.CrossProcessTargetLeaseHandle? leaseHandle,
+        CancellationToken ct,
+        CancellationToken pauseToken)
     {
         switch (request.Action.Trim().ToLowerInvariant())
         {
@@ -521,8 +949,9 @@ public sealed class AppBridgeDispatcher : IDisposable
                         IpcCommand.Inspect,
                         new IpcInspectPayload(p.VhdxPath, AttachReadOnly: true),
                         elevated: true,
+                        hostLeaseAcquired: false,
                         ct).ConfigureAwait(false);
-                    ForwardWorkerOutcome(request.RequestId, outcome, result =>
+                    ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, result =>
                     {
                         var report = result?.Deserialize<VhdxInspectionReport>(IpcFrameCodec.JsonOptions);
                         return BuildInspectEnvelope(report!);
@@ -531,7 +960,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                 }
 
                 var localReport = await Task.Run(() => _orchestrator.Inspect(p.VhdxPath, attachReadOnlyIfDetached: false), ct).ConfigureAwait(false);
-                PostSuccess(request.RequestId, BuildInspectEnvelope(localReport));
+                PostSuccess(request.RequestId, BuildInspectEnvelope(localReport), WorkerTerminalState.Completed);
                 return;
             }
 
@@ -545,58 +974,119 @@ public sealed class AppBridgeDispatcher : IDisposable
                         IpcCommand.InspectLocks,
                         new IpcInspectLocksPayload(p.VhdxOrVolumePath, p.StagingDirectory, p.ProbeActiveVolumeLock),
                         elevated: true,
+                        hostLeaseAcquired: false,
                         ct).ConfigureAwait(false);
-                    ForwardWorkerOutcome(request.RequestId, outcome);
+                    ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, result =>
+                    {
+                        var rpt = result?.Deserialize<VhdxLockInspectionReport>(IpcFrameCodec.JsonOptions);
+                        return rpt is not null ? BuildLockReportEnvelope(p.VhdxOrVolumePath, rpt) : (object?)result;
+                    });
                     return;
                 }
 
                 var lockReport = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory, p.ProbeActiveVolumeLock), ct).ConfigureAwait(false);
-                PostSuccess(request.RequestId, lockReport);
+                PostSuccess(request.RequestId, BuildLockReportEnvelope(p.VhdxOrVolumePath, lockReport), WorkerTerminalState.Completed);
                 return;
             }
 
             case "detach":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeDetachPayload>(request.Payload);
+                if (p.TerminateUserProcesses || (p.ProcessTargetsToTerminate is { Count: > 0 }))
+                {
+                    throw new UnauthorizedAccessException(
+                        "CONFIRMATION_SNAPSHOT_DRIFT: Detach bridge action cannot bulk-terminate processes; terminate individual processes via verified terminateProcess snapshots first.");
+                }
+                var targetId = ComputeCanonicalTargetKey(p.VhdxPath, allowDirectoryOrVolumeFallback: false);
+                // Peek issued snapshot's CanForceDismount via validation: detach snapshot hashes (path, targetId, canForceDismount).
+                // Try matching against canForceDismount=true first if ForceDismount requested, otherwise allow either true or false.
+                ExecutionConfirmationSnapshot snap;
+                if (p.ForceDismount)
+                {
+                    snap = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                        p.ConfirmationSnapshotId,
+                        "detach",
+                        p.VhdxPath,
+                        HashDetachParameters(p.VhdxPath, targetId, canForceDismount: true),
+                        forceDismount: false,
+                        allowDirectoryOrVolumeFallback: false);
+                    if (!snap.CanForceDismount)
+                    {
+                        throw new InvalidOperationException(
+                            "CONFIRMATION_SNAPSHOT_DRIFT: Force dismount was blocked by safety guardrails in the approved lock inspection snapshot.");
+                    }
+                }
+                else
+                {
+                    var expectedCanForce = _issuedSnapshots.TryGetValue(p.ConfirmationSnapshotId ?? string.Empty, out var peek)
+                        ? peek.CanForceDismount
+                        : true;
+                    _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                        p.ConfirmationSnapshotId,
+                        "detach",
+                        p.VhdxPath,
+                        HashDetachParameters(p.VhdxPath, targetId, expectedCanForce),
+                        forceDismount: false,
+                        allowDirectoryOrVolumeFallback: false);
+                }
+
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,
                     IpcCommand.Detach,
                     new IpcDetachPayload(p.VhdxPath, p.ForceDismount, p.TerminateUserProcesses, p.ProcessTargetsToTerminate, p.StagingDirectory),
                     elevated: ShouldElevateDetach(),
+                    hostLeaseAcquired: true,
                     ct).ConfigureAwait(false);
-                ForwardWorkerOutcome(request.RequestId, outcome);
+                ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                 return;
             }
 
             case "terminateprocess":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeTerminateProcessPayload>(request.Payload);
-                if (string.IsNullOrWhiteSpace(p.TargetVhdxOrVolumePath) || p.CreationTimeFileTime <= 0)
+                if (string.IsNullOrWhiteSpace(p.TargetVhdxOrVolumePath)
+                    || !IpcFrameCodec.TryParseFileTimeText(p.CreationTimeFileTime, out var parsedFileTime))
                 {
-                    throw new ArgumentException("Verified process termination requires non-empty targetVhdxOrVolumePath and positive creationTimeFileTime.");
+                    throw new ArgumentException("Verified process termination requires non-empty targetVhdxOrVolumePath and a valid unsigned decimal 64-bit creationTimeFileTime string.");
                 }
+
+                var canonicalFt = IpcFrameCodec.FormatFileTimeText(parsedFileTime);
+                var targetId = ComputeCanonicalTargetKey(p.TargetVhdxOrVolumePath, allowDirectoryOrVolumeFallback: true);
+                var procKey = $"{p.ProcessId}:{canonicalFt}";
+                var fp = HashTerminateProcessParameters(p.TargetVhdxOrVolumePath, targetId, p.ProcessId, canonicalFt, p.ExpectedProcessName);
+                _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                    p.ConfirmationSnapshotId,
+                    "terminateProcess",
+                    p.TargetVhdxOrVolumePath,
+                    fp,
+                    forceDismount: false,
+                    allowDirectoryOrVolumeFallback: true,
+                    subScope: procKey);
+
                 if (p.UseElevatedWorker)
                 {
                     var outcome = await ExecuteViaWorkerAsync(
                         request.RequestId,
                         IpcCommand.TerminateProcess,
-                        new IpcTerminateProcessPayload(p.TargetVhdxOrVolumePath, p.ProcessId, p.CreationTimeFileTime, p.ExpectedProcessName, p.StagingDirectory),
+                        new IpcTerminateProcessPayload(p.TargetVhdxOrVolumePath, p.ProcessId, canonicalFt, p.ExpectedProcessName, p.StagingDirectory),
                         elevated: true,
+                        hostLeaseAcquired: true,
                         ct).ConfigureAwait(false);
-                    ForwardWorkerOutcome(request.RequestId, outcome);
+                    ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                     return;
                 }
 
-                var target = new TerminateProcessTarget(p.ProcessId, p.CreationTimeFileTime, p.ExpectedProcessName);
+                var target = new TerminateProcessTarget(p.ProcessId, parsedFileTime, p.ExpectedProcessName);
                 var termOutcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
-                PostSuccess(request.RequestId, termOutcome);
+                PostSuccess(request.RequestId, termOutcome, WorkerTerminalState.Completed);
                 return;
             }
 
             case "plancompact":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeCompactPayload>(request.Payload);
-                var snapshot = IssueConfirmationSnapshot("compact", p.VhdxPath, HashCompactParameters(p), p.ForceDismount);
+                var targetId = ComputeCanonicalTargetKey(p.VhdxPath, allowDirectoryOrVolumeFallback: false);
+                var snapshot = IssueConfirmationSnapshot("compact", p.VhdxPath, HashCompactParameters(p, targetId), p.ForceDismount);
                 if (p.UseElevatedWorker)
                 {
                     var outcome = await ExecuteViaWorkerAsync(
@@ -604,17 +1094,20 @@ public sealed class AppBridgeDispatcher : IDisposable
                         IpcCommand.PlanCompact,
                         new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock),
                         elevated: true,
+                        hostLeaseAcquired: false,
                         ct).ConfigureAwait(false);
-                    ForwardWorkerOutcome(request.RequestId, outcome, result =>
+                    ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, result =>
                     {
                         var planObj = result?.Deserialize<CompactPlan>(IpcFrameCodec.JsonOptions);
-                        return new { plan = planObj, confirmationSnapshot = snapshot, vhdxPath = planObj?.VhdxPath, inspection = planObj?.Inspection, reTrimPlanned = planObj?.ReTrimPlanned, zeroScanPlanned = planObj?.ZeroScanPlanned, requiresElevation = planObj?.RequiresElevation, occupyingProcesses = planObj?.OccupyingProcesses, blockers = planObj?.Blockers, warnings = planObj?.Warnings, steps = planObj?.Steps, forceDismountEnabled = planObj?.ForceDismountEnabled, lockReport = planObj?.LockReport, canProceed = planObj?.CanProceed };
+                        var lockEnv = planObj?.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, planObj.LockReport) : null;
+                        return new { plan = planObj, confirmationSnapshot = snapshot, vhdxPath = planObj?.VhdxPath, inspection = planObj?.Inspection, reTrimPlanned = planObj?.ReTrimPlanned, zeroScanPlanned = planObj?.ZeroScanPlanned, requiresElevation = planObj?.RequiresElevation, occupyingProcesses = planObj?.OccupyingProcesses, blockers = planObj?.Blockers, warnings = planObj?.Warnings, steps = planObj?.Steps, forceDismountEnabled = planObj?.ForceDismountEnabled, lockReport = lockEnv ?? (object?)planObj?.LockReport, canProceed = planObj?.CanProceed };
                     });
                     return;
                 }
 
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(
                     new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock), ct), ct).ConfigureAwait(false);
+                var localLockEnv = plan.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, plan.LockReport) : null;
                 PostSuccess(request.RequestId, new
                 {
                     plan,
@@ -629,9 +1122,9 @@ public sealed class AppBridgeDispatcher : IDisposable
                     warnings = plan.Warnings,
                     steps = plan.Steps,
                     forceDismountEnabled = plan.ForceDismountEnabled,
-                    lockReport = plan.LockReport,
+                    lockReport = localLockEnv ?? (object?)plan.LockReport,
                     canProceed = plan.CanProceed
-                });
+                }, WorkerTerminalState.Completed);
                 return;
             }
 
@@ -639,7 +1132,8 @@ public sealed class AppBridgeDispatcher : IDisposable
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeShrinkPayload>(request.Payload);
                 var parsed = ResolveTargetSize(p);
-                var snapshot = IssueConfirmationSnapshot("shrink", p.VhdxPath, HashShrinkParameters(p, parsed.Bytes), p.ForceDismount);
+                var targetId = ComputeCanonicalTargetKey(p.VhdxPath, allowDirectoryOrVolumeFallback: false);
+                var snapshot = IssueConfirmationSnapshot("shrink", p.VhdxPath, HashShrinkParameters(p, targetId, parsed.Bytes), p.ForceDismount);
 
                 if (p.UseElevatedWorker)
                 {
@@ -656,6 +1150,7 @@ public sealed class AppBridgeDispatcher : IDisposable
                         StagingDirectory: p.StagingDirectory,
                         ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
                         ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+                        PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
                         ForceDismount: p.ForceDismount,
                         ProbeActiveVolumeLock: p.ProbeActiveVolumeLock);
 
@@ -664,13 +1159,20 @@ public sealed class AppBridgeDispatcher : IDisposable
                         IpcCommand.PlanShrink,
                         ipcPayload,
                         elevated: true,
+                        hostLeaseAcquired: false,
                         ct).ConfigureAwait(false);
 
-                    ForwardWorkerOutcome(request.RequestId, outcome, result => new
+                    ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle, result =>
                     {
-                        requestedSize = parsed,
-                        plan = result,
-                        confirmationSnapshot = snapshot
+                        var planObj = result?.Deserialize<ShrinkPlan>(IpcFrameCodec.JsonOptions);
+                        var lockEnv = planObj?.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, planObj.LockReport) : null;
+                        return new
+                        {
+                            requestedSize = parsed,
+                            plan = result,
+                            confirmationSnapshot = snapshot,
+                            lockReportWithSnapshots = lockEnv
+                        };
                     });
                     return;
                 }
@@ -688,18 +1190,32 @@ public sealed class AppBridgeDispatcher : IDisposable
                     StagingDirectory: p.StagingDirectory,
                     ReclaimExcessMetadataPools: p.ReclaimExcessMetadataPools,
                     ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
+                    PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
                     ForceDismount: p.ForceDismount,
                     ProbeActiveVolumeLock: p.ProbeActiveVolumeLock);
 
                 var localPlan = await Task.Run(() => _orchestrator.PlanShrink(opts, ct), ct).ConfigureAwait(false);
-                PostSuccess(request.RequestId, new { requestedSize = parsed, plan = localPlan, confirmationSnapshot = snapshot });
+                var localLockEnv = localPlan.LockReport is not null ? BuildLockReportEnvelope(p.VhdxPath, localPlan.LockReport) : null;
+                PostSuccess(request.RequestId, new
+                {
+                    requestedSize = parsed,
+                    plan = localPlan,
+                    confirmationSnapshot = snapshot,
+                    lockReportWithSnapshots = localLockEnv
+                }, WorkerTerminalState.Completed);
                 return;
             }
 
             case "compact":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeCompactPayload>(request.Payload);
-                ValidateConfirmationSnapshotOrThrow(p.ConfirmationSnapshotId, "compact", p.VhdxPath, HashCompactParameters(p), p.ForceDismount);
+                var targetId = ComputeCanonicalTargetKey(p.VhdxPath, allowDirectoryOrVolumeFallback: false);
+                _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                    p.ConfirmationSnapshotId,
+                    "compact",
+                    p.VhdxPath,
+                    HashCompactParameters(p, targetId),
+                    p.ForceDismount);
                 var inspect = await Task.Run(() => _orchestrator.Inspect(p.VhdxPath, attachReadOnlyIfDetached: false), ct).ConfigureAwait(false);
                 var needElevation = p.UseElevatedWorker || ShouldElevateCompact(p.ReTrimBeforeCompact, inspect.WasAlreadyAttached);
 
@@ -708,9 +1224,10 @@ public sealed class AppBridgeDispatcher : IDisposable
                     IpcCommand.Compact,
                     new IpcCompactPayload(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock),
                     elevated: needElevation,
+                    hostLeaseAcquired: true,
                     ct).ConfigureAwait(false);
 
-                ForwardWorkerOutcome(request.RequestId, outcome);
+                ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                 return;
             }
 
@@ -718,7 +1235,13 @@ public sealed class AppBridgeDispatcher : IDisposable
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeShrinkPayload>(request.Payload);
                 var parsed = ResolveTargetSize(p);
-                ValidateConfirmationSnapshotOrThrow(p.ConfirmationSnapshotId, "shrink", p.VhdxPath, HashShrinkParameters(p, parsed.Bytes), p.ForceDismount);
+                var targetId = ComputeCanonicalTargetKey(p.VhdxPath, allowDirectoryOrVolumeFallback: false);
+                _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                    p.ConfirmationSnapshotId,
+                    "shrink",
+                    p.VhdxPath,
+                    HashShrinkParameters(p, targetId, parsed.Bytes),
+                    p.ForceDismount);
                 var inspect = await Task.Run(() => _orchestrator.Inspect(p.VhdxPath, attachReadOnlyIfDetached: false), ct).ConfigureAwait(false);
                 var needElevation = p.UseElevatedWorker || ShouldElevateShrink(p.Strategy, inspect.WasAlreadyAttached, inspect.ReFsInPlaceSummary);
 
@@ -744,10 +1267,11 @@ public sealed class AppBridgeDispatcher : IDisposable
                     IpcCommand.Shrink,
                     ipcPayload,
                     elevated: needElevation,
+                    hostLeaseAcquired: true,
                     ct,
                     pauseToken).ConfigureAwait(false);
 
-                ForwardWorkerOutcome(request.RequestId, outcome);
+                ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                 return;
             }
 
@@ -760,6 +1284,19 @@ public sealed class AppBridgeDispatcher : IDisposable
                         p.CheckpointOrVhdxPath);
                 var cp = ShrinkResumeCheckpoint.Load(cpPath);
                 var effectivePath = cp.EffectiveVhdxPath;
+                var cpIdentity = ComputeCanonicalTargetKey(cpPath, allowDirectoryOrVolumeFallback: false);
+                var targetVhdxId = ComputeCanonicalTargetKey(effectivePath, allowDirectoryOrVolumeFallback: false);
+                var txId = cp.TransactionId != Guid.Empty ? cp.TransactionId.ToString("D") : null;
+                var resumeFp = HashResumeParameters(cpPath, cpIdentity, effectivePath, targetVhdxId, txId);
+                _ = ConsumeAndValidateConfirmationSnapshotOrThrow(
+                    p.ConfirmationSnapshotId,
+                    "resume",
+                    cpPath,
+                    resumeFp,
+                    forceDismount: false,
+                    allowDirectoryOrVolumeFallback: false,
+                    subScope: cpIdentity);
+
                 var isAttached = File.Exists(effectivePath) && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(effectivePath));
                 var needElevation = p.UseElevatedWorker || ShouldElevateResume(isAttached, cp.WasAlreadyAttached, p.RestoreDriveLetter);
 
@@ -774,10 +1311,11 @@ public sealed class AppBridgeDispatcher : IDisposable
                     IpcCommand.Resume,
                     ipcPayload,
                     elevated: needElevation,
+                    hostLeaseAcquired: true,
                     ct,
                     pauseToken).ConfigureAwait(false);
 
-                ForwardWorkerOutcome(request.RequestId, outcome);
+                ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                 return;
             }
 
@@ -785,56 +1323,71 @@ public sealed class AppBridgeDispatcher : IDisposable
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeRecoverScanPayload>(request.Payload);
                 var scan = await Task.Run(() => _recoveryService.Scan(p.Path, p.Recursive), ct).ConfigureAwait(false);
-                PostSuccess(request.RequestId, scan);
+                PostSuccess(request.RequestId, BuildRecoveryScanEnvelope(scan), WorkerTerminalState.Completed);
                 return;
             }
 
             case "recoverapply":
+            case "rollback":
             {
                 var p = IpcFrameCodec.DeserializePayload<BridgeRecoverApplyPayload>(request.Payload);
-                bool anyAttached;
-                if (p.ApprovedManifest is not null)
+
+                // SR-21: Strictly require an explicit identity-bound RecoveryApprovalManifest (no wide-scope rescan fallback!)
+                if (p.ApprovedManifest is null || p.ApprovedManifest.ApprovedItems is not { Count: > 0 } approvedItems)
                 {
-                    // SR-21: Check elevation strictly against user-approved items (never widen scope!)
-                    anyAttached = await Task.Run(() =>
+                    throw new ArgumentException(
+                        "RECOVERY_MANIFEST_REQUIRED: recoverApply requires an explicit identity-bound RecoveryApprovalManifest with non-empty ApprovedItems.");
+                }
+
+                if (approvedItems.Any(i => string.IsNullOrWhiteSpace(i.Path) || string.IsNullOrWhiteSpace(i.ArtifactFileIdentity)))
+                {
+                    throw new ArgumentException(
+                        "RECOVERY_MANIFEST_REQUIRED: Every item in approvedManifest.approvedItems must include both path and artifactFileIdentity.");
+                }
+
+                // SR-20: Consume host-issued one-time recovery confirmation snapshot and verify approvedItems is an exact subset!
+                if (string.IsNullOrWhiteSpace(p.ConfirmationSnapshotId))
+                {
+                    throw new UnauthorizedAccessException(
+                        "CONFIRMATION_SNAPSHOT_REQUIRED: recoverApply requires a host-issued one-time ConfirmationSnapshotId from recoverScan.");
+                }
+
+                var snap = ConsumeRecoverySnapshotAndVerifySubsetOrThrow(p.ConfirmationSnapshotId, approvedItems);
+
+                // Check elevation strictly against the verified user-approved items (never widen scope!)
+                var anyAttached = await Task.Run(() =>
+                {
+                    foreach (var item in approvedItems)
                     {
-                        foreach (var sp in p.ApprovedManifest.ApprovedStagingFilePaths ?? Array.Empty<string>())
+                        var full = Path.GetFullPath(item.Path);
+                        if (!File.Exists(full)) continue;
+                        if (item.ApprovedAction == RecoveryApprovedAction.CleanupStagingFile)
                         {
-                            if (File.Exists(sp) && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(sp))) return true;
+                            if (!string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(full))) return true;
                         }
-                        foreach (var up in p.ApprovedManifest.ApprovedUndoJournalPaths ?? Array.Empty<string>())
+                        else if (item.ApprovedAction == RecoveryApprovedAction.RollbackUndoJournal)
                         {
-                            if (!File.Exists(up)) continue;
-                            var item = _recoveryService.Scan(up).UndoJournalsOrEmpty.FirstOrDefault();
-                            if (item is { TargetIsAttached: true }) return true;
+                            var uItem = _recoveryService.Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
+                            if (uItem is { TargetIsAttached: true }) return true;
                         }
-                        foreach (var jp in p.ApprovedManifest.ApprovedSwapJournalPaths ?? Array.Empty<string>())
+                        else if (item.ApprovedAction == RecoveryApprovedAction.RollbackSwapJournal)
                         {
-                            if (!File.Exists(jp)) continue;
-                            var item = _recoveryService.Scan(jp).Journals.FirstOrDefault();
-                            if (item is { OriginalExists: true } && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(item.Journal.OriginalPath))) return true;
+                            var jItem = _recoveryService.Scan(full).Journals.FirstOrDefault();
+                            if (jItem is { OriginalExists: true } && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(jItem.Journal.OriginalPath))) return true;
                         }
-                        return false;
-                    }, ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    var preview = await Task.Run(() => _recoveryService.Scan(p.Path, p.Recursive), ct).ConfigureAwait(false);
-                    anyAttached = preview.OrphanStagingFiles.Any(s => s.IsAttached)
-                        || preview.UndoJournalsOrEmpty.Any(u => u.NeedsRollback && u.TargetIsAttached)
-                        || preview.Journals.Any(j => j.NeedsRollback
-                            && j.OriginalExists
-                            && !string.IsNullOrEmpty(_vhdxService.TryGetPhysicalPath(j.Journal.OriginalPath)));
-                }
+                    }
+                    return false;
+                }, ct).ConfigureAwait(false);
 
                 var outcome = await ExecuteViaWorkerAsync(
                     request.RequestId,
                     IpcCommand.RecoverApply,
-                    new IpcRecoverApplyPayload(p.Path, p.Recursive, p.Rollback, p.CleanupStaging, p.DeleteJournal, p.ApprovedManifest),
+                    new IpcRecoverApplyPayload(snap.TargetPath, p.Recursive, p.Rollback, p.CleanupStaging, p.DeleteJournal, p.ApprovedManifest),
                     elevated: p.Elevated || anyAttached,
+                    hostLeaseAcquired: true,
                     ct).ConfigureAwait(false);
 
-                ForwardWorkerOutcome(request.RequestId, outcome);
+                ForwardWorkerOutcome(request.RequestId, outcome, opTokens, leaseHandle);
                 return;
             }
 
@@ -888,18 +1441,76 @@ public sealed class AppBridgeDispatcher : IDisposable
         }
     }
 
+    private ExecutionConfirmationSnapshot ConsumeRecoverySnapshotAndVerifySubsetOrThrow(
+        string snapshotId,
+        IReadOnlyList<RecoveryApprovedItem> requestedItems)
+    {
+        if (!_issuedSnapshots.TryRemove(snapshotId, out var snap))
+        {
+            if (_consumedSnapshotIds.ContainsKey(snapshotId))
+            {
+                throw new UnauthorizedAccessException(
+                    $"CONFIRMATION_SNAPSHOT_REPLAY: Recovery confirmation snapshot '{snapshotId}' was already consumed and cannot be replayed. Re-run recoverScan first.");
+            }
+
+            throw new InvalidOperationException(
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Recovery confirmation snapshot '{snapshotId}' is missing or expired. Re-run recoverScan before executing.");
+        }
+
+        _consumedSnapshotIds[snapshotId] = DateTimeOffset.UtcNow;
+
+        if (!string.Equals(snap.Action, "recoverApply", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Snapshot '{snapshotId}' belongs to action '{snap.Action}', not 'recoverApply'.");
+        }
+
+        var scopeKey = BuildSnapshotScopeKey("recoverApply", snap.TargetFileIdentity);
+        if (!_latestGenerationByScope.TryGetValue(scopeKey, out var latestGen) || snap.PlanGeneration != latestGen)
+        {
+            throw new InvalidOperationException(
+                $"CONFIRMATION_SNAPSHOT_DRIFT: Recovery snapshot '{snapshotId}' (generation {snap.PlanGeneration}) was superseded by newer scan generation {latestGen}.");
+        }
+
+        var allowed = snap.ApprovedRecoveryItems ?? Array.Empty<RecoveryApprovedItem>();
+        foreach (var req in requestedItems)
+        {
+            var reqPath = Path.GetFullPath(req.Path);
+            var matched = allowed.Any(a =>
+                a.ApprovedAction == req.ApprovedAction
+                && string.Equals(Path.GetFullPath(a.Path), reqPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.ArtifactFileIdentity, req.ArtifactFileIdentity, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.TransactionId ?? string.Empty, req.TransactionId ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(
+                    string.IsNullOrWhiteSpace(a.TargetPath) ? string.Empty : Path.GetFullPath(a.TargetPath),
+                    string.IsNullOrWhiteSpace(req.TargetPath) ? string.Empty : Path.GetFullPath(req.TargetPath),
+                    StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.TargetFileIdentity ?? string.Empty, req.TargetFileIdentity ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+
+            if (!matched)
+            {
+                throw new InvalidOperationException(
+                    $"CONFIRMATION_SNAPSHOT_DRIFT: Requested recovery item '{reqPath}' ({req.ApprovedAction}, identity={req.ArtifactFileIdentity}) is not present with matching identity in approved scan snapshot '{snapshotId}'.");
+            }
+        }
+
+        return snap;
+    }
+
     private Task<WorkerExecutionOutcome> ExecuteViaWorkerAsync(
         string requestId,
         IpcCommand command,
         object? payload,
         bool elevated,
+        bool hostLeaseAcquired,
         CancellationToken ct,
         CancellationToken pauseToken = default)
     {
         var launchOptions = new WorkerLaunchOptions(
             WorkerExecutablePath: _workerExecutablePath,
             Elevated: elevated,
-            TokenDirectory: _tokenDirectory);
+            TokenDirectory: _tokenDirectory,
+            HostLeaseAcquired: hostLeaseAcquired);
 
         return _workerClient.ExecuteAsync(
             command,
@@ -911,8 +1522,23 @@ public sealed class AppBridgeDispatcher : IDisposable
             pauseToken: pauseToken);
     }
 
-    private void ForwardWorkerOutcome(string requestId, WorkerExecutionOutcome outcome, Func<JsonElement?, object?>? transformResult = null)
+    private void ForwardWorkerOutcome(
+        string requestId,
+        WorkerExecutionOutcome outcome,
+        ActiveOperationTokens opTokens,
+        CrossProcessTargetLease.CrossProcessTargetLeaseHandle? leaseHandle,
+        Func<JsonElement?, object?>? transformResult = null)
     {
+        opTokens.LastObservedTerminalState = outcome.TerminalState;
+        opTokens.WorkerExitConfirmed = outcome.WorkerProcessExited;
+
+        // SR-18 & SR-24: Retain cross-process lease whenever worker terminal state is Unknown or WorkerStillRunning!
+        if (!outcome.WorkerProcessExited
+            || outcome.TerminalState is WorkerTerminalState.Unknown or WorkerTerminalState.WorkerStillRunning)
+        {
+            leaseHandle?.RetainOnUnknownTerminalState();
+        }
+
         if (outcome.Success)
         {
             var data = transformResult is not null ? transformResult(outcome.Result) : outcome.Result;
@@ -1033,11 +1659,17 @@ public sealed class AppBridgeDispatcher : IDisposable
 
     public void Dispose()
     {
+        BeginShutdown();
         CancelAllOperations();
         foreach (var kv in _activeOperations)
         {
             kv.Value.Dispose();
         }
         _activeOperations.Clear();
+        foreach (var kv in _retainedUnknownLeases)
+        {
+            kv.Value.ForceRelease();
+        }
+        _retainedUnknownLeases.Clear();
     }
 }

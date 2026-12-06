@@ -176,9 +176,28 @@ public sealed class ReFsInPlaceIntegrationUnitTests : IDisposable
             workerExecutablePath: workerExe,
             tokenDirectory: Path.Combine(_tempDir, "tokens"));
 
+        // Preview via recoverScan to obtain host-issued one-time ConfirmationSnapshotId + identity-bound ApprovedItems (SR-20 & SR-21)
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("req-undo-scan", "recoverScan", IpcFrameCodec.SerializePayloadToElement(
+                new BridgeRecoverScanPayload(_tempDir, Recursive: false))),
+            IpcFrameCodec.JsonOptions));
+        var scanResp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-undo-scan");
+        Assert.True(scanResp.Ok, scanResp.ErrorMessage);
+        var recSnap = scanResp.Data!.Value.GetProperty("recoveryConfirmationSnapshot");
+        var recSnapId = recSnap.GetProperty("snapshotId").GetString();
+        var approvedItems = recSnap.GetProperty("approvedRecoveryItems").Deserialize<List<RecoveryApprovedItem>>(IpcFrameCodec.JsonOptions);
+        Assert.NotNull(approvedItems);
+
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
             new BridgeRequest("req-undo-apply", "recoverApply", IpcFrameCodec.SerializePayloadToElement(
-                new BridgeRecoverApplyPayload(_tempDir, Rollback: true, CleanupStaging: true, DeleteJournal: true, Elevated: false))),
+                new BridgeRecoverApplyPayload(
+                    _tempDir,
+                    Rollback: true,
+                    CleanupStaging: true,
+                    DeleteJournal: true,
+                    Elevated: false,
+                    ApprovedManifest: new RecoveryApprovalManifest(ApprovedItems: approvedItems),
+                    ConfirmationSnapshotId: recSnapId))),
             IpcFrameCodec.JsonOptions));
 
         var resp = Assert.Single(outbound, m => m.Type == "response" && m.RequestId == "req-undo-apply");

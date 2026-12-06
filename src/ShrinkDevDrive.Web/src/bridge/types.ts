@@ -38,7 +38,8 @@ export interface OccupyingProcessInfo {
   totalMatchedHandles?: number;
   handleKinds?: VolumeHandleKind[] | null;
   serviceNames?: string[] | null;
-  creationTimeFileTime?: number | null;
+  /** Lossless unsigned decimal string for 64-bit Windows FILETIME (R2-05). */
+  creationTimeFileTime?: string | null;
   ownerSid?: string | null;
 }
 
@@ -79,6 +80,24 @@ export interface VhdxLockInspectionReport {
   forceDismountSafetyBlockers: string[];
   anyScanIncomplete?: boolean;
   scanIncompleteReasons?: string[] | null;
+  detachConfirmationSnapshot?: ExecutionConfirmationSnapshot | null;
+  terminateConfirmationSnapshots?: Record<string, ExecutionConfirmationSnapshot> | null;
+}
+
+export type RecoveryApprovedAction =
+  | 'rollbackSwapJournal'
+  | 'rollbackUndoJournal'
+  | 'cleanupStagingFile'
+  | 'cleanupStaleUndoJournal'
+  | 'cleanupResumeCheckpoint';
+
+export interface RecoveryApprovedItem {
+  path: string;
+  approvedAction: RecoveryApprovedAction;
+  artifactFileIdentity?: string | null;
+  transactionId?: string | null;
+  targetPath?: string | null;
+  targetFileIdentity?: string | null;
 }
 
 export interface ExecutionConfirmationSnapshot {
@@ -89,6 +108,9 @@ export interface ExecutionConfirmationSnapshot {
   parametersFingerprint: string;
   forceDismount: boolean;
   createdUtc: string;
+  planGeneration?: number;
+  canForceDismount?: boolean;
+  approvedRecoveryItems?: RecoveryApprovedItem[] | null;
 }
 
 export interface RecoveryApprovalManifest {
@@ -97,6 +119,7 @@ export interface RecoveryApprovalManifest {
   approvedStagingFilePaths?: string[];
   approvedStaleUndoJournalPaths?: string[];
   approvedResumeCheckpointPaths?: string[];
+  approvedItems?: RecoveryApprovedItem[];
 }
 
 export interface TerminatedProcessOutcome {
@@ -353,6 +376,7 @@ export interface PlanShrinkEnvelope {
   };
   plan: ShrinkPlan;
   confirmationSnapshot?: ExecutionConfirmationSnapshot | null;
+  lockReportWithSnapshots?: VhdxLockInspectionReport | null;
 }
 
 export interface CompactWorkflowResult {
@@ -461,6 +485,9 @@ export interface DiscoveredResumeCheckpoint {
   recommendedAction: string;
   needsManualReview?: boolean;
   isolatedWorkingVhdxPath?: string | null;
+  artifactFileIdentity?: string | null;
+  targetFileIdentity?: string | null;
+  transactionId?: string | null;
 }
 
 export interface PausedSummaryPayload {
@@ -488,6 +515,9 @@ export interface DiscoveredUndoJournal {
   recommendedAction: string;
   needsManualReview?: boolean;
   integrityStatus?: string;
+  artifactFileIdentity?: string | null;
+  targetFileIdentity?: string | null;
+  transactionId?: string | null;
 }
 
 export interface DiscoveredJournal {
@@ -507,6 +537,9 @@ export interface DiscoveredJournal {
   isCorrupted?: boolean;
   needsManualReview?: boolean;
   corruptionReason?: string | null;
+  artifactFileIdentity?: string | null;
+  targetFileIdentity?: string | null;
+  transactionId?: string | null;
 }
 
 export interface OrphanStagingFile {
@@ -515,6 +548,7 @@ export interface OrphanStagingFile {
   lastWriteUtc: string;
   isAttached: boolean;
   referencedByActiveJournal: boolean;
+  artifactFileIdentity?: string | null;
 }
 
 export interface RetainedBackupFile {
@@ -530,6 +564,8 @@ export interface RecoveryScanResult {
   resumeCheckpoints?: DiscoveredResumeCheckpoint[];
   orphanStagingFiles: OrphanStagingFile[];
   backupFiles: RetainedBackupFile[];
+  recoveryConfirmationSnapshot?: ExecutionConfirmationSnapshot | null;
+  resumeConfirmationSnapshots?: Record<string, ExecutionConfirmationSnapshot> | null;
 }
 
 export interface RecoveryActionResult {
@@ -565,6 +601,7 @@ export interface BridgeError extends Error {
   errorCode: string;
   occupyingProcesses?: OccupyingProcessInfo[];
   data?: unknown;
+  terminalState?: string;
 }
 
 export interface InvokeCallbacks {

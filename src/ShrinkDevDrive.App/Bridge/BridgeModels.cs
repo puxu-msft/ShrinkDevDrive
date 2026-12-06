@@ -32,7 +32,15 @@ public sealed record ExecutionConfirmationSnapshot(
     string TargetFileIdentity,
     string ParametersFingerprint,
     bool ForceDismount,
-    DateTimeOffset CreatedUtc);
+    DateTimeOffset CreatedUtc,
+    long PlanGeneration = 0,
+    bool CanForceDismount = true,
+    IReadOnlyList<RecoveryApprovedItem>? ApprovedRecoveryItems = null);
+
+public sealed record ShutdownWaitResult(
+    bool AllSettled,
+    bool AnyUnknownOrStillRunning,
+    IReadOnlyList<string> UnsettledActions);
 
 public sealed record BridgeInspectPayload(
     string VhdxPath,
@@ -49,15 +57,17 @@ public sealed record BridgeDetachPayload(
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
     IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
-    string? StagingDirectory = null);
+    string? StagingDirectory = null,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeTerminateProcessPayload(
     string TargetVhdxOrVolumePath,
     int ProcessId,
-    long CreationTimeFileTime,
+    string CreationTimeFileTime,
     string? ExpectedProcessName = null,
     string? StagingDirectory = null,
-    bool UseElevatedWorker = false);
+    bool UseElevatedWorker = false,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeCompactPayload(
     string VhdxPath,
@@ -93,7 +103,8 @@ public sealed record BridgeResumePayload(
     bool RestoreDriveLetter = true,
     string? StagingDirectory = null,
     bool UseElevatedWorker = false,
-    bool PreserveCheckpointOnCancel = false);
+    bool PreserveCheckpointOnCancel = false,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeRecoverScanPayload(
     string Path,
@@ -106,7 +117,8 @@ public sealed record BridgeRecoverApplyPayload(
     bool CleanupStaging = true,
     bool DeleteJournal = false,
     bool Elevated = false,
-    RecoveryApprovalManifest? ApprovedManifest = null);
+    RecoveryApprovalManifest? ApprovedManifest = null,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeCancelPayload(string TargetRequestId);
 

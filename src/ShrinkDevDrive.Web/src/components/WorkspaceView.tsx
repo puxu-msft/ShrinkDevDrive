@@ -188,6 +188,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   } | null>(null);
   const [pausedSummary, setPausedSummary] = useState<PausedSummaryPayload | null>(null);
   const [pendingCheckpoint, setPendingCheckpoint] = useState<DiscoveredResumeCheckpoint | null>(null);
+  const [pendingRecoveryScan, setPendingRecoveryScan] = useState<RecoveryScanResult | null>(null);
   const [rollingBackCheckpoint, setRollingBackCheckpoint] = useState(false);
   const [rollbackBannerNotice, setRollbackBannerNotice] = useState<string | null>(null);
   const [shrinkResult, setShrinkResult] = useState<ShrinkWorkflowResult | null>(null);
@@ -202,6 +203,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         recursive: false,
       });
       if (epoch !== targetEpochRef.current) return;
+      setPendingRecoveryScan(scan ?? null);
       const list = scan?.resumeCheckpoints;
       if (Array.isArray(list) && list.length > 0) {
         setPendingCheckpoint(list[0]);
@@ -211,6 +213,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     } catch {
       if (epoch === targetEpochRef.current) {
         setPendingCheckpoint(null);
+        setPendingRecoveryScan(null);
       }
     }
   };
@@ -242,20 +245,24 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     }
   };
 
-  const handleTerminateOccupyingProcess = async (processId: number, processName: string, creationTimeFileTime: number) => {
-    if (anyMutatingBusy || creationTimeFileTime <= 0) return;
+  const handleTerminateOccupyingProcess = async (processId: number, processName: string, creationTimeFileTime: string) => {
+    const trimmedFt = creationTimeFileTime.trim();
+    if (anyMutatingBusy || !/^[1-9]\d*$/.test(trimmedFt)) return;
     const epoch = targetEpochRef.current;
     setTerminatingPid(processId);
     setLockError(null);
     setLockNotice(null);
     try {
+      const procSnapKey = `${processId}:${trimmedFt}`;
+      const snapshotId = lockReport?.terminateConfirmationSnapshots?.[procSnapKey]?.snapshotId ?? null;
       const res = await bridge.invoke<TerminatedProcessOutcome>('terminateProcess', {
         targetVhdxOrVolumePath: vhdxPath,
         processId,
-        creationTimeFileTime,
+        creationTimeFileTime: trimmedFt,
         expectedProcessName: processName,
         stagingDirectory: stagingDir.trim() || null,
         useElevatedWorker: false,
+        confirmationSnapshotId: snapshotId,
       });
       if (epoch !== targetEpochRef.current) return;
       if (res.terminated) {
@@ -285,11 +292,13 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setLockError(null);
     setLockNotice(null);
     try {
+      const snapshotId = lockReport?.detachConfirmationSnapshot?.snapshotId ?? null;
       const res = await bridge.invoke<DetachWorkflowResult>('detach', {
         vhdxPath,
         forceDismount: true,
         terminateUserProcesses: false,
         stagingDirectory: stagingDir.trim() || null,
+        confirmationSnapshotId: snapshotId,
       });
       if (epoch !== targetEpochRef.current) return;
       const disconnectedCount = res.disconnectedProcesses?.length ?? 0;
@@ -357,6 +366,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setForceDismount(false);
     setInspectEnv(null);
     setPendingCheckpoint(null);
+    setPendingRecoveryScan(null);
     setConfirmRollbackBanner(false);
     setLockReport(null);
     setLockError(null);
@@ -441,7 +451,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         targetBytes: res.requestedSize.bytes,
         confirmationSnapshotId: res.confirmationSnapshot?.snapshotId ?? null,
       });
-      if (res.plan.lockReport) {
+      if (res.lockReportWithSnapshots) {
+        setLockReport(res.lockReportWithSnapshots);
+      } else if (res.plan.lockReport) {
         setLockReport(res.plan.lockReport);
       }
     } catch (err) {
@@ -524,6 +536,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
 
     const reqId = `shrink-${Date.now()}`;
     activeRequestIdRef.current = reqId;
+    // One-time snapshot consumption: clear frozen snapshot immediately so UI cannot replay it (SR-20)!
+    setFrozenShrinkSnapshot(null);
     setRunning(true);
     setRunningOperationKind('shrink');
     setCancelling(false);
@@ -611,12 +625,14 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setLiveLogs([]);
 
     try {
+      const resumeSnapshotId = pendingRecoveryScan?.resumeConfirmationSnapshots?.[targetCheckpoint]?.snapshotId ?? null;
       const res = await bridge.invoke<ShrinkWorkflowResult>(
         'resume',
         {
           checkpointOrVhdxPath: targetCheckpoint,
           restoreDriveLetter: restoreMounts,
           stagingDirectory: stagingDir.trim() || null,
+          confirmationSnapshotId: resumeSnapshotId,
         },
         {
           requestId: reqId,
@@ -666,14 +682,30 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setExecError(null);
     setPausedSummary(null);
     try {
+      const undoPath = pendingCheckpoint.undoJournalPath;
+      const matchedUndo = pendingRecoveryScan?.undoJournals?.find(
+        (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
+      );
+      const recoverySnapshotId = pendingRecoveryScan?.recoveryConfirmationSnapshot?.snapshotId ?? null;
       const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
-        path: pendingCheckpoint.undoJournalPath,
+        path: undoPath,
         recursive: false,
         rollback: true,
         cleanupStaging: false,
         deleteJournal: true,
+        confirmationSnapshotId: recoverySnapshotId,
         approvedManifest: {
-          approvedUndoJournalPaths: [pendingCheckpoint.undoJournalPath],
+          approvedUndoJournalPaths: [undoPath],
+          approvedItems: [
+            {
+              path: undoPath,
+              approvedAction: 'rollbackUndoJournal',
+              artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
+              transactionId: matchedUndo?.transactionId ?? pendingCheckpoint.transactionId ?? null,
+              targetPath: matchedUndo?.targetVhdxPath ?? pendingCheckpoint.vhdxPath,
+              targetFileIdentity: matchedUndo?.targetFileIdentity ?? pendingCheckpoint.targetFileIdentity ?? null,
+            },
+          ],
         },
       });
       const count = res.rolledBackUndoJournals?.length ?? 0;
@@ -710,6 +742,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
 
     const reqId = `compact-${Date.now()}`;
     activeRequestIdRef.current = reqId;
+    // One-time snapshot consumption: clear frozen snapshot immediately so UI cannot replay it (SR-20)!
+    setFrozenCompactSnapshot(null);
     setRunning(true);
     setRunningOperationKind('compact');
     setCancelling(false);

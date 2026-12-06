@@ -370,13 +370,16 @@ public sealed class CliApplication
                     }
                 }
 
-                _hardenElevatedPrivileges();
-                var result = _orchestrator.DetachVhdx(new DetachWorkflowOptions(
-                    VhdxPath: vhdxPath,
-                    ForceDismount: force,
-                    TerminateUserProcesses: killUsers), ct);
-                _formatter.WriteDetachResult(result, json);
-                return ExitCodes.Success;
+                return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(vhdxPath), () =>
+                {
+                    _hardenElevatedPrivileges();
+                    var result = _orchestrator.DetachVhdx(new DetachWorkflowOptions(
+                        VhdxPath: vhdxPath,
+                        ForceDismount: force,
+                        TerminateUserProcesses: killUsers), ct);
+                    _formatter.WriteDetachResult(result, json);
+                    return ExitCodes.Success;
+                });
             });
         });
 
@@ -454,10 +457,13 @@ public sealed class CliApplication
                     }
                 }
 
-                _hardenElevatedPrivileges();
-                var result = _orchestrator.Compact(options, ct);
-                _formatter.WriteCompactResult(result, json);
-                return ExitCodes.Success;
+                return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(vhdxPath), () =>
+                {
+                    _hardenElevatedPrivileges();
+                    var result = _orchestrator.Compact(options, ct);
+                    _formatter.WriteCompactResult(result, json);
+                    return ExitCodes.Success;
+                });
             });
         });
 
@@ -619,18 +625,21 @@ public sealed class CliApplication
                         }
                     }
 
-                    _hardenElevatedPrivileges();
-                    var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
-                    var resumeResult = _orchestrator.ResumeShrink(
-                        new ResumeWorkflowOptions(
-                            CheckpointOrVhdxPath: cpPath,
-                            RestoreDriveLetter: restoreMounts,
-                            StagingDirectory: stagingDir,
-                            PreserveCheckpointOnCancel: pauseOnCancel),
-                        resumeProgress,
-                        ct);
-                    _formatter.WriteShrinkResult(resumeResult, json);
-                    return ExitCodes.Success;
+                    return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(cpPath), () =>
+                    {
+                        _hardenElevatedPrivileges();
+                        var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
+                        var resumeResult = _orchestrator.ResumeShrink(
+                            new ResumeWorkflowOptions(
+                                CheckpointOrVhdxPath: cpPath,
+                                RestoreDriveLetter: restoreMounts,
+                                StagingDirectory: stagingDir,
+                                PreserveCheckpointOnCancel: pauseOnCancel),
+                            resumeProgress,
+                            ct);
+                        _formatter.WriteShrinkResult(resumeResult, json);
+                        return ExitCodes.Success;
+                    });
                 }
 
                 if (string.IsNullOrWhiteSpace(rawSize))
@@ -701,11 +710,14 @@ public sealed class CliApplication
                     }
                 }
 
-                _hardenElevatedPrivileges();
-                var progress = _formatter.CreateMigrationProgressReporter(json);
-                var result = _orchestrator.Shrink(options, progress, ct);
-                _formatter.WriteShrinkResult(result, json);
-                return ExitCodes.Success;
+                return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(vhdxPath), () =>
+                {
+                    _hardenElevatedPrivileges();
+                    var progress = _formatter.CreateMigrationProgressReporter(json);
+                    var result = _orchestrator.Shrink(options, progress, ct);
+                    _formatter.WriteShrinkResult(result, json);
+                    return ExitCodes.Success;
+                });
             });
         });
 
@@ -829,16 +841,19 @@ public sealed class CliApplication
                         }
                     }
 
-                    _hardenElevatedPrivileges();
-                    var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
-                    var result = _orchestrator.ResumeShrink(
-                        new ResumeWorkflowOptions(
-                            CheckpointOrVhdxPath: targetCp.CheckpointPath,
-                            RestoreDriveLetter: restoreMounts),
-                        resumeProgress,
-                        ct);
-                    _formatter.WriteShrinkResult(result, json);
-                    return ExitCodes.Success;
+                    return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(targetCp.CheckpointPath), () =>
+                    {
+                        _hardenElevatedPrivileges();
+                        var resumeProgress = _formatter.CreateMigrationProgressReporter(json);
+                        var result = _orchestrator.ResumeShrink(
+                            new ResumeWorkflowOptions(
+                                CheckpointOrVhdxPath: targetCp.CheckpointPath,
+                                RestoreDriveLetter: restoreMounts),
+                            resumeProgress,
+                            ct);
+                        _formatter.WriteShrinkResult(result, json);
+                        return ExitCodes.Success;
+                    });
                 }
 
                 var journalsToRollback = doRollback
@@ -890,79 +905,75 @@ public sealed class CliApplication
                     }
                 }
 
-                _hardenElevatedPrivileges();
-                var rolledBack = new List<string>();
-                var rolledBackUndo = new List<string>();
-                var cleanedUndo = new List<string>();
-                var cleanedCheckpoints = new List<string>();
-                var notes = new List<string>();
+                var initialManifest = RecoveryService.BuildApprovalManifest(scan, rollback: doRollback, cleanupStaging: doCleanup);
+                var leaseKeys = CrossProcessTargetLease.ExpandLeaseKeys(path, initialManifest);
 
-                foreach (var j in journalsToRollback)
+                return ExecuteWithTargetLease(json, leaseKeys, () =>
                 {
-                    _recoveryService.RollbackJournal(j.JournalPath, deleteJournalAfterRollback: deleteJournal);
-                    rolledBack.Add(j.JournalPath);
-                }
+                    _hardenElevatedPrivileges();
+                    var rolledBack = new List<string>();
+                    var rolledBackUndo = new List<string>();
+                    var cleaned = new List<string>();
+                    var cleanedUndo = new List<string>();
+                    var cleanedCheckpoints = new List<string>();
+                    var notes = new List<string>();
 
-                foreach (var u in undoJournalsToRollback)
-                {
-                    var replayed = _recoveryService.RollbackUndoJournal(u.JournalPath, deleteJournalAfterRollback: true);
-                    rolledBackUndo.Add(u.JournalPath);
-                    notes.Add($"Rolled back in-place undo journal '{u.JournalPath}' ({replayed} frame(s) replayed).");
-                }
-
-                var cleaned = new List<string>();
-                if (doCleanup)
-                {
-                    // Re-scan after rollback so aborted replacement files moved back to NewPath are discovered and unprotected.
-                    var refreshed = doRollback ? _recoveryService.Scan(path, recursive) : scan;
-                    var protectedPaths = refreshed.Journals
-                        .Where(j => j.NeedsRollback)
-                        .SelectMany(j => new[] { Path.GetFullPath(j.Journal.NewPath), Path.GetFullPath(j.Journal.BackupPath) })
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                    var refreshedProtectedUndo = refreshed.ResumeCheckpointsOrEmpty
-                        .Where(cp => (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
-                        .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                    var cleanupTargets = refreshed.OrphanStagingFiles
-                        .Where(s => !protectedPaths.Contains(Path.GetFullPath(s.Path)))
-                        .Select(s => s.Path)
-                        .ToList();
-
-                    if (cleanupTargets.Count > 0)
+                    // Phase 1: Execute identity-bound rollback items from the previewed manifest (SR-21)
+                    if (doRollback)
                     {
-                        var cleanupRes = _recoveryService.CleanupOrphanStagingFiles(cleanupTargets, protectedPaths);
-                        cleaned.AddRange(cleanupRes.CleanedStagingFiles);
-                        notes.AddRange(cleanupRes.Notes);
-                    }
-
-                    foreach (var staleUndo in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
-                    {
-                        if (refreshedProtectedUndo.Contains(Path.GetFullPath(staleUndo.JournalPath)))
+                        var rollbackManifest = RecoveryService.BuildApprovalManifest(scan, rollback: true, cleanupStaging: false);
+                        if (rollbackManifest.HasIdentityBoundItems)
                         {
-                            notes.Add($"Preserved undo journal '{staleUndo.JournalPath}' referenced by an active resume checkpoint.");
-                            continue;
-                        }
-                        if (_recoveryService.CleanupUndoJournal(staleUndo.JournalPath))
-                        {
-                            cleanedUndo.Add(staleUndo.JournalPath);
-                            notes.Add($"Deleted stale undo journal '{staleUndo.JournalPath}'.");
+                            var rbRes = _recoveryService.ApplyApprovedManifest(rollbackManifest, deleteSwapJournalAfterRollback: deleteJournal, ct);
+                            rolledBack.AddRange(rbRes.RolledBackJournals);
+                            if (rbRes.RolledBackUndoJournals is not null) rolledBackUndo.AddRange(rbRes.RolledBackUndoJournals);
+                            notes.AddRange(rbRes.Notes);
                         }
                     }
 
-                    foreach (var staleCp in refreshed.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback && !cp.NeedsManualReview))
+                    // Phase 2: Execute identity-bound cleanup (initial previewed staging + staging files restored from
+                    //          the exact swap journals just rolled back), ALWAYS protected by live active-transaction rescan (R2-07)!
+                    if (doCleanup)
                     {
-                        if (_recoveryService.CleanupResumeCheckpoint(staleCp.CheckpointPath))
+                        var cleanupItems = new List<RecoveryApprovedItem>();
+                        if (initialManifest.ApprovedItems is not null)
                         {
-                            cleanedCheckpoints.Add(staleCp.CheckpointPath);
-                            notes.Add($"Deleted stale resume checkpoint '{staleCp.CheckpointPath}'.");
+                            cleanupItems.AddRange(initialManifest.ApprovedItems.Where(i =>
+                                i.ApprovedAction is RecoveryApprovedAction.CleanupStagingFile
+                                    or RecoveryApprovedAction.CleanupStaleUndoJournal
+                                    or RecoveryApprovedAction.CleanupResumeCheckpoint));
+                        }
+
+                        // Include replacement files moved back to NewPath by the exact swap journals we just rolled back.
+                        foreach (var j in journalsToRollback)
+                        {
+                            if (!string.IsNullOrWhiteSpace(j.Journal.NewPath) && File.Exists(j.Journal.NewPath))
+                            {
+                                var restoredNewFull = Path.GetFullPath(j.Journal.NewPath);
+                                if (!cleanupItems.Any(i => string.Equals(Path.GetFullPath(i.Path), restoredNewFull, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    cleanupItems.Add(new RecoveryApprovedItem(
+                                        Path: restoredNewFull,
+                                        ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
+                                        ArtifactFileIdentity: RecoveryService.TryGetFileIdentityString(restoredNewFull)));
+                                }
+                            }
+                        }
+
+                        if (cleanupItems.Count > 0)
+                        {
+                            var cleanupManifest = new RecoveryApprovalManifest(ApprovedItems: cleanupItems);
+                            var cleanupRes = _recoveryService.ApplyApprovedManifest(cleanupManifest, deleteSwapJournalAfterRollback: deleteJournal, ct);
+                            cleaned.AddRange(cleanupRes.CleanedStagingFiles);
+                            if (cleanupRes.CleanedUndoJournals is not null) cleanedUndo.AddRange(cleanupRes.CleanedUndoJournals);
+                            if (cleanupRes.CleanedResumeCheckpoints is not null) cleanedCheckpoints.AddRange(cleanupRes.CleanedResumeCheckpoints);
+                            notes.AddRange(cleanupRes.Notes);
                         }
                     }
-                }
 
-                _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo, cleanedCheckpoints), scan, json);
-                return ExitCodes.Success;
+                    _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo, cleanedCheckpoints), scan, json);
+                    return ExitCodes.Success;
+                });
             });
         });
 
@@ -998,6 +1009,24 @@ public sealed class CliApplication
         {
             _stderr.WriteLine(ex.Message);
             return 1;
+        }
+    }
+
+    private int ExecuteWithTargetLease(bool json, IReadOnlyList<string> leaseKeys, Func<int> body)
+    {
+        if (!CrossProcessTargetLease.TryAcquire(leaseKeys, out var lease, out var conflictingKey))
+        {
+            _formatter.WriteError(
+                ExitCodes.VolumeLocked,
+                "TARGET_OPERATION_IN_PROGRESS",
+                $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'. Wait for it to finish before retrying.",
+                json);
+            return ExitCodes.VolumeLocked;
+        }
+
+        using (lease)
+        {
+            return body();
         }
     }
 

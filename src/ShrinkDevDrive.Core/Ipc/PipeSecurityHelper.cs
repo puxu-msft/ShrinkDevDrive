@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -10,12 +11,38 @@ using ShrinkDevDrive.Core.Native;
 namespace ShrinkDevDrive.Core.Ipc;
 
 /// <summary>
-/// Cryptographic helpers and strict Windows ACL factories for local Named Pipe IPC
-/// and one-time authentication token files with atomic create-time DACL, reparse-point rejection,
-/// single-handle consume/zero/delete, and peer PID/SID verification (SR-26).
+/// Cryptographic helpers and strict Windows ACL factories for local-only Named Pipe IPC
+/// (<c>PIPE_REJECT_REMOTE_CLIENTS</c> + <c>FILE_FLAG_FIRST_PIPE_INSTANCE</c>), ancestor-chain reparse-point
+/// rejection, atomic create-time DACL one-time token files with single-handle consume/zero/delete,
+/// and peer PID / SessionId / User SID verification (SR-26).
 /// </summary>
 public static class PipeSecurityHelper
 {
+    private const uint PipeAccessDuplex = 0x00000003;
+    private const uint FileFlagFirstPipeInstance = 0x00080000;
+    private const uint FileFlagOverlapped = 0x40000000;
+    private const uint PipeTypeByte = 0x00000000;
+    private const uint PipeReadModeByte = 0x00000000;
+    private const uint PipeWait = 0x00000000;
+    internal const uint PipeRejectRemoteClients = 0x00000008;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern SafePipeHandle CreateNamedPipeW(
+        string lpName,
+        uint dwOpenMode,
+        uint dwPipeMode,
+        uint nMaxInstances,
+        uint nOutBufferSize,
+        uint nInBufferSize,
+        uint nDefaultTimeOut,
+        nint lpSecurityAttributes);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientSessionId(
+        SafePipeHandle pipe,
+        out uint clientSessionId);
+
     public static string GeneratePipeName() =>
         $"ShrinkDevDrive.Ipc.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}";
 
@@ -27,27 +54,90 @@ public static class PipeSecurityHelper
         var currentUser = WindowsIdentity.GetCurrent().User
             ?? throw new InvalidOperationException("Unable to determine current Windows user SID.");
         var adminGroup = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        var networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
 
         var security = new PipeSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
         security.AddAccessRule(new PipeAccessRule(currentUser, PipeAccessRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new PipeAccessRule(adminGroup, PipeAccessRights.FullControl, AccessControlType.Allow));
         return security;
     }
 
+    /// <summary>
+    /// Creates a local-only Named Pipe server stream using Win32 <c>CreateNamedPipeW</c> with
+    /// <c>PIPE_REJECT_REMOTE_CLIENTS</c>, <c>FILE_FLAG_FIRST_PIPE_INSTANCE</c>, and an atomic create-time DACL
+    /// denying <c>NT AUTHORITY\NETWORK</c> and allowing only the current user SID + Administrators (SR-26).
+    /// </summary>
     public static NamedPipeServerStream CreateRestrictedServerStream(string pipeName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
-        var pipeSecurity = CreateRestrictedPipeSecurity();
-        return NamedPipeServerStreamAcl.Create(
-            pipeName: pipeName,
-            direction: PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
-            transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous,
-            inBufferSize: 64 * 1024,
-            outBufferSize: 64 * 1024,
-            pipeSecurity: pipeSecurity);
+
+        var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
+            ?? throw new InvalidOperationException("Unable to determine current Windows user SID for Named Pipe DACL.");
+        // Explicit Deny for NT AUTHORITY\NETWORK (NU), Allow only current user SID and Builtin Administrators (BA).
+        var sddl = $"D:P(D;;GA;;;NU)(A;;GA;;;{currentUserSid})(A;;GA;;;BA)";
+
+        if (!AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                AdvApi32Native.SddlRevision1,
+                out var secDescPtr,
+                out _))
+        {
+            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), pipeName);
+        }
+
+        var saPtr = nint.Zero;
+        try
+        {
+            var sa = new Kernel32Native.SecurityAttributes
+            {
+                Length = (uint)Marshal.SizeOf<Kernel32Native.SecurityAttributes>(),
+                SecurityDescriptor = secDescPtr,
+                InheritHandle = false
+            };
+
+            saPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Kernel32Native.SecurityAttributes>());
+            Marshal.StructureToPtr(sa, saPtr, false);
+
+            var fullPipePath = $@"\\.\pipe\{pipeName}";
+            var handle = CreateNamedPipeW(
+                fullPipePath,
+                dwOpenMode: PipeAccessDuplex | FileFlagOverlapped | FileFlagFirstPipeInstance,
+                dwPipeMode: PipeTypeByte | PipeReadModeByte | PipeWait | PipeRejectRemoteClients,
+                nMaxInstances: 1,
+                nOutBufferSize: 64 * 1024,
+                nInBufferSize: 64 * 1024,
+                nDefaultTimeOut: 0,
+                lpSecurityAttributes: saPtr);
+
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                Win32ExceptionHelper.ThrowLastWin32Error("CreateNamedPipeW(PIPE_REJECT_REMOTE_CLIENTS)", fullPipePath);
+            }
+
+            try
+            {
+                return new NamedPipeServerStream(PipeDirection.InOut, isAsync: true, isConnected: false, handle);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            if (saPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(saPtr);
+            }
+            if (secDescPtr != nint.Zero)
+            {
+                Kernel32Native.LocalFree(secDescPtr);
+            }
+        }
     }
 
     /// <summary>
@@ -73,14 +163,42 @@ public static class PipeSecurityHelper
     }
 
     /// <summary>
-    /// Verifies the connected Named Pipe peer user SID AFTER at least one byte (the auth frame) has been
-    /// read from the pipe (Win32 ImpersonateNamedPipeClient requires prior pipe read; error 1368 otherwise) (SR-26).
+    /// Verifies that the connected local Named Pipe client belongs to the exact same Windows Terminal Services
+    /// session as the host process (SR-26).
     /// </summary>
-    public static void VerifyConnectedPipePeerSid(NamedPipeServerStream server)
+    public static uint VerifyConnectedPipeClientSessionId(NamedPipeServerStream server)
     {
         ArgumentNullException.ThrowIfNull(server);
 
-        var expectedUserSid = WindowsIdentity.GetCurrent().User;
+        if (!GetNamedPipeClientSessionId(server.SafePipeHandle, out var clientSessionId))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"Refusing IPC connection: failed to verify local client SessionId (Win32 error {err}).");
+        }
+
+        var expectedSessionId = (uint)Process.GetCurrentProcess().SessionId;
+        if (clientSessionId != expectedSessionId)
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing IPC connection: connected peer SessionId {clientSessionId} does not match host SessionId {expectedSessionId}.");
+        }
+
+        return clientSessionId;
+    }
+
+    /// <summary>
+    /// Verifies the connected Named Pipe peer user SID AFTER at least one byte (the auth frame) has been
+    /// read from the pipe (Win32 ImpersonateNamedPipeClient requires prior pipe read; error 1368 otherwise).
+    /// Strictly requires the peer's user SID to match this host session's user SID, and when
+    /// <paramref name="requireElevated"/> is true additionally verifies Administrator membership (SR-26).
+    /// </summary>
+    public static void VerifyConnectedPipePeerSid(NamedPipeServerStream server, bool requireElevated = false)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+
+        var expectedUserSid = WindowsIdentity.GetCurrent().User
+            ?? throw new UnauthorizedAccessException("Refusing IPC connection: unable to determine host user SID.");
+
         if (!AdvApi32Native.ImpersonateNamedPipeClient(server.SafePipeHandle))
         {
             var err = Marshal.GetLastWin32Error();
@@ -91,13 +209,20 @@ public static class PipeSecurityHelper
         {
             using var peerIdentity = WindowsIdentity.GetCurrent();
             var peerSid = peerIdentity.User;
-            var peerPrincipal = new WindowsPrincipal(peerIdentity);
-            var sameUser = expectedUserSid is not null && peerSid is not null && expectedUserSid.Equals(peerSid);
-            var isElevatedAdmin = peerPrincipal.IsInRole(WindowsBuiltInRole.Administrator);
-            if (!sameUser && !isElevatedAdmin)
+            if (peerSid is null || !expectedUserSid.Equals(peerSid))
             {
                 throw new UnauthorizedAccessException(
-                    $"Refusing IPC connection: peer SID '{peerSid}' does not match host user SID '{expectedUserSid}' and is not an Administrator.");
+                    $"Refusing IPC connection: peer user SID '{peerSid}' does not match host session user SID '{expectedUserSid}'.");
+            }
+
+            if (requireElevated)
+            {
+                var peerPrincipal = new WindowsPrincipal(peerIdentity);
+                if (!peerPrincipal.IsInRole(WindowsBuiltInRole.Administrator))
+                {
+                    throw new UnauthorizedAccessException(
+                        "Refusing elevated IPC connection: connected peer token is not elevated (Administrators role missing).");
+                }
             }
         }
         finally
@@ -108,7 +233,8 @@ public static class PipeSecurityHelper
 
     /// <summary>
     /// Creates a one-time IPC token file with an ATOMIC create-time DACL (current user + Administrators only,
-    /// protected against inheritance), rejecting reparse points on both directory and file (SR-26).
+    /// protected against inheritance), rejecting reparse points on every ancestor directory, verifying the
+    /// opened directory handle, and rejecting reparse points on the created file (SR-26).
     /// </summary>
     public static string CreateProtectedTokenFile(string authToken, string? directoryOverride = null)
     {
@@ -121,8 +247,11 @@ public static class PipeSecurityHelper
                 "ipc-tokens")
             : Path.GetFullPath(directoryOverride);
 
+        // Reject reparse points on any existing ancestor BEFORE creating subdirectories (SR-26).
+        RejectReparsePointsInAncestorChain(dir, "IPC token directory ancestor");
         Directory.CreateDirectory(dir);
-        RejectReparsePointPath(dir, "IPC token directory");
+        RejectReparsePointsInAncestorChain(dir, "IPC token directory");
+        VerifyDirectoryHandleNotReparsePoint(dir);
         ApplyRestrictedDirectoryAclOrThrow(dir);
 
         var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
@@ -190,9 +319,10 @@ public static class PipeSecurityHelper
     }
 
     /// <summary>
-    /// Opens the one-time token file in a SINGLE exclusive handle (rejecting reparse points),
-    /// reads the token, overwrites the exact same handle with zeros, flushes, and marks it for deletion
-    /// via FileDispositionInfo BEFORE closing — explicitly throwing if cleanup fails (SR-26).
+    /// Opens the one-time token file in a SINGLE exclusive handle (rejecting reparse points across the
+    /// entire ancestor directory chain and the token handle itself), reads the token, overwrites the exact
+    /// same handle with zeros, flushes, and marks it for deletion via FileDispositionInfo BEFORE closing —
+    /// explicitly throwing if cleanup fails (SR-26).
     /// </summary>
     public static string ConsumeTokenFile(string tokenFilePath)
     {
@@ -201,7 +331,8 @@ public static class PipeSecurityHelper
         var parentDir = Path.GetDirectoryName(full);
         if (!string.IsNullOrEmpty(parentDir))
         {
-            RejectReparsePointPath(parentDir, "IPC token parent directory");
+            RejectReparsePointsInAncestorChain(parentDir, "IPC token parent directory");
+            VerifyDirectoryHandleNotReparsePoint(parentDir);
         }
 
         using var handle = Kernel32Native.CreateFileW(
@@ -290,6 +421,55 @@ public static class PipeSecurityHelper
         }
     }
 
+    internal static void RejectReparsePointsInAncestorChain(string fullPath, string label)
+    {
+        var current = Path.GetFullPath(fullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var root = Path.GetPathRoot(current)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (!string.IsNullOrEmpty(root) && string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            var attrs = Kernel32Native.GetFileAttributesW(current);
+            if (attrs != uint.MaxValue && (attrs & Kernel32Native.FileAttributeReparsePoint) != 0)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to use path containing reparse point as {label}: '{current}' (ancestor of '{fullPath}').");
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            current = parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
+    private static void VerifyDirectoryHandleNotReparsePoint(string dirPath)
+    {
+        using var dirHandle = Kernel32Native.CreateFileW(
+            dirPath,
+            Kernel32Native.FileReadAttributes,
+            Kernel32Native.FileShareAll,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            Kernel32Native.FileFlagBackupSemantics | Kernel32Native.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (dirHandle.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"Failed to open IPC token directory handle '{dirPath}' for verification (Win32 error {err}).");
+        }
+
+        VerifyHandleNotReparsePoint(dirHandle, dirPath);
+    }
+
     private static void MarkHandleForDeleteOrThrow(SafeFileHandle handle, string path)
     {
         var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
@@ -301,15 +481,6 @@ public static class PipeSecurityHelper
         {
             var err = Marshal.GetLastWin32Error();
             throw new IOException($"Failed to mark consumed IPC token file '{path}' for deletion (Win32 error {err}).");
-        }
-    }
-
-    private static void RejectReparsePointPath(string path, string label)
-    {
-        var attrs = Kernel32Native.GetFileAttributesW(path);
-        if (attrs != uint.MaxValue && (attrs & Kernel32Native.FileAttributeReparsePoint) != 0)
-        {
-            throw new UnauthorizedAccessException($"Refusing to use reparse point as {label}: '{path}'.");
         }
     }
 
@@ -327,7 +498,7 @@ public static class PipeSecurityHelper
 
         if ((basicInfo.FileAttributes & Kernel32Native.FileAttributeReparsePoint) != 0)
         {
-            throw new UnauthorizedAccessException($"Refusing to read or write reparse-point IPC token file: '{path}'.");
+            throw new UnauthorizedAccessException($"Refusing to read or write reparse-point IPC token path: '{path}'.");
         }
     }
 

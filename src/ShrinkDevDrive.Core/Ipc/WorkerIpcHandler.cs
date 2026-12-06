@@ -50,26 +50,74 @@ public sealed class WorkerIpcHandler
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(timeoutMs, outerCancellation).ConfigureAwait(false);
 
+        return await RunOverStreamAsync(
+            pipe,
+            authToken,
+            pipeContext: pipeName,
+            isStreamConnected: () => pipe.IsConnected,
+            outerCancellation: outerCancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs the worker session over an already-connected duplex stream using mutual HMAC-SHA256
+    /// challenge-response authentication, structured terminal-state classification (R2-09),
+    /// cross-process target leasing (SR-24), and mandatory identity-bound recovery manifests (SR-21).
+    /// </summary>
+    public async Task<int> RunOverStreamAsync(
+        Stream pipe,
+        string authToken,
+        string pipeContext = "",
+        Func<bool>? isStreamConnected = null,
+        CancellationToken outerCancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+        ArgumentException.ThrowIfNullOrWhiteSpace(authToken);
+
         using var writeLock = new SemaphoreSlim(1, 1);
 
-        // 2. Send auth frame first; host validates using constant-time comparison before sending commands.
-        await IpcFrameCodec.WriteFrameAsync(pipe, new IpcAuthFrame("auth", authToken), writeLock, outerCancellation).ConfigureAwait(false);
+        // 2. SR-26: Mutual HMAC-SHA256 challenge-response — prove token possession without sending raw token,
+        //    and cryptographically verify the server's HMAC proof before accepting ANY command!
+        var clientNonce = IpcFrameCodec.GenerateNonceHex();
+        var clientProof = IpcFrameCodec.ComputeClientAuthProof(authToken, clientNonce, pipeContext);
+        await IpcFrameCodec.WriteFrameAsync(
+            pipe,
+            new IpcAuthFrame(Type: "auth", ClientNonce: clientNonce, ClientProof: clientProof),
+            writeLock,
+            outerCancellation).ConfigureAwait(false);
 
         var authAck = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(pipe, cancellationToken: outerCancellation).ConfigureAwait(false);
-        if (authAck is null || !string.Equals(authAck.Type, "auth_ok", StringComparison.OrdinalIgnoreCase))
+        if (authAck is null
+            || !string.Equals(authAck.Type, "auth_ok", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(authAck.RequestId)
+            || !IpcFrameCodec.IsValidNonceHex(authAck.ServerNonce)
+            || string.IsNullOrEmpty(authAck.ServerProof))
         {
             return 1;
         }
 
-        // 3. Read the single business command frame so read-only handle inspection commands
-        //    (InspectLocks / PlanShrink / PlanCompact) can temporarily enable SeDebugPrivilege
-        //    for complete service/system handle scanning, while every mutating or general command
-        //    permanently strips high-risk privileges via SE_PRIVILEGE_REMOVED before running.
+        var expectedServerProof = IpcFrameCodec.ComputeServerAuthProof(
+            authToken,
+            clientNonce,
+            authAck.ServerNonce!,
+            authAck.RequestId,
+            pipeContext);
+        if (!IpcFrameCodec.VerifyAuthProof(expectedServerProof, authAck.ServerProof))
+        {
+            // Refuse spoofed/unauthenticated server claiming plain "auth_ok" (SR-26)!
+            return 1;
+        }
+
+        // 3. Read the single business command frame and ensure RequestId matches the authenticated handshake!
         var request = await IpcFrameCodec.ReadFrameAsync<IpcRequestFrame>(pipe, cancellationToken: outerCancellation).ConfigureAwait(false);
         if (request is null)
         {
             _ = PrivilegeManager.HardenProcessPrivileges();
             return 0;
+        }
+
+        if (!string.Equals(request.RequestId, authAck.RequestId, StringComparison.Ordinal))
+        {
+            return 1;
         }
 
         var isReadOnlyHandleScanCommand = request.Command is IpcCommand.InspectLocks
@@ -127,6 +175,43 @@ public sealed class WorkerIpcHandler
                 outerCancellation).ConfigureAwait(false);
         }
 
+        // SR-24: Acquire cross-process file-identity lease for mutating commands unless the authenticated host
+        // already holds the lease on our behalf!
+        CrossProcessTargetLease.CrossProcessTargetLeaseHandle? workerLease = null;
+        if (isMutatingCommand && !request.HostLeaseAcquired)
+        {
+            try
+            {
+                var leaseKeys = ResolveWorkerLeaseKeys(request);
+                if (leaseKeys.Count > 0 && !CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
+                {
+                    await SendErrorAsync(
+                        pipe,
+                        writeLock,
+                        request.RequestId,
+                        4,
+                        "TARGET_OPERATION_IN_PROGRESS",
+                        $"Another ShrinkDevDrive process already holds an exclusive operation lease on target '{conflictingKey}'.",
+                        hardeningReport,
+                        terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
+                    return 4;
+                }
+            }
+            catch (Exception leaseEx)
+            {
+                await SendErrorAsync(
+                    pipe,
+                    writeLock,
+                    request.RequestId,
+                    2,
+                    "INVALID_INPUT",
+                    leaseEx.Message,
+                    hardeningReport,
+                    terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
+                return 2;
+            }
+        }
+
         using var commandCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellation);
         using var pauseCts = new CancellationTokenSource();
 
@@ -135,7 +220,7 @@ public sealed class WorkerIpcHandler
         {
             try
             {
-                while (!commandCts.IsCancellationRequested && pipe.IsConnected)
+                while (!commandCts.IsCancellationRequested && (isStreamConnected?.Invoke() ?? true))
                 {
                     var next = await IpcFrameCodec.ReadFrameAsync<IpcRequestFrame>(pipe, cancellationToken: commandCts.Token).ConfigureAwait(false);
                     if (next is null)
@@ -191,7 +276,7 @@ public sealed class WorkerIpcHandler
                     ExitCode: 0,
                     Result: resultPayload,
                     PrivilegeHardening: hardeningReport,
-                    TerminalState: WorkerTerminalState.Committed),
+                    TerminalState: WorkerTerminalState.Completed),
                 writeLock,
                 CancellationToken.None).ConfigureAwait(false);
 
@@ -242,34 +327,109 @@ public sealed class WorkerIpcHandler
         }
         catch (OperationCanceledException ex)
         {
-            var cancelState = ex.Message.Contains("rolled back", StringComparison.OrdinalIgnoreCase)
-                || !isMutatingCommand
-                ? WorkerTerminalState.RolledBack
-                : WorkerTerminalState.RecoveryRequired;
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 5, "CANCELLED", ex.Message, hardeningReport, terminalState: cancelState).ConfigureAwait(false);
+            // R2-09: NEVER guess RolledBack from exception text! Use structured ITerminalStateException or conservative PartialCommit/RecoveryRequired.
+            var cancelState = ClassifyFailureTerminalState(request, ex, isMutatingCommand);
+            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "CANCELLED";
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 5, errCode, ex.Message, hardeningReport, terminalState: cancelState).ConfigureAwait(false);
             return 5;
         }
-        catch (Exception ex) when (ex is ArgumentException or FormatException or FileNotFoundException)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or FileNotFoundException or UnauthorizedAccessException)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, "INVALID_INPUT", ex.Message, hardeningReport, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
+            var code = ex.Message.StartsWith("RECOVERY_MANIFEST_REQUIRED", StringComparison.OrdinalIgnoreCase)
+                ? "RECOVERY_MANIFEST_REQUIRED"
+                : "INVALID_INPUT";
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, code, ex.Message, hardeningReport, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
             return 2;
         }
         catch (Exception ex)
         {
-            var errState = ex.Message.Contains("rolled back", StringComparison.OrdinalIgnoreCase)
-                ? WorkerTerminalState.RolledBack
-                : WorkerTerminalState.RecoveryRequired;
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 1, "EXECUTION_FAILED", ex.Message, hardeningReport, terminalState: errState).ConfigureAwait(false);
+            // R2-09: NEVER guess RolledBack from ex.Message.Contains("rolled back")!
+            var errState = ClassifyFailureTerminalState(request, ex, isMutatingCommand);
+            var errCode = (ex as ITerminalStateException)?.StructuredErrorCode ?? "EXECUTION_FAILED";
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 1, errCode, ex.Message, hardeningReport, terminalState: errState).ConfigureAwait(false);
             return 1;
         }
         finally
         {
+            workerLease?.Dispose();
             // SR-27: Always restore/disable temporary SeDebugPrivilege in finally even on exception!
             tempDebugScope?.Dispose();
             commandCts.Cancel();
             try { await Task.WhenAny(cancelListener, Task.Delay(100)).ConfigureAwait(false); } catch { /* ignore */ }
         }
     }
+
+    internal static WorkerTerminalState ClassifyFailureTerminalState(IpcRequestFrame request, Exception ex, bool isMutatingCommand)
+    {
+        if (ex is ITerminalStateException structured)
+        {
+            return structured.TerminalState;
+        }
+
+        if (!isMutatingCommand)
+        {
+            return WorkerTerminalState.Rejected;
+        }
+
+        // Check structured persisted checkpoint phase (NEVER exception wording!) to detect Stage 1 committed / Stage 2 partial state.
+        if (HasPersistedStage2Checkpoint(request))
+        {
+            return WorkerTerminalState.PartialCommit;
+        }
+
+        return WorkerTerminalState.RecoveryRequired;
+    }
+
+    private static bool HasPersistedStage2Checkpoint(IpcRequestFrame request)
+    {
+        try
+        {
+            string? cpPath = null;
+            if (request.Command == IpcCommand.Resume && request.Payload is not null)
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcResumePayload>(request.Payload);
+                cpPath = ShrinkResumeCheckpoint.TryFindForVhdx(p.CheckpointOrVhdxPath, p.StagingDirectory);
+            }
+            else if (request.Command == IpcCommand.Shrink && request.Payload is not null)
+            {
+                var p = IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload);
+                cpPath = ShrinkResumeCheckpoint.TryFindForVhdx(p.VhdxPath, p.StagingDirectory);
+            }
+
+            if (cpPath is not null && ShrinkResumeCheckpoint.TryLoad(cpPath, out var cp, out _) && cp is not null)
+            {
+                return cp.Phase is ShrinkResumePhase.Stage2CompactingHost or ShrinkResumePhase.Stage2TruncatingTail;
+            }
+        }
+        catch
+        {
+            // Fall back to RecoveryRequired if checkpoint state cannot be read.
+        }
+
+        return false;
+    }
+
+    private static IReadOnlyList<string> ResolveWorkerLeaseKeys(IpcRequestFrame request)
+    {
+        if (request.Payload is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        return request.Command switch
+        {
+            IpcCommand.Compact => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload).VhdxPath),
+            IpcCommand.Shrink => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload).VhdxPath),
+            IpcCommand.Detach => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcDetachPayload>(request.Payload).VhdxPath),
+            IpcCommand.TerminateProcess => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcTerminateProcessPayload>(request.Payload).TargetVhdxOrVolumePath),
+            IpcCommand.Resume => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcResumePayload>(request.Payload).CheckpointOrVhdxPath),
+            IpcCommand.RecoverApply => ResolveRecoverApplyLeaseKeys(IpcFrameCodec.DeserializePayload<IpcRecoverApplyPayload>(request.Payload)),
+            _ => Array.Empty<string>()
+        };
+    }
+
+    private static IReadOnlyList<string> ResolveRecoverApplyLeaseKeys(IpcRecoverApplyPayload payload) =>
+        CrossProcessTargetLease.ExpandLeaseKeys(payload.Path, payload.ApprovedManifest);
 
     private async Task<JsonElement?> ExecuteCommandAsync(
         IpcRequestFrame request,
@@ -359,7 +519,12 @@ public sealed class WorkerIpcHandler
             case IpcCommand.TerminateProcess:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcTerminateProcessPayload>(request.Payload);
-                var target = new TerminateProcessTarget(p.ProcessId, p.CreationTimeFileTime, p.ExpectedProcessName);
+                if (!IpcFrameCodec.TryParseFileTimeText(p.CreationTimeFileTime, out var parsedFileTime))
+                {
+                    throw new ArgumentException(
+                        $"Invalid lossless 64-bit CreationTimeFileTime decimal string '{p.CreationTimeFileTime}'.");
+                }
+                var target = new TerminateProcessTarget(p.ProcessId, parsedFileTime, p.ExpectedProcessName);
                 var outcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(outcome);
             }
@@ -427,94 +592,22 @@ public sealed class WorkerIpcHandler
             case IpcCommand.RecoverApply:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcRecoverApplyPayload>(request.Payload);
-                var action = await Task.Run(() =>
+                // SR-21: Strictly require an explicit identity-bound RecoveryApprovalManifest (no wide-scope rescan fallback!).
+                if (p.ApprovedManifest is null || p.ApprovedManifest.ApprovedItems is not { Count: > 0 } approvedItems)
                 {
-                    // SR-21: When an approved manifest is supplied, execute STRICTLY the user-approved items
-                    // without ever re-widening scope to newly appeared or sibling artifacts!
-                    if (p.ApprovedManifest is not null)
-                    {
-                        return _recoveryService.ApplyApprovedManifest(p.ApprovedManifest, deleteSwapJournalAfterRollback: p.DeleteJournal, ct);
-                    }
+                    throw new ArgumentException(
+                        "RECOVERY_MANIFEST_REQUIRED: RecoverApply requires an explicit identity-bound RecoveryApprovalManifest with non-empty ApprovedItems.");
+                }
 
-                    var scan = _recoveryService.Scan(p.Path, p.Recursive);
-                    var rolled = new List<string>();
-                    var rolledUndo = new List<string>();
-                    var cleanedUndo = new List<string>();
-                    var cleanedCheckpoints = new List<string>();
-                    var notes = new List<string>();
+                if (approvedItems.Any(i => string.IsNullOrWhiteSpace(i.Path) || string.IsNullOrWhiteSpace(i.ArtifactFileIdentity)))
+                {
+                    throw new ArgumentException(
+                        "RECOVERY_MANIFEST_REQUIRED: Every item in RecoveryApprovalManifest.ApprovedItems must specify both Path and ArtifactFileIdentity.");
+                }
 
-                    if (p.Rollback)
-                    {
-                        foreach (var j in scan.Journals.Where(j => j.NeedsRollback && !j.IsCorrupted && !j.NeedsManualReview))
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            _recoveryService.RollbackJournal(j.JournalPath, deleteJournalAfterRollback: p.DeleteJournal);
-                            rolled.Add(j.JournalPath);
-                        }
-
-                        foreach (var u in scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback && !u.NeedsManualReview))
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            var entries = _recoveryService.RollbackUndoJournal(u.JournalPath, deleteJournalAfterRollback: true);
-                            rolledUndo.Add(u.JournalPath);
-                            notes.Add($"Rolled back in-place undo journal '{u.JournalPath}' ({entries} pre-image frame(s) replayed).");
-                        }
-                    }
-
-                    var cleaned = new List<string>();
-                    if (p.CleanupStaging)
-                    {
-                        var refreshed = p.Rollback ? _recoveryService.Scan(p.Path, p.Recursive) : scan;
-                        var protectedPaths = refreshed.Journals
-                            .Where(j => j.NeedsRollback || j.NeedsManualReview || j.IsCorrupted)
-                            .SelectMany(j => new[] { j.Journal.NewPath, j.Journal.BackupPath })
-                            .Where(s => !string.IsNullOrWhiteSpace(s))
-                            .Select(Path.GetFullPath)
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                        var protectedUndoPaths = refreshed.ResumeCheckpointsOrEmpty
-                            .Where(cp => (cp.CanResume || cp.CanRollback || cp.NeedsManualReview) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
-                            .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                        var targets = refreshed.OrphanStagingFiles
-                            .Where(s => !protectedPaths.Contains(Path.GetFullPath(s.Path)))
-                            .Select(s => s.Path)
-                            .ToList();
-
-                        if (targets.Count > 0)
-                        {
-                            var cleanup = _recoveryService.CleanupOrphanStagingFiles(targets, protectedPaths);
-                            cleaned.AddRange(cleanup.CleanedStagingFiles);
-                            notes.AddRange(cleanup.Notes);
-                        }
-
-                        foreach (var u in refreshed.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
-                        {
-                            if (protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath)))
-                            {
-                                notes.Add($"Preserved undo journal '{u.JournalPath}' referenced by an active resume checkpoint.");
-                                continue;
-                            }
-                            if (_recoveryService.CleanupUndoJournal(u.JournalPath))
-                            {
-                                cleanedUndo.Add(u.JournalPath);
-                                notes.Add($"Deleted stale undo journal '{u.JournalPath}'.");
-                            }
-                        }
-
-                        foreach (var cp in refreshed.ResumeCheckpointsOrEmpty.Where(c => !c.CanResume && !c.CanRollback && !c.NeedsManualReview))
-                        {
-                            if (_recoveryService.CleanupResumeCheckpoint(cp.CheckpointPath))
-                            {
-                                cleanedCheckpoints.Add(cp.CheckpointPath);
-                                notes.Add($"Deleted stale resume checkpoint '{cp.CheckpointPath}'.");
-                            }
-                        }
-                    }
-
-                    return new RecoveryActionResult(rolled, cleaned, notes, rolledUndo, cleanedUndo, cleanedCheckpoints);
-                }, ct).ConfigureAwait(false);
+                var action = await Task.Run(
+                    () => _recoveryService.ApplyApprovedManifest(p.ApprovedManifest, deleteSwapJournalAfterRollback: p.DeleteJournal, ct),
+                    ct).ConfigureAwait(false);
 
                 return IpcFrameCodec.SerializePayloadToElement(action);
             }

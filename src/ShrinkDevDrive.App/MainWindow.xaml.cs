@@ -17,22 +17,42 @@ public partial class MainWindow : Window
     private readonly AppBridgeDispatcher _bridge;
     private bool _webViewReady;
 
-    public static bool IsTrustedWebMessageSource(string? sourceUri)
+    /// <summary>
+    /// SR-28: Strictly allows only the exact packaged top-level app document URI (https://app.shrinkdevdrive.local/ or /index.html).
+    /// </summary>
+    public static bool IsAllowedTopLevelNavigation(string? candidateUri)
     {
-        if (string.IsNullOrWhiteSpace(sourceUri))
+        if (string.IsNullOrWhiteSpace(candidateUri))
         {
             return false;
         }
-        if (!Uri.TryCreate(sourceUri.Trim(), UriKind.Absolute, out var uri))
+        if (!Uri.TryCreate(candidateUri.Trim(), UriKind.Absolute, out var uri))
         {
             return false;
         }
         return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
             && string.Equals(uri.Host, VirtualHostName, StringComparison.OrdinalIgnoreCase)
             && uri.IsDefaultPort
+            && string.IsNullOrEmpty(uri.Query)
+            && string.IsNullOrEmpty(uri.Fragment)
             && (string.Equals(uri.AbsolutePath, "/", StringComparison.Ordinal)
                 || string.Equals(uri.AbsolutePath, "/index.html", StringComparison.OrdinalIgnoreCase));
     }
+
+    /// <summary>
+    /// SR-28: Rejects ALL sub-frame navigations unconditionally — including same-origin iframes!
+    /// </summary>
+    public static bool IsAllowedSubFrameNavigation(string? candidateUri)
+    {
+        _ = candidateUri;
+        return false;
+    }
+
+    /// <summary>
+    /// SR-28: Validates that a WebView2 WebMessage originated strictly from the exact trusted top-level app document.
+    /// </summary>
+    public static bool IsTrustedWebMessageSource(string? sourceUri) =>
+        IsAllowedTopLevelNavigation(sourceUri);
 
     public MainWindow()
     {
@@ -78,10 +98,10 @@ public partial class MainWindow : Window
             core.Settings.AreDefaultContextMenusEnabled = false;
 #endif
 
-            // SR-28: Strictly block any top-level OR sub-frame navigation outside the offline virtual host.
+            // SR-28: Strictly allow ONLY the exact packaged top-level document and unconditionally block ALL sub-frames (including same-origin iframes)!
             core.NavigationStarting += (_, navArgs) =>
             {
-                if (!navArgs.Uri.StartsWith(VirtualOrigin, StringComparison.OrdinalIgnoreCase))
+                if (!IsAllowedTopLevelNavigation(navArgs.Uri))
                 {
                     navArgs.Cancel = true;
                 }
@@ -89,10 +109,18 @@ public partial class MainWindow : Window
 
             core.FrameNavigationStarting += (_, frameNavArgs) =>
             {
-                if (!frameNavArgs.Uri.StartsWith(VirtualOrigin, StringComparison.OrdinalIgnoreCase))
+                if (!IsAllowedSubFrameNavigation(frameNavArgs.Uri))
                 {
                     frameNavArgs.Cancel = true;
                 }
+            };
+
+            core.FrameCreated += (_, frameCreatedArgs) =>
+            {
+                frameCreatedArgs.Frame.NavigationStarting += (_, subNavArgs) =>
+                {
+                    subNavArgs.Cancel = true;
+                };
             };
 
             core.NewWindowRequested += (_, newWinArgs) =>
@@ -183,12 +211,12 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        if (App.SmokeExitAfterReadyMs is null && _bridge.HasActiveMutatingOperations)
+        if (App.SmokeExitAfterReadyMs is null && (_bridge.HasActiveMutatingOperations || _bridge.HasUnsettledOrRunningWorkers))
         {
-            // SR-18: Honest closing prompt — never promise guaranteed rollback before worker confirms terminal state!
+            // SR-18: Honest closing prompt — never promise safe rollback before worker confirms terminal state AND exits!
             var confirm = MessageBox.Show(
                 this,
-                "当前有正在执行的虚拟磁盘写入/卸载任务。\n\n关闭窗口将向后台任务发送取消信号并短暂等待其到达安全终态；若后台尚未确认终态，事务日志/检查点将被保留，请在下次打开时前往「恢复中心」核验状态。\n\n确定要退出 ShrinkDevDrive 吗？",
+                "当前有正在执行或尚未确认终态的虚拟磁盘写入/卸载任务。\n\n关闭窗口将立即拒绝新的写入请求，向后台任务发送取消信号并等待确认终态与子进程退出；若无法确认终态或后台进程仍在运行，相关事务日志/检查点与恢复状态将被保留，请下次启动后前往「恢复中心」核验。\n\n确定要退出 ShrinkDevDrive 吗？",
                 "确认退出",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning,
@@ -200,22 +228,29 @@ public partial class MainWindow : Window
                 return;
             }
 
+            // SR-24: Close admission gate FIRST so no queued mutating request can slip in during shutdown!
+            _bridge.BeginShutdown();
             _bridge.CancelAllOperations();
-            var settled = _bridge.WaitForActiveOperationsAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-            if (!settled)
+            var waitResult = _bridge.WaitForActiveOperationsWithStatusAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            if (!waitResult.AllSettled || waitResult.AnyUnknownOrStillRunning)
             {
                 MessageBox.Show(
                     this,
-                    "后台操作在等待窗口内尚未确认终态（状态未知）。相关撤销日志与检查点已保留，请勿在未核验前直接覆盖原盘，下次启动后请打开「恢复中心」检查并处理。",
-                    "后台状态未知（已保留恢复信息）",
+                    "后台操作在等待窗口内尚未确认终态或底层工作进程尚未退出（状态未知）。相关撤销日志与检查点已保留，请勿在未核验前直接覆盖原盘，下次启动后请打开「恢复中心」检查并处理。",
+                    "后台状态未知（已保留恢复记录）",
                     MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+                    MessageBoxImage.Warning);
             }
         }
         else if (_bridge.HasActiveOperations)
         {
+            _bridge.BeginShutdown();
             _bridge.CancelAllOperations();
-            _ = _bridge.WaitForActiveOperationsAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            _ = _bridge.WaitForActiveOperationsWithStatusAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+        }
+        else
+        {
+            _bridge.BeginShutdown();
         }
 
         SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;

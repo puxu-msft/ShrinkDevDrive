@@ -124,11 +124,13 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
     setConfirmRollbackCp(null);
     setError(null);
     try {
+      const resumeSnapshotId = scanResult.resumeConfirmationSnapshots?.[cp.checkpointPath]?.snapshotId ?? null;
       const res = await bridge.invoke<ShrinkWorkflowResult>(
         'resume',
         {
           checkpointOrVhdxPath: cp.checkpointPath,
           restoreDriveLetter: true,
+          confirmationSnapshotId: resumeSnapshotId,
         },
         {
           onProgress: (p) => setResumeProgress(p),
@@ -155,16 +157,31 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
     setError(null);
     setResumeResult(null);
     try {
-      // SR-21: Pass explicit single-item approvedManifest for this checkpoint's exact undo journal!
+      // SR-21 & SR-20: Pass explicit identity-bound single-item approvedManifest + host confirmationSnapshotId!
+      const undoPath = cp.undoJournalPath;
+      const matchedUndo = (scanResult.undoJournals ?? []).find(
+        (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
+      );
       const approvedManifest: RecoveryApprovalManifest = {
-        approvedUndoJournalPaths: [cp.undoJournalPath],
+        approvedUndoJournalPaths: [undoPath],
+        approvedItems: [
+          {
+            path: undoPath,
+            approvedAction: 'rollbackUndoJournal',
+            artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
+            transactionId: matchedUndo?.transactionId ?? cp.transactionId ?? null,
+            targetPath: matchedUndo?.targetVhdxPath ?? cp.vhdxPath,
+            targetFileIdentity: matchedUndo?.targetFileIdentity ?? cp.targetFileIdentity ?? null,
+          },
+        ],
       };
       const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
-        path: cp.undoJournalPath,
+        path: undoPath,
         recursive: false,
         rollback: true,
         cleanupStaging: false,
         deleteJournal: true,
+        confirmationSnapshotId: scanResult.recoveryConfirmationSnapshot?.snapshotId ?? null,
         approvedManifest,
       });
       setActionResult(res);
@@ -201,13 +218,67 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
     setError(null);
     setConfirmOpen(false);
     try {
-      // SR-21: Build explicit item-by-item approved manifest from the exact previewed scanResult!
+      // SR-21 & SR-20: Build explicit identity-bound approvedManifest + host confirmationSnapshotId!
+      const approvedItems: NonNullable<RecoveryApprovalManifest['approvedItems']> = [];
+      if (doRollback) {
+        for (const j of actionableSwapJournals) {
+          approvedItems.push({
+            path: j.journalPath,
+            approvedAction: 'rollbackSwapJournal',
+            artifactFileIdentity: j.artifactFileIdentity ?? null,
+            transactionId: j.transactionId ?? null,
+            targetPath: j.journal.originalPath,
+            targetFileIdentity: j.targetFileIdentity ?? null,
+          });
+        }
+        for (const u of actionableUndoJournals) {
+          approvedItems.push({
+            path: u.journalPath,
+            approvedAction: 'rollbackUndoJournal',
+            artifactFileIdentity: u.artifactFileIdentity ?? null,
+            transactionId: u.transactionId ?? null,
+            targetPath: u.targetVhdxPath ?? null,
+            targetFileIdentity: u.targetFileIdentity ?? null,
+          });
+        }
+      }
+      if (doCleanup) {
+        for (const s of cleanableStagingList) {
+          approvedItems.push({
+            path: s.path,
+            approvedAction: 'cleanupStagingFile',
+            artifactFileIdentity: s.artifactFileIdentity ?? null,
+          });
+        }
+        for (const u of cleanableStaleUndoList) {
+          approvedItems.push({
+            path: u.journalPath,
+            approvedAction: 'cleanupStaleUndoJournal',
+            artifactFileIdentity: u.artifactFileIdentity ?? null,
+            transactionId: u.transactionId ?? null,
+            targetPath: u.targetVhdxPath ?? null,
+            targetFileIdentity: u.targetFileIdentity ?? null,
+          });
+        }
+        for (const c of cleanableCheckpointsList) {
+          approvedItems.push({
+            path: c.checkpointPath,
+            approvedAction: 'cleanupResumeCheckpoint',
+            artifactFileIdentity: c.artifactFileIdentity ?? null,
+            transactionId: c.transactionId ?? null,
+            targetPath: c.vhdxPath,
+            targetFileIdentity: c.targetFileIdentity ?? null,
+          });
+        }
+      }
+
       const approvedManifest: RecoveryApprovalManifest = {
         approvedSwapJournalPaths: doRollback ? actionableSwapJournals.map((j) => j.journalPath) : [],
         approvedUndoJournalPaths: doRollback ? actionableUndoJournals.map((u) => u.journalPath) : [],
         approvedStagingFilePaths: doCleanup ? cleanableStagingList.map((s) => s.path) : [],
         approvedStaleUndoJournalPaths: doCleanup ? cleanableStaleUndoList.map((u) => u.journalPath) : [],
         approvedResumeCheckpointPaths: doCleanup ? cleanableCheckpointsList.map((c) => c.checkpointPath) : [],
+        approvedItems,
       };
       const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
         path: scanResult.scannedPath,
@@ -215,6 +286,7 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
         rollback: doRollback,
         cleanupStaging: doCleanup,
         deleteJournal,
+        confirmationSnapshotId: scanResult.recoveryConfirmationSnapshot?.snapshotId ?? null,
         approvedManifest,
       });
       setActionResult(res);

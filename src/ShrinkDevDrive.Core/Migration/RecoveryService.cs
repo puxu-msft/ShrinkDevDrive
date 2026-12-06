@@ -1,4 +1,3 @@
-using System.Text.Json;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.VirtualDisk;
@@ -12,6 +11,23 @@ public enum RecoveryScanScope
     SingleArtifactFile
 }
 
+public enum RecoveryApprovedAction
+{
+    RollbackSwapJournal,
+    RollbackUndoJournal,
+    CleanupStagingFile,
+    CleanupStaleUndoJournal,
+    CleanupResumeCheckpoint
+}
+
+public sealed record RecoveryApprovedItem(
+    string Path,
+    RecoveryApprovedAction ApprovedAction,
+    string? ArtifactFileIdentity = null,
+    string? TransactionId = null,
+    string? TargetPath = null,
+    string? TargetFileIdentity = null);
+
 public sealed record DiscoveredJournal(
     string JournalPath,
     SwapJournal Journal,
@@ -22,7 +38,10 @@ public sealed record DiscoveredJournal(
     string RecommendedAction,
     bool IsCorrupted = false,
     bool NeedsManualReview = false,
-    string? CorruptionReason = null);
+    string? CorruptionReason = null,
+    string? ArtifactFileIdentity = null,
+    string? TargetFileIdentity = null,
+    string? TransactionId = null);
 
 public sealed record DiscoveredUndoJournal(
     string JournalPath,
@@ -39,7 +58,10 @@ public sealed record DiscoveredUndoJournal(
     bool NeedsManualReview = false,
     UndoJournalIntegrityStatus IntegrityStatus = UndoJournalIntegrityStatus.Valid,
     long LastValidOffset = 0,
-    UndoJournalKind JournalKind = UndoJournalKind.Stage1Undo);
+    UndoJournalKind JournalKind = UndoJournalKind.Stage1Undo,
+    string? ArtifactFileIdentity = null,
+    string? TargetFileIdentity = null,
+    string? TransactionId = null);
 
 public sealed record DiscoveredResumeCheckpoint(
     string CheckpointPath,
@@ -68,14 +90,18 @@ public sealed record DiscoveredResumeCheckpoint(
     string DiagnosticMessage,
     string RecommendedAction,
     bool NeedsManualReview = false,
-    string? IsolatedWorkingVhdxPath = null);
+    string? IsolatedWorkingVhdxPath = null,
+    string? ArtifactFileIdentity = null,
+    string? TargetFileIdentity = null,
+    string? TransactionId = null);
 
 public sealed record OrphanStagingFile(
     string Path,
     ulong SizeBytes,
     DateTimeOffset LastWriteUtc,
     bool IsAttached,
-    bool ReferencedByActiveJournal);
+    bool ReferencedByActiveJournal,
+    string? ArtifactFileIdentity = null);
 
 public sealed record RetainedBackupFile(
     string Path,
@@ -87,7 +113,11 @@ public sealed record RecoveryApprovalManifest(
     IReadOnlyList<string>? ApprovedUndoJournalPaths = null,
     IReadOnlyList<string>? ApprovedStagingFilePaths = null,
     IReadOnlyList<string>? ApprovedStaleUndoJournalPaths = null,
-    IReadOnlyList<string>? ApprovedResumeCheckpointPaths = null);
+    IReadOnlyList<string>? ApprovedResumeCheckpointPaths = null,
+    IReadOnlyList<RecoveryApprovedItem>? ApprovedItems = null)
+{
+    public bool HasIdentityBoundItems => ApprovedItems is { Count: > 0 };
+}
 
 public sealed record RecoveryScanResult(
     string ScannedPath,
@@ -139,8 +169,6 @@ public interface IRecoveryService
 /// </summary>
 public sealed class RecoveryService : IRecoveryService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
-
     private readonly IVirtualDiskService _vhdx;
     private readonly TransactionalSwapManager _swapManager;
 
@@ -148,6 +176,116 @@ public sealed class RecoveryService : IRecoveryService
     {
         _vhdx = vhdx ?? new VirtualDiskService();
         _swapManager = swapManager ?? new TransactionalSwapManager();
+    }
+
+    public static string? FormatFileIdentity(FileIdentityInfo id) =>
+        id.IsValid ? $"FID:{id.VolumeSerialNumber:X16}:{id.FileIdHigh:X16}:{id.FileIdLow:X16}" : null;
+
+    public static string? TryGetFileIdentityString(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+        return FormatFileIdentity(FileIdentityHelper.TryGetFromPath(path));
+    }
+
+    /// <summary>
+    /// Builds an identity-bound <see cref="RecoveryApprovalManifest"/> directly from a previewed <see cref="RecoveryScanResult"/> (SR-21).
+    /// </summary>
+    public static RecoveryApprovalManifest BuildApprovalManifest(
+        RecoveryScanResult scan,
+        bool rollback = true,
+        bool cleanupStaging = true)
+    {
+        ArgumentNullException.ThrowIfNull(scan);
+
+        var items = new List<RecoveryApprovedItem>();
+        var swapPaths = new List<string>();
+        var undoPaths = new List<string>();
+        var stagingPaths = new List<string>();
+        var staleUndoPaths = new List<string>();
+        var checkpointPaths = new List<string>();
+
+        if (rollback)
+        {
+            foreach (var j in scan.Journals.Where(j => j.NeedsRollback && !j.IsCorrupted && !j.NeedsManualReview))
+            {
+                swapPaths.Add(j.JournalPath);
+                items.Add(new RecoveryApprovedItem(
+                    Path: j.JournalPath,
+                    ApprovedAction: RecoveryApprovedAction.RollbackSwapJournal,
+                    ArtifactFileIdentity: j.ArtifactFileIdentity ?? TryGetFileIdentityString(j.JournalPath),
+                    TransactionId: j.TransactionId,
+                    TargetPath: j.Journal.OriginalPath,
+                    TargetFileIdentity: j.TargetFileIdentity));
+            }
+
+            foreach (var u in scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback && !u.NeedsManualReview))
+            {
+                undoPaths.Add(u.JournalPath);
+                items.Add(new RecoveryApprovedItem(
+                    Path: u.JournalPath,
+                    ApprovedAction: RecoveryApprovedAction.RollbackUndoJournal,
+                    ArtifactFileIdentity: u.ArtifactFileIdentity ?? TryGetFileIdentityString(u.JournalPath),
+                    TransactionId: u.TransactionId,
+                    TargetPath: u.TargetVhdxPath,
+                    TargetFileIdentity: u.TargetFileIdentity));
+            }
+        }
+
+        if (cleanupStaging)
+        {
+            var protectedUndoPaths = scan.ResumeCheckpointsOrEmpty
+                .Where(cp => !rollback && (cp.CanResume || cp.CanRollback || cp.NeedsManualReview) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var s in scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || rollback))
+            {
+                stagingPaths.Add(s.Path);
+                items.Add(new RecoveryApprovedItem(
+                    Path: s.Path,
+                    ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
+                    ArtifactFileIdentity: s.ArtifactFileIdentity ?? TryGetFileIdentityString(s.Path)));
+            }
+
+            foreach (var u in scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
+            {
+                if (protectedUndoPaths.Contains(Path.GetFullPath(u.JournalPath)))
+                {
+                    continue;
+                }
+                staleUndoPaths.Add(u.JournalPath);
+                items.Add(new RecoveryApprovedItem(
+                    Path: u.JournalPath,
+                    ApprovedAction: RecoveryApprovedAction.CleanupStaleUndoJournal,
+                    ArtifactFileIdentity: u.ArtifactFileIdentity ?? TryGetFileIdentityString(u.JournalPath),
+                    TransactionId: u.TransactionId,
+                    TargetPath: u.TargetVhdxPath,
+                    TargetFileIdentity: u.TargetFileIdentity));
+            }
+
+            foreach (var cp in scan.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback && !cp.NeedsManualReview))
+            {
+                checkpointPaths.Add(cp.CheckpointPath);
+                items.Add(new RecoveryApprovedItem(
+                    Path: cp.CheckpointPath,
+                    ApprovedAction: RecoveryApprovedAction.CleanupResumeCheckpoint,
+                    ArtifactFileIdentity: cp.ArtifactFileIdentity ?? TryGetFileIdentityString(cp.CheckpointPath),
+                    TransactionId: cp.TransactionId,
+                    TargetPath: cp.VhdxPath,
+                    TargetFileIdentity: cp.TargetFileIdentity));
+            }
+        }
+
+        return new RecoveryApprovalManifest(
+            ApprovedSwapJournalPaths: swapPaths,
+            ApprovedUndoJournalPaths: undoPaths,
+            ApprovedStagingFilePaths: stagingPaths,
+            ApprovedStaleUndoJournalPaths: staleUndoPaths,
+            ApprovedResumeCheckpointPaths: checkpointPaths,
+            ApprovedItems: items);
     }
 
     public RecoveryScanResult Scan(string pathOrDirectory, bool recursive = false)
@@ -239,9 +377,11 @@ public sealed class RecoveryService : IRecoveryService
 
         foreach (var jPath in journalCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            var journalArtifactId = TryGetFileIdentityString(jPath);
             if (!TransactionalSwapManager.TryReadAndVerifyJournal(jPath, out var parsed, out var parseErr) || parsed is null)
             {
-                // SR-19: Corrupted/unreadable swap journals MUST enter NeedsManualReview isolation (never silently skipped!)
+                // SR-19 & R2-04: Corrupted, unreadable, unknown SchemaVersion, or unknown-state swap journals
+                // MUST enter NeedsManualReview isolation (never silently skipped or auto-rolled back!).
                 var placeholder = new SwapJournal(
                     OriginalPath: singleVhdxTargetPath ?? jPath,
                     NewPath: string.Empty,
@@ -255,10 +395,11 @@ public sealed class RecoveryService : IRecoveryService
                     NewExists: false,
                     BackupExists: false,
                     NeedsRollback: false,
-                    RecommendedAction: $"MANUAL REVIEW REQUIRED: Swap journal '{Path.GetFileName(jPath)}' is corrupted or failed CRC verification ({parseErr}); preserved and excluded from automatic cleanup.",
+                    RecommendedAction: $"MANUAL REVIEW REQUIRED: Swap journal '{Path.GetFileName(jPath)}' is corrupted, unsupported, or failed verification ({parseErr}); preserved and excluded from automatic cleanup.",
                     IsCorrupted: true,
                     NeedsManualReview: true,
-                    CorruptionReason: parseErr));
+                    CorruptionReason: parseErr,
+                    ArtifactFileIdentity: journalArtifactId));
                 continue;
             }
 
@@ -275,7 +416,7 @@ public sealed class RecoveryService : IRecoveryService
                 || (parsed.State == SwapTransactionState.Prepared && !origExists && backupExists);
             var needsManualReview = (!origExists && !backupExists && parsed.State != SwapTransactionState.Committed);
 
-            if (needsRollback || needsManualReview)
+            if (needsRollback || needsManualReview || isMidMoveState || parsed.State == SwapTransactionState.Prepared)
             {
                 if (!string.IsNullOrWhiteSpace(parsed.NewPath)) activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.NewPath));
                 if (!string.IsNullOrWhiteSpace(parsed.BackupPath)) activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.BackupPath));
@@ -293,6 +434,10 @@ public sealed class RecoveryService : IRecoveryService
                         _ => "MANUAL REVIEW REQUIRED: Inspect manually."
                     };
 
+            var targetIdentityStr = FormatFileIdentity(parsed.OriginalFileIdentity)
+                ?? (origExists ? TryGetFileIdentityString(parsed.OriginalPath) : null);
+            var txIdStr = parsed.TransactionId != Guid.Empty ? parsed.TransactionId.ToString("D") : null;
+
             journals.Add(new DiscoveredJournal(
                 JournalPath: jPath,
                 Journal: parsed,
@@ -302,7 +447,10 @@ public sealed class RecoveryService : IRecoveryService
                 NeedsRollback: needsRollback,
                 RecommendedAction: recommended,
                 IsCorrupted: false,
-                NeedsManualReview: needsManualReview));
+                NeedsManualReview: needsManualReview,
+                ArtifactFileIdentity: journalArtifactId,
+                TargetFileIdentity: targetIdentityStr,
+                TransactionId: txIdStr));
         }
 
         // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal / *.shrink-compact-undo)
@@ -394,6 +542,11 @@ public sealed class RecoveryService : IRecoveryService
                                         ? "Incomplete in-place shrink detected; detach target VHDX and roll back undo journal to restore byte-identical original."
                                         : "Incomplete in-place shrink detected; roll back undo journal to restore byte-identical original VHDX.";
 
+            var undoArtifactId = TryGetFileIdentityString(uPath);
+            var undoTargetId = FormatFileIdentity(info.TargetFileIdentity)
+                ?? (targetExists ? TryGetFileIdentityString(info.TargetVhdxPath) : null);
+            var undoTxId = info.TransactionId != Guid.Empty ? info.TransactionId.ToString("D") : null;
+
             undoJournals.Add(new DiscoveredUndoJournal(
                 JournalPath: info.JournalPath,
                 TargetVhdxPath: info.TargetVhdxPath,
@@ -409,7 +562,10 @@ public sealed class RecoveryService : IRecoveryService
                 NeedsManualReview: needsManualReview,
                 IntegrityStatus: info.IntegrityStatus,
                 LastValidOffset: info.LastValidOffset,
-                JournalKind: info.JournalKind));
+                JournalKind: info.JournalKind,
+                ArtifactFileIdentity: undoArtifactId,
+                TargetFileIdentity: undoTargetId,
+                TransactionId: undoTxId));
         }
 
         // 1c. Discover resumable in-place shrink checkpoints (*.shrink-resume.json) strictly scoped (SR-21)
@@ -465,7 +621,8 @@ public sealed class RecoveryService : IRecoveryService
                     SizeBytes: (ulong)fi.Length,
                     LastWriteUtc: fi.LastWriteTimeUtc,
                     IsAttached: isAttached,
-                    ReferencedByActiveJournal: activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath))));
+                    ReferencedByActiveJournal: activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath)),
+                    ArtifactFileIdentity: TryGetFileIdentityString(sPath)));
             }
 
             // 3. Discover retained backup files (*.shrink-backup-*.vhdx) for visibility (never auto-deleted)
@@ -484,8 +641,10 @@ public sealed class RecoveryService : IRecoveryService
     }
 
     /// <summary>
-    /// Executes recovery strictly against an explicit user-approved manifest of paths (SR-21),
-    /// validating each approved item individually without ever re-widening to newly appeared or sibling artifacts!
+    /// Executes recovery strictly against an explicit user-approved manifest (SR-21 &amp; R2-07).
+    /// Verifies each approved item's OS ArtifactFileIdentity, TransactionId, TargetPath/TargetFileIdentity,
+    /// and eligibility before acting, and ALWAYS re-scans live transactions (swap journals, resume checkpoints,
+    /// and undo journals) before cleaning any staging file so active references can never be deleted.
     /// </summary>
     public RecoveryActionResult ApplyApprovedManifest(
         RecoveryApprovalManifest manifest,
@@ -500,8 +659,221 @@ public sealed class RecoveryService : IRecoveryService
         var cleanedUndos = new List<string>();
         var cleanedCheckpoints = new List<string>();
         var notes = new List<string>();
-        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        if (manifest.ApprovedItems is { Count: > 0 })
+        {
+            var distinctItems = manifest.ApprovedItems
+                .GroupBy(i => (Path.GetFullPath(i.Path).ToUpperInvariant(), i.ApprovedAction))
+                .Select(g => g.First())
+                .ToList();
+
+            // Phase 1: Rollbacks first (swap journals, then undo journals) with strict identity/tx/target re-verification
+            foreach (var item in distinctItems.Where(i => i.ApprovedAction == RecoveryApprovedAction.RollbackSwapJournal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var full = Path.GetFullPath(item.Path);
+                if (!File.Exists(full))
+                {
+                    notes.Add($"Skipped approved swap journal '{full}' (no longer present).");
+                    continue;
+                }
+                if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes))
+                {
+                    continue;
+                }
+
+                var discovered = Scan(full).Journals.FirstOrDefault();
+                if (discovered is null || discovered.IsCorrupted || discovered.NeedsManualReview)
+                {
+                    notes.Add($"Skipped swap journal '{full}' (requires manual review: {discovered?.CorruptionReason ?? "corrupt/invalid"}).");
+                    continue;
+                }
+                if (!VerifyBindingMatches(full, item.TransactionId, discovered.TransactionId, "TransactionId", notes)
+                    || !VerifyPathBindingMatches(full, item.TargetPath, discovered.Journal.OriginalPath, notes)
+                    || !VerifyOptionalBindingMatches(full, item.TargetFileIdentity, discovered.TargetFileIdentity, "TargetFileIdentity", notes))
+                {
+                    continue;
+                }
+                if (!discovered.NeedsRollback)
+                {
+                    notes.Add($"Skipped swap journal '{full}' (no longer needs rollback; state={discovered.Journal.State}).");
+                    continue;
+                }
+
+                RollbackJournal(full, deleteJournalAfterRollback: deleteSwapJournalAfterRollback);
+                rolledJournals.Add(full);
+                notes.Add($"Rolled back approved swap journal '{full}'.");
+            }
+
+            foreach (var item in distinctItems.Where(i => i.ApprovedAction == RecoveryApprovedAction.RollbackUndoJournal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var full = Path.GetFullPath(item.Path);
+                if (!File.Exists(full))
+                {
+                    notes.Add($"Skipped approved undo journal '{full}' (no longer present).");
+                    continue;
+                }
+                if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes))
+                {
+                    continue;
+                }
+
+                var discovered = Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
+                if (discovered is null || discovered.NeedsManualReview)
+                {
+                    notes.Add($"Skipped undo journal '{full}' (requires manual review: {discovered?.RecommendedAction ?? "invalid"}).");
+                    continue;
+                }
+                if (!VerifyBindingMatches(full, item.TransactionId, discovered.TransactionId, "TransactionId", notes)
+                    || !VerifyPathBindingMatches(full, item.TargetPath, discovered.TargetVhdxPath, notes)
+                    || !VerifyOptionalBindingMatches(full, item.TargetFileIdentity, discovered.TargetFileIdentity, "TargetFileIdentity", notes))
+                {
+                    continue;
+                }
+                if (!discovered.NeedsRollback)
+                {
+                    notes.Add($"Skipped undo journal '{full}' (0 valid pre-image frames).");
+                    continue;
+                }
+
+                var replayed = RollbackUndoJournal(full, deleteJournalAfterRollback: true);
+                rolledUndos.Add(full);
+                notes.Add($"Rolled back approved undo journal '{full}' ({replayed} frame(s) replayed).");
+            }
+
+            // Phase 2: Re-scan LIVE active transactions across ALL directories referenced by staging + manifest targets (R2-07)!
+            var approvedStagingItems = distinctItems
+                .Where(i => i.ApprovedAction == RecoveryApprovedAction.CleanupStagingFile)
+                .ToList();
+            if (approvedStagingItems.Count > 0)
+            {
+                var stagingDirs = distinctItems
+                    .SelectMany(i => new[] { i.Path, i.TargetPath })
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => Path.GetDirectoryName(Path.GetFullPath(p!)))
+                    .Where(d => !string.IsNullOrWhiteSpace(d))
+                    .Select(d => d!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var activeProtection = CollectLiveActiveProtection(stagingDirs);
+
+                var verifiedStagingPaths = new List<string>();
+                foreach (var item in approvedStagingItems)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var full = Path.GetFullPath(item.Path);
+                    if (!File.Exists(full))
+                    {
+                        continue;
+                    }
+                    if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes))
+                    {
+                        continue;
+                    }
+
+                    var parentDir = Path.GetDirectoryName(full);
+                    if (!string.IsNullOrEmpty(parentDir) && activeProtection.DirectoriesWithCorruptedSwapJournals.Contains(parentDir))
+                    {
+                        notes.Add($"Protected staging file '{full}': directory contains an unreadable/corrupted swap journal requiring manual review.");
+                        continue;
+                    }
+
+                    verifiedStagingPaths.Add(full);
+                }
+
+                if (verifiedStagingPaths.Count > 0)
+                {
+                    var res = CleanupOrphanStagingFiles(
+                        verifiedStagingPaths,
+                        activeProtection.ProtectedPaths,
+                        activeProtection.ProtectedFileIdentities);
+                    cleanedStaging.AddRange(res.CleanedStagingFiles);
+                    notes.AddRange(res.Notes);
+                }
+            }
+
+            var staleUndoItems = distinctItems
+                .Where(i => i.ApprovedAction == RecoveryApprovedAction.CleanupStaleUndoJournal)
+                .ToList();
+            if (staleUndoItems.Count > 0)
+            {
+                var undoDirs = staleUndoItems
+                    .Select(i => Path.GetDirectoryName(Path.GetFullPath(i.Path)))
+                    .Where(d => !string.IsNullOrWhiteSpace(d))
+                    .Select(d => d!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var activeProtection = CollectLiveActiveProtection(undoDirs);
+
+                foreach (var item in staleUndoItems)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var full = Path.GetFullPath(item.Path);
+                    if (!File.Exists(full)) continue;
+                    if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes)) continue;
+                    if (activeProtection.ProtectedUndoPaths.Contains(full))
+                    {
+                        notes.Add($"Preserved undo journal '{full}' (referenced by a live resume checkpoint).");
+                        continue;
+                    }
+
+                    var discovered = Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
+                    if (discovered is null || discovered.NeedsRollback || discovered.NeedsManualReview)
+                    {
+                        notes.Add($"Preserved undo journal '{full}' (not eligible for automatic cleanup).");
+                        continue;
+                    }
+                    if (!VerifyBindingMatches(full, item.TransactionId, discovered.TransactionId, "TransactionId", notes)
+                        || !VerifyPathBindingMatches(full, item.TargetPath, discovered.TargetVhdxPath, notes)
+                        || !VerifyOptionalBindingMatches(full, item.TargetFileIdentity, discovered.TargetFileIdentity, "TargetFileIdentity", notes))
+                    {
+                        continue;
+                    }
+                    if (CleanupUndoJournal(full))
+                    {
+                        cleanedUndos.Add(full);
+                        notes.Add($"Deleted approved empty undo journal '{full}'.");
+                    }
+                }
+            }
+
+            foreach (var item in distinctItems.Where(i => i.ApprovedAction == RecoveryApprovedAction.CleanupResumeCheckpoint))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var full = Path.GetFullPath(item.Path);
+                if (!File.Exists(full)) continue;
+                if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes)) continue;
+
+                var discovered = Scan(full).ResumeCheckpointsOrEmpty.FirstOrDefault();
+                if (discovered is null || discovered.CanResume || discovered.CanRollback || discovered.NeedsManualReview)
+                {
+                    notes.Add($"Preserved resume checkpoint '{full}' (active or requires manual review).");
+                    continue;
+                }
+                if (!VerifyBindingMatches(full, item.TransactionId, discovered.TransactionId, "TransactionId", notes)
+                    || !VerifyPathBindingMatches(full, item.TargetPath, discovered.VhdxPath, notes)
+                    || !VerifyOptionalBindingMatches(full, item.TargetFileIdentity, discovered.TargetFileIdentity, "TargetFileIdentity", notes))
+                {
+                    continue;
+                }
+                if (CleanupResumeCheckpoint(full))
+                {
+                    cleanedCheckpoints.Add(full);
+                    notes.Add($"Deleted approved stale resume checkpoint '{full}'.");
+                }
+            }
+
+            return new RecoveryActionResult(
+                rolledJournals,
+                cleanedStaging,
+                notes,
+                rolledUndos,
+                cleanedUndos,
+                cleanedCheckpoints);
+        }
+
+        // Legacy path-only manifest fallback (internal direct C# callers): still strictly re-scans live active transactions (R2-07)!
         foreach (var rawPath in (manifest.ApprovedSwapJournalPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -556,31 +928,77 @@ public sealed class RecoveryService : IRecoveryService
 
         var approvedStaging = (manifest.ApprovedStagingFilePaths ?? Array.Empty<string>())
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(Path.GetFullPath)
             .Where(File.Exists)
             .ToList();
         if (approvedStaging.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var res = CleanupOrphanStagingFiles(approvedStaging, protectedPaths);
-            cleanedStaging.AddRange(res.CleanedStagingFiles);
-            notes.AddRange(res.Notes);
+            var stagingDirs = approvedStaging
+                .Select(Path.GetDirectoryName)
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => d!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var activeProtection = CollectLiveActiveProtection(stagingDirs);
+
+            var safeStaging = new List<string>();
+            foreach (var sp in approvedStaging)
+            {
+                var parentDir = Path.GetDirectoryName(sp);
+                if (!string.IsNullOrEmpty(parentDir) && activeProtection.DirectoriesWithCorruptedSwapJournals.Contains(parentDir))
+                {
+                    notes.Add($"Protected staging file '{sp}': directory contains an unreadable/corrupted swap journal requiring manual review.");
+                    continue;
+                }
+                safeStaging.Add(sp);
+            }
+
+            if (safeStaging.Count > 0)
+            {
+                var res = CleanupOrphanStagingFiles(
+                    safeStaging,
+                    activeProtection.ProtectedPaths,
+                    activeProtection.ProtectedFileIdentities);
+                cleanedStaging.AddRange(res.CleanedStagingFiles);
+                notes.AddRange(res.Notes);
+            }
         }
 
-        foreach (var rawPath in (manifest.ApprovedStaleUndoJournalPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
+        var approvedStaleUndos = (manifest.ApprovedStaleUndoJournalPaths ?? Array.Empty<string>())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(Path.GetFullPath)
+            .Where(File.Exists)
+            .ToList();
+        if (approvedStaleUndos.Count > 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var full = Path.GetFullPath(rawPath);
-            if (!File.Exists(full)) continue;
-            var item = Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
-            if (item is null || item.NeedsRollback || item.NeedsManualReview)
+            var undoDirs = approvedStaleUndos
+                .Select(Path.GetDirectoryName)
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => d!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var activeProtection = CollectLiveActiveProtection(undoDirs);
+
+            foreach (var full in approvedStaleUndos)
             {
-                notes.Add($"Preserved undo journal '{full}' (not eligible for automatic cleanup).");
-                continue;
-            }
-            if (CleanupUndoJournal(full))
-            {
-                cleanedUndos.Add(full);
-                notes.Add($"Deleted approved empty undo journal '{full}'.");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (activeProtection.ProtectedUndoPaths.Contains(full))
+                {
+                    notes.Add($"Preserved undo journal '{full}' (referenced by a live resume checkpoint).");
+                    continue;
+                }
+                var item = Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
+                if (item is null || item.NeedsRollback || item.NeedsManualReview)
+                {
+                    notes.Add($"Preserved undo journal '{full}' (not eligible for automatic cleanup).");
+                    continue;
+                }
+                if (CleanupUndoJournal(full))
+                {
+                    cleanedUndos.Add(full);
+                    notes.Add($"Deleted approved empty undo journal '{full}'.");
+                }
             }
         }
 
@@ -609,6 +1027,167 @@ public sealed class RecoveryService : IRecoveryService
             rolledUndos,
             cleanedUndos,
             cleanedCheckpoints);
+    }
+
+    private sealed record LiveActiveProtectionSet(
+        HashSet<string> ProtectedPaths,
+        HashSet<string> ProtectedFileIdentities,
+        HashSet<string> ProtectedUndoPaths,
+        HashSet<string> DirectoriesWithCorruptedSwapJournals);
+
+    private static LiveActiveProtectionSet CollectLiveActiveProtection(IEnumerable<string> directories)
+    {
+        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var protectedFileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var protectedUndoPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var corruptDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddProtectedPath(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            var full = Path.GetFullPath(p);
+            protectedPaths.Add(full);
+            var idStr = TryGetFileIdentityString(full);
+            if (!string.IsNullOrEmpty(idStr))
+            {
+                protectedFileIds.Add(idStr);
+            }
+        }
+
+        foreach (var rawDir in directories.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(rawDir) || !Directory.Exists(rawDir)) continue;
+            var dir = Path.GetFullPath(rawDir);
+
+            // 1. Live swap journals (*.shrink-journal.json)
+            foreach (var jPath in Directory.EnumerateFiles(dir, "*.shrink-journal.json", SearchOption.TopDirectoryOnly))
+            {
+                if (!TransactionalSwapManager.TryReadAndVerifyJournal(jPath, out var parsed, out _) || parsed is null)
+                {
+                    corruptDirs.Add(dir);
+                    continue;
+                }
+
+                // Protect ALL active/unsettled/manual-review swap references (anything not cleanly Committed or RolledBack)
+                if (parsed.State is not (SwapTransactionState.Committed or SwapTransactionState.RolledBack))
+                {
+                    AddProtectedPath(parsed.OriginalPath);
+                    AddProtectedPath(parsed.NewPath);
+                    AddProtectedPath(parsed.BackupPath);
+
+                    var origId = FormatFileIdentity(parsed.OriginalFileIdentity);
+                    var newId = FormatFileIdentity(parsed.NewFileIdentity);
+                    var bkId = FormatFileIdentity(parsed.BackupFileIdentity);
+                    var swappedId = FormatFileIdentity(parsed.SwappedNewFileIdentity);
+                    if (origId is not null) protectedFileIds.Add(origId);
+                    if (newId is not null) protectedFileIds.Add(newId);
+                    if (bkId is not null) protectedFileIds.Add(bkId);
+                    if (swappedId is not null) protectedFileIds.Add(swappedId);
+                }
+            }
+
+            // 2. Live resume checkpoints (*.shrink-resume.json)
+            foreach (var cpPath in Directory.EnumerateFiles(dir, $"*{ShrinkResumeCheckpoint.DefaultFileExtension}", SearchOption.TopDirectoryOnly))
+            {
+                if (!ShrinkResumeCheckpoint.TryLoad(cpPath, out var cp, out _) || cp is null)
+                {
+                    corruptDirs.Add(dir);
+                    continue;
+                }
+
+                AddProtectedPath(cp.VhdxPath);
+                AddProtectedPath(cp.IsolatedWorkingVhdxPath);
+                if (!string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                {
+                    var fullUndo = Path.GetFullPath(cp.UndoJournalPath);
+                    protectedUndoPaths.Add(fullUndo);
+                    AddProtectedPath(fullUndo);
+                }
+                if (!string.IsNullOrWhiteSpace(cp.PendingCleanupJournalPath))
+                {
+                    AddProtectedPath(cp.PendingCleanupJournalPath);
+                }
+            }
+
+            // 3. Live undo journals (*.shrink-undo / *.shrink-compact-undo / *.shrink-undo.journal)
+            foreach (var uPath in Directory.EnumerateFiles(dir, "*.shrink-*undo*", SearchOption.TopDirectoryOnly).Where(IsUndoJournalFileName))
+            {
+                var info = UndoJournal.Inspect(uPath);
+                if (!info.IsHeaderValid || !info.IsComplete || info.ValidEntryCount > 0 || info.JournalKind == UndoJournalKind.Stage2MiniBatUndo)
+                {
+                    AddProtectedPath(info.TargetVhdxPath);
+                    var targetId = FormatFileIdentity(info.TargetFileIdentity);
+                    if (targetId is not null) protectedFileIds.Add(targetId);
+                }
+            }
+        }
+
+        return new LiveActiveProtectionSet(protectedPaths, protectedFileIds, protectedUndoPaths, corruptDirs);
+    }
+
+    private static bool VerifyArtifactIdentityMatches(string fullPath, string? expectedArtifactId, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(expectedArtifactId))
+        {
+            notes.Add($"DRIFT_REJECTED: Approved item '{fullPath}' is missing required ArtifactFileIdentity binding.");
+            return false;
+        }
+
+        var liveId = TryGetFileIdentityString(fullPath);
+        if (string.IsNullOrWhiteSpace(liveId) || !string.Equals(expectedArtifactId, liveId, StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add($"DRIFT_REJECTED: ArtifactFileIdentity mismatch for '{fullPath}' (approved={expectedArtifactId}, live={liveId ?? "unavailable"}); refusing execution.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool VerifyBindingMatches(string fullPath, string? approved, string? live, string fieldName, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(approved) && string.IsNullOrWhiteSpace(live))
+        {
+            return true;
+        }
+        if (!string.Equals(approved, live, StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add($"DRIFT_REJECTED: {fieldName} mismatch for '{fullPath}' (approved={approved ?? "(none)"}, live={live ?? "(none)"}); refusing execution.");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool VerifyOptionalBindingMatches(string fullPath, string? approved, string? live, string fieldName, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(approved))
+        {
+            return true;
+        }
+        if (!string.Equals(approved, live, StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add($"DRIFT_REJECTED: {fieldName} mismatch for '{fullPath}' (approved={approved}, live={live ?? "(none)"}); refusing execution.");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool VerifyPathBindingMatches(string fullPath, string? approvedPath, string? livePath, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(approvedPath))
+        {
+            return true;
+        }
+        if (string.IsNullOrWhiteSpace(livePath))
+        {
+            notes.Add($"DRIFT_REJECTED: TargetPath missing on live artifact '{fullPath}' (approved={approvedPath}); refusing execution.");
+            return false;
+        }
+        if (!string.Equals(Path.GetFullPath(approvedPath), Path.GetFullPath(livePath), StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add($"DRIFT_REJECTED: TargetPath mismatch for '{fullPath}' (approved={approvedPath}, live={livePath}); refusing execution.");
+            return false;
+        }
+        return true;
     }
 
     private DiscoveredResumeCheckpoint InspectResumeCheckpoint(string checkpointPath)
@@ -643,7 +1222,8 @@ public sealed class RecoveryService : IRecoveryService
                 UpdatedUtc: fi.Exists ? fi.LastWriteTimeUtc : DateTimeOffset.UtcNow,
                 DiagnosticMessage: $"Corrupted or unreadable checkpoint file: {loadError}",
                 RecommendedAction: "MANUAL REVIEW REQUIRED: Inspect target VHDX and any associated .shrink-undo journal before removing this corrupted checkpoint.",
-                NeedsManualReview: true);
+                NeedsManualReview: true,
+                ArtifactFileIdentity: TryGetFileIdentityString(fullCpPath));
         }
 
         var fullVhdx = Path.GetFullPath(cp.VhdxPath);
@@ -885,20 +1465,37 @@ public sealed class RecoveryService : IRecoveryService
             DiagnosticMessage: diag,
             RecommendedAction: advice,
             NeedsManualReview: needsManualReview,
-            IsolatedWorkingVhdxPath: cp.IsolatedWorkingVhdxPath);
+            IsolatedWorkingVhdxPath: cp.IsolatedWorkingVhdxPath,
+            ArtifactFileIdentity: TryGetFileIdentityString(fullCpPath),
+            TargetFileIdentity: targetExists ? TryGetFileIdentityString(effectiveVhdx) : null,
+            TransactionId: cp.TransactionId != Guid.Empty ? cp.TransactionId.ToString("D") : null);
     }
 
     public SwapJournal RollbackJournal(string journalPath, bool deleteJournalAfterRollback = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
         var fullJournalPath = Path.GetFullPath(journalPath);
-        _ = JsonSerializer.Deserialize<SwapJournal>(File.ReadAllText(fullJournalPath), JsonOptions)
-            ?? throw new InvalidOperationException($"Invalid journal file: {fullJournalPath}");
+        if (!TransactionalSwapManager.TryReadAndVerifyJournal(fullJournalPath, out var parsedJournal, out var parseErr) || parsedJournal is null)
+        {
+            throw new InvalidDataException($"Invalid or unsupported swap journal '{fullJournalPath}': {parseErr}");
+        }
+
+        if (parsedJournal.State == SwapTransactionState.Committed)
+        {
+            throw new InvalidOperationException($"Refusing to roll back already-Committed swap journal '{fullJournalPath}'.");
+        }
 
         var rolledBack = _swapManager.RecoverOrRollback(
             fullJournalPath,
             preRollbackCleanup: pathToDetach =>
             {
+                // SR-02 / SR-19: Verify the file at pathToDetach belongs to THIS swap transaction BEFORE detaching!
+                if (!TransactionalSwapManager.IsTargetPathOwnedBySwapTransaction(parsedJournal, pathToDetach))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to detach '{pathToDetach}' prior to swap rollback: target file identity does not belong to swap transaction '{parsedJournal.TransactionId}'.");
+                }
+
                 if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(pathToDetach)))
                 {
                     _vhdx.Detach(pathToDetach);
@@ -946,6 +1543,23 @@ public sealed class RecoveryService : IRecoveryService
             : associatedCp is not null && File.Exists(associatedCp.EffectiveVhdxPath)
                 ? associatedCp.EffectiveVhdxPath
                 : throw new FileNotFoundException($"Target VHDX recorded in undo journal not found: '{info.TargetVhdxPath}'.", info.TargetVhdxPath);
+
+        // SR-02: Verify live TargetFileIdentity via read-only attribute handle BEFORE detaching any mounted VHDX!
+        // Never blindly detach a foreign replacement disk sitting at the same path.
+        if (!allowDifferentFileIdentityOverride && info.TargetFileIdentity.IsValid)
+        {
+            var liveId = FileIdentityHelper.TryGetFromPath(effectiveTarget);
+            if (!liveId.IsValid)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to detach or roll back '{effectiveTarget}': unable to read live OS file identity to verify against undo journal header ({info.TargetFileIdentity}).");
+            }
+            if (!info.TargetFileIdentity.Matches(liveId))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to detach or roll back '{effectiveTarget}': live target file identity ({liveId}) does not match undo journal header identity ({info.TargetFileIdentity}); target file may have been replaced.");
+            }
+        }
 
         if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(effectiveTarget)))
         {
@@ -1109,7 +1723,13 @@ public sealed class RecoveryService : IRecoveryService
 
     public RecoveryActionResult CleanupOrphanStagingFiles(
         IReadOnlyList<string> stagingFilePaths,
-        IReadOnlySet<string>? protectedPaths = null)
+        IReadOnlySet<string>? protectedPaths = null) =>
+        CleanupOrphanStagingFiles(stagingFilePaths, protectedPaths, protectedFileIdentities: null);
+
+    public RecoveryActionResult CleanupOrphanStagingFiles(
+        IReadOnlyList<string> stagingFilePaths,
+        IReadOnlySet<string>? protectedPaths,
+        IReadOnlySet<string>? protectedFileIdentities)
     {
         var cleaned = new List<string>();
         var notes = new List<string>();
@@ -1128,13 +1748,23 @@ public sealed class RecoveryService : IRecoveryService
 
             if (protectedPaths is not null && protectedPaths.Contains(full))
             {
-                notes.Add($"Skipped '{full}': referenced by an active incomplete swap journal. Roll back the journal first.");
+                notes.Add($"Skipped '{full}': referenced by an active incomplete transaction. Roll back or complete the transaction first.");
                 continue;
             }
 
             if (!File.Exists(full))
             {
                 continue;
+            }
+
+            if (protectedFileIdentities is not null)
+            {
+                var liveId = TryGetFileIdentityString(full);
+                if (!string.IsNullOrEmpty(liveId) && protectedFileIdentities.Contains(liveId))
+                {
+                    notes.Add($"Skipped '{full}': file identity ({liveId}) is referenced by an active transaction.");
+                    continue;
+                }
             }
 
             if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(full)))

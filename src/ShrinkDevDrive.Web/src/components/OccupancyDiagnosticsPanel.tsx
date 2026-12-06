@@ -32,7 +32,7 @@ interface OccupancyDiagnosticsPanelProps {
   compactLayout?: boolean;
   rescanLabel?: string;
   onRescan: (elevated: boolean) => void;
-  onTerminateProcess?: (processId: number, processName: string, creationTimeFileTime: number) => void;
+  onTerminateProcess?: (processId: number, processName: string, creationTimeFileTime: string) => void;
   onForceDetach?: () => void;
 }
 
@@ -273,6 +273,10 @@ export function OccupancyDiagnosticsPanel({
             const isCritical = Boolean(proc.isSystemOrCritical);
             const isConfirmingKill = confirmKillPid === proc.processId;
             const isTerminatingThis = terminatingPid === proc.processId;
+            const creationTimeText =
+              typeof proc.creationTimeFileTime === 'string' && /^[1-9]\d*$/.test(proc.creationTimeFileTime.trim())
+                ? proc.creationTimeFileTime.trim()
+                : null;
 
             return (
               <div key={proc.processId} className="fluent-subtle p-3 space-y-2">
@@ -327,11 +331,11 @@ export function OccupancyDiagnosticsPanel({
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={isTerminatingThis || busy || loading || !proc.creationTimeFileTime}
+                            disabled={isTerminatingThis || busy || loading || !creationTimeText}
                             onClick={() => {
-                              if (!proc.creationTimeFileTime) return;
+                              if (!creationTimeText) return;
                               setConfirmKillPid(null);
-                              onTerminateProcess(proc.processId, proc.processName, proc.creationTimeFileTime);
+                              onTerminateProcess(proc.processId, proc.processName, creationTimeText);
                             }}
                             className="rounded bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
                           >
@@ -348,8 +352,8 @@ export function OccupancyDiagnosticsPanel({
                       ) : (
                         <button
                           type="button"
-                          disabled={isTerminatingThis || busy || loading || !proc.creationTimeFileTime}
-                          title={!proc.creationTimeFileTime ? '缺少进程创建时间戳校验，禁止裸 PID 结束' : undefined}
+                          disabled={isTerminatingThis || busy || loading || !creationTimeText}
+                          title={!creationTimeText ? '缺少无损 64 位进程创建时间戳校验，禁止裸 PID 结束' : undefined}
                           onClick={() => setConfirmKillPid(proc.processId)}
                           className="inline-flex items-center gap-1 rounded-md border border-red-500/35 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-700 dark:text-red-300 hover:bg-red-500/20 disabled:opacity-45 cursor-pointer"
                         >

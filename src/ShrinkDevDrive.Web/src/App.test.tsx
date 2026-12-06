@@ -1071,7 +1071,7 @@ describe('ShrinkDevDrive Web UI', () => {
                 handleCount: 5,
                 totalMatchedHandles: 5,
                 handleKinds: ['currentWorkingDirectory', 'openFile'],
-                creationTimeFileTime: 133500000000000000,
+                creationTimeFileTime: '133500000000000000',
                 occupiedPaths: [
                   'E:\\repos\\a\\b\\c\\file1.log',
                   'E:\\repos\\a\\b\\c\\file2.log',
@@ -1477,8 +1477,10 @@ describe('ShrinkDevDrive Web UI', () => {
     expect(screen.getByRole('button', { name: /工作台与发现/ })).toBeDisabled();
 
     const applyCall = bridge.calls.find((c) => c.action === 'recoverApply');
-    const manifest = (applyCall?.payload as { approvedManifest?: { approvedUndoJournalPaths?: string[] } })?.approvedManifest;
+    const manifest = (applyCall?.payload as { approvedManifest?: { approvedUndoJournalPaths?: string[]; approvedItems?: Array<{ path: string; approvedAction: string }> } })?.approvedManifest;
     expect(manifest?.approvedUndoJournalPaths).toEqual(['D:\\Dev\\a.vhdx.shrink-undo']);
+    expect(manifest?.approvedItems?.[0]?.path).toBe('D:\\Dev\\a.vhdx.shrink-undo');
+    expect(manifest?.approvedItems?.[0]?.approvedAction).toBe('rollbackUndoJournal');
 
     act(() => {
       resolveApply!({
@@ -1489,5 +1491,281 @@ describe('ShrinkDevDrive Web UI', () => {
       });
     });
     await waitFor(() => expect(screen.getByRole('button', { name: /工作台与发现/ })).not.toBeDisabled());
+  });
+
+  it('R2-05 & SR-20 & SR-21: preserves 64-bit FILETIME string precision (>2^53-1), forwards one-time host snapshots without replay, and sends identity-bound recovery manifests', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    // Precision-sensitive 64-bit Windows FILETIME (> Number.MAX_SAFE_INTEGER = 9007199254740991)
+    // Converting this string to IEEE-754 number would truncate the trailing digits ("37" -> "30"/"40")!
+    const exactFileTime64 = '133812345678901237';
+    expect(String(Number(exactFileTime64))).not.toBe(exactFileTime64);
+
+    bridge.on('inspect', async (): Promise<InspectEnvelope> => ({
+      report: {
+        diskInfo: {
+          path: 'D:\\Dev\\DevDrive.vhdx',
+          format: 'Vhdx',
+          allocationType: 'Dynamic',
+          virtualSizeBytes: 100 * GIB,
+          physicalSizeBytes: 60 * GIB,
+          hostFileSizeBytes: 60 * GIB,
+          blockSizeBytes: 32 * 1024 * 1024,
+          logicalSectorSizeBytes: 512,
+          physicalSectorSizeBytes: 4096,
+          identifier: '11111111-1111-1111-1111-111111111111',
+          virtualDiskId: '11111111-1111-1111-1111-111111111111',
+          is4kAligned: true,
+          isLoaded: true,
+        },
+        wasAlreadyAttached: true,
+        physicalDrivePath: '\\\\.\\PhysicalDrive4',
+        volumes: [
+          {
+            volumeGuidPath: '\\\\?\\Volume{1111}\\',
+            mountPaths: ['E:\\'],
+            diskNumber: 4,
+            fileSystem: 'ReFS',
+            label: 'Dev',
+            volumeSerialNumber: 1,
+            clusterSizeBytes: 4096,
+            totalBytes: 100 * GIB,
+            freeBytes: 80 * GIB,
+            usedBytes: 20 * GIB,
+            devDrive: { systemDevDriveEnabled: true, isDevDrive: false, isTrusted: false, rawQueryOutput: '' },
+          },
+        ],
+      },
+      estimatedMinimumSafeVirtualSizeBytes: 30 * GIB,
+      minimumSafeBasis: 'ReFS',
+    }));
+
+    bridge.on('inspectLocks', async () => ({
+      inputPath: 'D:\\Dev\\DevDrive.vhdx',
+      vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+      isAttached: true,
+      physicalDrivePath: '\\\\.\\PhysicalDrive4',
+      isAdministrator: true,
+      hasElevatedHandleScanPrivilege: true,
+      volumes: [],
+      occupyingProcesses: [
+        {
+          processId: 7777,
+          processName: 'node',
+          detectionSource: 'KernelHandleTable',
+          isSystemOrCritical: false,
+          totalMatchedHandles: 2,
+          handleKinds: ['openFile'],
+          creationTimeFileTime: exactFileTime64,
+          occupiedPaths: ['E:\\repo\\index.ts'],
+        },
+      ],
+      reasons: [],
+      uninspectableProcessCount: 0,
+      uninspectableProcesses: [],
+      requiresElevationForFullHandleScan: false,
+      anyVolumeInUse: true,
+      canForceDismount: true,
+      forceDismountSafetyBlockers: [],
+      detachConfirmationSnapshot: {
+        snapshotId: 'snap-detach-once-1',
+        action: 'detach',
+        targetPath: 'D:\\Dev\\DevDrive.vhdx',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:00000000000000AA',
+        parametersFingerprint: 'fp-detach',
+        forceDismount: false,
+        createdUtc: new Date().toISOString(),
+        planGeneration: 1,
+        canForceDismount: true,
+      },
+      terminateConfirmationSnapshots: {
+        [`7777:${exactFileTime64}`]: {
+          snapshotId: 'snap-term-7777',
+          action: 'terminateProcess',
+          targetPath: 'D:\\Dev\\DevDrive.vhdx',
+          targetFileIdentity: 'FID:0000000000000001:0000000000000000:00000000000000AA',
+          parametersFingerprint: 'fp-term',
+          forceDismount: false,
+          createdUtc: new Date().toISOString(),
+          planGeneration: 2,
+        },
+      },
+    }));
+
+    bridge.on('terminateProcess', async (payload) => {
+      const p = payload as { processId: number };
+      return {
+        processId: p.processId,
+        processName: 'node',
+        terminated: true,
+        statusMessage: 'Terminated cleanly',
+      };
+    });
+
+    bridge.on('planShrink', async () => ({
+      requestedSize: { bytes: 50 * GIB, originalInput: '50GiB', unit: 'GiB', isDecimalUnit: false },
+      confirmationSnapshot: {
+        snapshotId: 'snap-shrink-once-1',
+        action: 'shrink',
+        targetPath: 'D:\\Dev\\DevDrive.vhdx',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:00000000000000AA',
+        parametersFingerprint: 'fp-shrink',
+        forceDismount: false,
+        createdUtc: new Date().toISOString(),
+        planGeneration: 3,
+      },
+      plan: {
+        vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+        inspection: (await bridge.invoke<InspectEnvelope>('inspect')).report,
+        recommendedStrategy: 'reFsInPlace',
+        selectedStrategy: 'reFsInPlace',
+        currentVirtualSizeBytes: 100 * GIB,
+        currentHostFileSizeBytes: 60 * GIB,
+        targetVirtualSizeBytes: 50 * GIB,
+        isDevDrive: false,
+        devDriveFloorApplies: false,
+        requiresElevation: false,
+        keepBackup: true,
+        allowOnlineSource: false,
+        stagingDirectory: 'D:\\Dev',
+        backupDirectory: 'D:\\Dev',
+        occupyingProcesses: [],
+        blockers: [],
+        warnings: [],
+        steps: ['Shrink'],
+        canProceed: true,
+      },
+    }));
+
+    bridge.on('shrink', async () => ({
+      vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+      executedStrategy: 'reFsInPlace',
+      virtualSizeBeforeBytes: 100 * GIB,
+      virtualSizeAfterBytes: 50 * GIB,
+      hostFileSizeBeforeBytes: 60 * GIB,
+      hostFileSizeAfterBytes: 30 * GIB,
+      totalDuration: '00:00:01',
+      notes: ['Done'],
+    }));
+
+    bridge.on('recoverScan', async () => ({
+      scannedPath: 'D:\\Dev',
+      journals: [
+        {
+          journalPath: 'D:\\Dev\\disk.vhdx.shrink-journal.json',
+          journal: {
+            originalPath: 'D:\\Dev\\disk.vhdx',
+            newPath: 'D:\\Dev\\disk.shrink-staging-1.vhdx',
+            backupPath: 'D:\\Dev\\disk.shrink-backup-1.vhdx',
+            state: 'swapped',
+            updatedUtc: new Date().toISOString(),
+          },
+          originalExists: true,
+          newExists: false,
+          backupExists: true,
+          needsRollback: true,
+          recommendedAction: 'Rollback required',
+          artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000111',
+          targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000222',
+          transactionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        },
+      ],
+      orphanStagingFiles: [
+        {
+          path: 'D:\\Dev\\orphan.shrink-staging-9.vhdx',
+          sizeBytes: 2048,
+          lastWriteUtc: new Date().toISOString(),
+          isAttached: false,
+          referencedByActiveJournal: false,
+          artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000333',
+        },
+      ],
+      backupFiles: [],
+      undoJournals: [],
+      resumeCheckpoints: [],
+      recoveryConfirmationSnapshot: {
+        snapshotId: 'snap-recover-1',
+        action: 'recoverApply',
+        targetPath: 'D:\\Dev',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000001',
+        parametersFingerprint: 'fp-rec',
+        forceDismount: false,
+        createdUtc: new Date().toISOString(),
+        planGeneration: 4,
+      },
+    }));
+
+    bridge.on('recoverApply', async () => ({
+      rolledBackJournals: ['D:\\Dev\\disk.vhdx.shrink-journal.json'],
+      cleanedStagingFiles: ['D:\\Dev\\orphan.shrink-staging-9.vhdx'],
+      notes: ['Recovered cleanly'],
+    }));
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    expect(await screen.findByText(/node \(PID 7777\)/)).toBeInTheDocument();
+
+    // 1. R2-05: Terminating process MUST round-trip exact 64-bit FILETIME string AND host snapshotId!
+    await user.click(screen.getByRole('button', { name: /结束进程/ }));
+    await user.click(screen.getByRole('button', { name: /确认结束/ }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.action === 'terminateProcess')).toBe(true));
+
+    const termCall = bridge.calls.find((c) => c.action === 'terminateProcess');
+    const termPayload = termCall?.payload as { creationTimeFileTime?: unknown; confirmationSnapshotId?: string };
+    expect(typeof termPayload.creationTimeFileTime).toBe('string');
+    expect(termPayload.creationTimeFileTime).toBe(exactFileTime64);
+    expect(termPayload.confirmationSnapshotId).toBe('snap-term-7777');
+
+    // 2. SR-20: Executing Shrink consumes one-time snapshotId and immediately clears frozen snapshot (preventing replay)!
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    await user.click(await screen.findByRole('button', { name: /确认并开始收缩/ }));
+    await user.click(await screen.findByRole('button', { name: /立即执行收缩/ }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.action === 'shrink')).toBe(true));
+
+    const shrinkCall = bridge.calls.find((c) => c.action === 'shrink');
+    expect((shrinkCall?.payload as { confirmationSnapshotId?: string })?.confirmationSnapshotId).toBe('snap-shrink-once-1');
+    // Execute button must no longer be available after one-time snapshot consumption
+    expect(screen.queryByRole('button', { name: /确认并开始收缩/ })).not.toBeInTheDocument();
+
+    // 3. SR-21: RecoveryView sends confirmationSnapshotId + identity-bound approvedItems!
+    await user.click(screen.getByRole('button', { name: /崩溃恢复与清理/ }));
+    await user.type(screen.getByLabelText('恢复扫描路径'), 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+    expect(await screen.findByText(/disk\.vhdx\.shrink-journal\.json/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /执行恢复与清理/ }));
+    await user.click(screen.getByRole('button', { name: /确认执行/ }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.action === 'recoverApply')).toBe(true));
+
+    const recCall = bridge.calls.find((c) => c.action === 'recoverApply');
+    const recPayload = recCall?.payload as {
+      confirmationSnapshotId?: string;
+      approvedManifest?: {
+        approvedItems?: Array<{
+          path: string;
+          approvedAction: string;
+          artifactFileIdentity?: string;
+          transactionId?: string;
+          targetPath?: string;
+          targetFileIdentity?: string;
+        }>;
+      };
+    };
+    expect(recPayload.confirmationSnapshotId).toBe('snap-recover-1');
+    expect(recPayload.approvedManifest?.approvedItems).toEqual([
+      {
+        path: 'D:\\Dev\\disk.vhdx.shrink-journal.json',
+        approvedAction: 'rollbackSwapJournal',
+        artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000111',
+        transactionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        targetPath: 'D:\\Dev\\disk.vhdx',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000222',
+      },
+      {
+        path: 'D:\\Dev\\orphan.shrink-staging-9.vhdx',
+        approvedAction: 'cleanupStagingFile',
+        artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000333',
+      },
+    ]);
   });
 });
