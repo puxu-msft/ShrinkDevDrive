@@ -95,6 +95,22 @@ public sealed class CrossProcessFileTransactionLease : IDisposable
 public static class FileIdentityHelper
 {
     private const int FileRenameInfoClass = 3;
+    private const uint InvalidFileAttributes = 0xFFFF_FFFFu;
+    private const uint FileAttributeDirectory = 0x0000_0010u;
+    internal const int ErrorFileNotFound = 2;
+    internal const int ErrorPathNotFound = 3;
+    internal const int ErrorAccessDenied = 5;
+
+    internal enum PathExistenceProbeResult
+    {
+        ExistsFile = 0,
+        ExistsDirectory = 1,
+        NotFound = 2,
+        AccessOrIoError = 3
+    }
+
+    [DllImport(Kernel32Native.DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
 
     [DllImport(Kernel32Native.DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern uint GetFinalPathNameByHandleW(
@@ -365,6 +381,9 @@ public static class FileIdentityHelper
 
     private static readonly AsyncLocal<string?> ActiveTransactionIndexDirectoryOverrideLocal = new();
     private static readonly AsyncLocal<Func<string, bool>?> DirectoryFlushOverrideLocal = new();
+    private static readonly AsyncLocal<Func<string, (PathExistenceProbeResult Result, int Win32Error)>?> PathExistenceProbeOverrideLocal = new();
+    private static readonly AsyncLocal<Func<string, ulong>?> StrictFreeSpaceOverrideLocal = new();
+    private static readonly AsyncLocal<Func<string, (bool Ok, string? VolumeGuidRoot, ulong VolumeSerial)>?> VolumeIdentityOverrideLocal = new();
 
     internal static string? ActiveTransactionIndexDirectoryOverrideForTest
     {
@@ -376,6 +395,71 @@ public static class FileIdentityHelper
     {
         get => DirectoryFlushOverrideLocal.Value;
         set => DirectoryFlushOverrideLocal.Value = value;
+    }
+
+    internal static Func<string, (PathExistenceProbeResult Result, int Win32Error)>? PathExistenceProbeOverrideForTest
+    {
+        get => PathExistenceProbeOverrideLocal.Value;
+        set => PathExistenceProbeOverrideLocal.Value = value;
+    }
+
+    internal static Func<string, ulong>? StrictFreeSpaceOverrideForTest
+    {
+        get => StrictFreeSpaceOverrideLocal.Value;
+        set => StrictFreeSpaceOverrideLocal.Value = value;
+    }
+
+    internal static Func<string, (bool Ok, string? VolumeGuidRoot, ulong VolumeSerial)>? VolumeIdentityOverrideForTest
+    {
+        get => VolumeIdentityOverrideLocal.Value;
+        set => VolumeIdentityOverrideLocal.Value = value;
+    }
+
+    /// <summary>
+    /// SR-01: Exact Win32 existence probe using GetFileAttributesW.
+    /// Treats ONLY explicit ERROR_FILE_NOT_FOUND (2) and ERROR_PATH_NOT_FOUND (3) as NotFound;
+    /// NEVER swallows ERROR_ACCESS_DENIED (5) or other I/O failures as non-existent!
+    /// </summary>
+    internal static PathExistenceProbeResult ProbePathExistence(string path, out int win32Error)
+    {
+        win32Error = 0;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            win32Error = ErrorPathNotFound;
+            return PathExistenceProbeResult.NotFound;
+        }
+
+        var fullPath = Path.GetFullPath(path);
+        if (PathExistenceProbeOverrideForTest is { } testOverride)
+        {
+            var (res, err) = testOverride(fullPath);
+            win32Error = err;
+            return res;
+        }
+
+        var attrs = GetFileAttributesW(fullPath);
+        if (attrs != InvalidFileAttributes)
+        {
+            return (attrs & FileAttributeDirectory) != 0
+                ? PathExistenceProbeResult.ExistsDirectory
+                : PathExistenceProbeResult.ExistsFile;
+        }
+
+        win32Error = Marshal.GetLastWin32Error();
+        if (win32Error is ErrorFileNotFound or ErrorPathNotFound)
+        {
+            return PathExistenceProbeResult.NotFound;
+        }
+
+        return PathExistenceProbeResult.AccessOrIoError;
+    }
+
+    private static Exception CreatePathProbeException(string path, int win32Error, string purpose)
+    {
+        var msg = $"Failed to probe {purpose} '{path}' (Win32Error={win32Error}); refusing to treat access/IO error as non-existent (SR-01).";
+        return win32Error == ErrorAccessDenied
+            ? new UnauthorizedAccessException(msg)
+            : new IOException(msg);
     }
 
     /// <summary>
@@ -475,7 +559,9 @@ public static class FileIdentityHelper
 
     /// <summary>
     /// Reads the persistent FileId-keyed active transaction record if present (SR-01).
-    /// Fail-closed: if the index file exists but is unreadable, corrupt, or bound to a different FileId,
+    /// Fail-closed: treats ONLY explicit ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND as absent;
+    /// throws immediately on ERROR_ACCESS_DENIED or any other probe error instead of misreporting absent!
+    /// If the index file exists but is unreadable, corrupt, or bound to a different FileId,
     /// returns true with a non-null <paramref name="error"/> so callers refuse to start a new transaction.
     /// </summary>
     public static bool TryGetActiveTransaction(
@@ -491,9 +577,30 @@ public static class FileIdentityHelper
         }
 
         var indexPath = GetActiveTransactionIndexPath(identity);
-        if (!File.Exists(indexPath))
+        var probe = ProbePathExistence(indexPath, out var probeErr);
+        if (probe == PathExistenceProbeResult.NotFound)
         {
+            // Verify parent directory itself didn't fail with ERROR_ACCESS_DENIED (on Windows, probing a file inside
+            // an ACL-denied parent directory can sometimes surface ERROR_ACCESS_DENIED directly or via parent check).
+            var parentDir = Path.GetDirectoryName(indexPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                var parentProbe = ProbePathExistence(parentDir, out var parentErr);
+                if (parentProbe == PathExistenceProbeResult.AccessOrIoError)
+                {
+                    throw CreatePathProbeException(parentDir, parentErr, "active-transaction index directory");
+                }
+            }
             return false;
+        }
+        if (probe == PathExistenceProbeResult.AccessOrIoError)
+        {
+            throw CreatePathProbeException(indexPath, probeErr, "persistent active-transaction index");
+        }
+        if (probe == PathExistenceProbeResult.ExistsDirectory)
+        {
+            error = $"Persistent active-transaction index path '{indexPath}' is unexpectedly a directory (SR-01).";
+            return true;
         }
 
         try
@@ -522,7 +629,7 @@ public static class FileIdentityHelper
 
     /// <summary>
     /// Verifies whether any transaction artifact recorded in <paramref name="record"/> still exists or resides
-    /// in an currently inaccessible directory (fail-closed against offline external staging volumes, SR-01).
+    /// in a currently inaccessible directory / failed probe (fail-closed against offline staging or ACL errors, SR-01).
     /// </summary>
     public static bool HasUnresolvedArtifactsForActiveTransaction(
         ActiveFileTransactionRecord record,
@@ -540,17 +647,31 @@ public static class FileIdentityHelper
                 return;
             }
             var full = Path.GetFullPath(path);
-            if (File.Exists(full))
+            var probe = ProbePathExistence(full, out var probeErr);
+            if (probe is PathExistenceProbeResult.ExistsFile or PathExistenceProbeResult.ExistsDirectory)
             {
                 remaining.Add(full);
+                return;
+            }
+            if (probe == PathExistenceProbeResult.AccessOrIoError)
+            {
+                inaccessible ??= $"Artifact '{full}' for prior transaction {record.TransactionId} could not be probed (Win32Error={probeErr}); refusing to treat access/IO error as cleaned up (SR-01).";
                 return;
             }
             if (checkParentAccessibility)
             {
                 var dir = Path.GetDirectoryName(full);
-                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                if (string.IsNullOrWhiteSpace(dir))
                 {
-                    inaccessible ??= $"Staging/artifact directory '{dir ?? full}' for prior transaction {record.TransactionId} is inaccessible; refusing to assume cleanup completed (SR-01).";
+                    inaccessible ??= $"Staging/artifact directory for '{full}' (prior transaction {record.TransactionId}) is invalid; refusing to assume cleanup completed (SR-01).";
+                    return;
+                }
+                var dirProbe = ProbePathExistence(dir, out var dirErr);
+                if (dirProbe != PathExistenceProbeResult.ExistsDirectory)
+                {
+                    inaccessible ??= dirProbe == PathExistenceProbeResult.AccessOrIoError
+                        ? $"Staging/artifact directory '{dir}' for prior transaction {record.TransactionId} failed access probe (Win32Error={dirErr}); refusing to assume cleanup completed (SR-01)."
+                        : $"Staging/artifact directory '{dir}' for prior transaction {record.TransactionId} is inaccessible; refusing to assume cleanup completed (SR-01).";
                 }
             }
         }
@@ -633,9 +754,14 @@ public static class FileIdentityHelper
         }
 
         var indexPath = GetActiveTransactionIndexPath(identity);
-        if (!File.Exists(indexPath))
+        var probe = ProbePathExistence(indexPath, out var probeErr);
+        if (probe == PathExistenceProbeResult.NotFound)
         {
             return;
+        }
+        if (probe == PathExistenceProbeResult.AccessOrIoError)
+        {
+            throw CreatePathProbeException(indexPath, probeErr, "persistent active-transaction index during unregister");
         }
 
         if (expectedTransactionId != Guid.Empty
@@ -669,20 +795,37 @@ public static class FileIdentityHelper
             return false;
         }
 
+        if (VolumeIdentityOverrideForTest is { } volOverride)
+        {
+            var (ok, guidRoot, serial) = volOverride(Path.GetFullPath(path));
+            volumeGuidRoot = guidRoot;
+            volumeSerialNumber = serial;
+            return ok;
+        }
+
         try
         {
             var probe = Path.GetFullPath(path);
-            while (!string.IsNullOrEmpty(probe) && !Directory.Exists(probe) && !File.Exists(probe))
+            while (!string.IsNullOrEmpty(probe))
             {
+                var p = ProbePathExistence(probe, out _);
+                if (p is PathExistenceProbeResult.ExistsDirectory or PathExistenceProbeResult.ExistsFile)
+                {
+                    break;
+                }
+                if (p == PathExistenceProbeResult.AccessOrIoError)
+                {
+                    return false;
+                }
                 var parent = Path.GetDirectoryName(probe);
                 if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase))
                 {
-                    break;
+                    return false;
                 }
                 probe = parent;
             }
 
-            if (!Directory.Exists(probe) && !File.Exists(probe))
+            if (ProbePathExistence(probe, out _) is not (PathExistenceProbeResult.ExistsDirectory or PathExistenceProbeResult.ExistsFile))
             {
                 return false;
             }
@@ -786,6 +929,50 @@ public static class FileIdentityHelper
             throw new IOException(error ?? $"Failed to verify underlying volume ownership by handle for '{pathA}' and '{pathB}' (SR-11).");
         }
         return sameVolume;
+    }
+
+    /// <summary>
+    /// SR-11: Strictly queries available free bytes on the TRUE underlying OS volume backing <paramref name="directoryPath"/>
+    /// (penetrating mount points and junctions via handle-based volume resolution) and throws <see cref="IOException"/>
+    /// on probe failure — NEVER silently falling back to logical drive-letter root (<c>Path.GetPathRoot</c> / <c>DriveInfo</c>)!
+    /// </summary>
+    public static ulong GetAvailableFreeSpaceForDirectoryStrict(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            throw new IOException("Directory path is empty; refusing to guess free disk space from logical drive root (SR-11).");
+        }
+
+        var fullDir = Path.GetFullPath(directoryPath);
+        if (!TryGetUnderlyingVolumeIdentity(fullDir, out var volumeGuidRoot, out var volumeSerial))
+        {
+            throw new IOException(
+                $"Failed to probe underlying OS volume for directory '{fullDir}'; refusing to fall back to logical drive root for space budget verification (SR-11).");
+        }
+
+        if (StrictFreeSpaceOverrideForTest is { } testOverride)
+        {
+            return testOverride(fullDir);
+        }
+
+        // Prefer querying GetDiskFreeSpaceExW directly on the verified directory (honors per-directory quotas and
+        // mount-point target volumes) or on the handle-resolved \\?\Volume{GUID}\ root if the directory is not yet created.
+        var queryPath = ProbePathExistence(fullDir, out _) == PathExistenceProbeResult.ExistsDirectory
+            ? fullDir
+            : (!string.IsNullOrEmpty(volumeGuidRoot)
+                ? volumeGuidRoot
+                : throw new IOException(
+                    $"Directory '{fullDir}' does not exist and underlying volume GUID root could not be resolved (serial=0x{volumeSerial:X}); refusing to fall back to logical drive root (SR-11)."));
+
+        if (!Kernel32Native.GetDiskFreeSpaceExW(queryPath, out var freeBytesAvailableToCaller, out _, out _))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                $"GetDiskFreeSpaceExW failed for verified directory/volume '{queryPath}' (Win32Error={err}); refusing to fall back to logical drive root (SR-11).",
+                Marshal.GetHRForLastWin32Error());
+        }
+
+        return freeBytesAvailableToCaller;
     }
 
     /// <summary>

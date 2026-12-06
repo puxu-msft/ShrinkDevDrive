@@ -65,7 +65,15 @@ public sealed class ReFsVolumeReader
         int LiveRows,
         int DeletedRows,
         int CompactRowStart,
-        int CompactRowCount);
+        int CompactRowCount,
+        IReadOnlyList<ReFsPageReference>? ObjectSubtreeRefs = null,
+        IReadOnlyList<(ulong PlcnStart, ulong ClusterLength)>? DecodedExtents = null);
+
+    private readonly record struct VerifiedObjectSubtreePageInfo(
+        ulong[] Plcns,
+        byte TreeLevel,
+        List<ReFsPageReference>? Children,
+        List<(ulong PlcnStart, ulong ClusterLength)>? Extents);
 
     private static VerifiedLeafKey MakeVerifiedLeafKey(ReFsPageReference pr)
     {
@@ -405,6 +413,7 @@ public sealed class ReFsVolumeReader
             .Concat(backupSupb2.CheckpointLcns);
 
         var slotCounter = 0;
+        var chkpSpanOutOfBounds = false;
         foreach (var lcn in allSupbChkpRefs)
         {
             if (lcn == 0 || lcn >= totalClusters || !seenChkpLcns.Add(lcn))
@@ -414,12 +423,23 @@ public sealed class ReFsVolumeReader
             var chkp = ReadCheckpoint(slotCounter++, lcn, primaryVbr, strictChecksumMode);
             TrackCheckpointChecksum(chkp, ref verifiedCount, failures);
             checkpoints.Add(chkp);
-            if (cpc > 0)
+
+            // SR-05: Strict 4-cluster CHKP reservation span bounds & single-band verification (NEVER silently clamp!)
+            if (chkp.PhysicalLcn > totalClusters || totalClusters - chkp.PhysicalLcn < 4)
             {
-                // Unified 4-cluster CHKP reservation span tracking (SR-05)
-                var chkpSpanEnd = Math.Min(totalClusters, chkp.PhysicalLcn + 4);
-                for (var cl = chkp.PhysicalLcn; cl < chkpSpanEnd; cl++)
+                chkpSpanOutOfBounds = true;
+                diagnostics.Add($"CHKP#{chkp.SlotIndex}@0x{chkp.PhysicalLcn:X} 4-cluster reservation span exceeds volume TotalClusters 0x{totalClusters:X} (SR-05).");
+            }
+            else if (cpc > 0 && (chkp.PhysicalLcn % cpc) + 4 > cpc)
+            {
+                chkpSpanOutOfBounds = true;
+                diagnostics.Add($"CHKP#{chkp.SlotIndex}@0x{chkp.PhysicalLcn:X} 4-cluster reservation span crosses container band boundary (cpc={cpc}, SR-05).");
+            }
+            else if (cpc > 0)
+            {
+                for (ulong k = 0; k < 4; k++)
                 {
+                    var cl = chkp.PhysicalLcn + k;
                     visitedSystemTreeBands.Add(cl / cpc);
                     visitedNonRebuiltBands.Add(cl / cpc);
                 }
@@ -431,8 +451,8 @@ public sealed class ReFsVolumeReader
             throw new InvalidDataException("Primary SUPB does not reference any valid Checkpoint LCNs.");
         }
 
-        // SR-04: Validate BOTH Active CHKP and Standby CHKP have exact 13-slot structure and all required non-empty roots!
-        var allCheckpointsStructurallyValid = true;
+        // SR-04 & SR-05: Validate BOTH Active CHKP and Standby CHKP have exact 13-slot structure, valid 4-cluster span, and all required non-empty roots!
+        var allCheckpointsStructurallyValid = !chkpSpanOutOfBounds;
         if (checkpoints.Count < 2)
         {
             allCheckpointsStructurallyValid = false;
@@ -486,11 +506,14 @@ public sealed class ReFsVolumeReader
             ownerMap.ClaimFixedSystemCluster(backupSupb2.PhysicalLcn, ReFsClusterOwnerKind.FixedVbrSupb);
             foreach (var chkp in checkpoints)
             {
-                var role = ReferenceEquals(chkp, activeChkp) ? ReFsClusterOwnerKind.ActiveChkp : ReFsClusterOwnerKind.StandbyChkp;
-                var chkpEnd = Math.Min(totalClusters, chkp.PhysicalLcn + 4);
-                for (var cl = chkp.PhysicalLcn; cl < chkpEnd; cl++)
+                if (chkp.PhysicalLcn > totalClusters || totalClusters - chkp.PhysicalLcn < 4 || (cpc > 0 && (chkp.PhysicalLcn % cpc) + 4 > cpc))
                 {
-                    ownerMap.ClaimFixedSystemCluster(cl, role);
+                    continue; // Already recorded as !allCheckpointsStructurallyValid (SR-05); never silently clamp
+                }
+                var role = ReferenceEquals(chkp, activeChkp) ? ReFsClusterOwnerKind.ActiveChkp : ReFsClusterOwnerKind.StandbyChkp;
+                for (ulong k = 0; k < 4; k++)
+                {
+                    ownerMap.ClaimFixedSystemCluster(chkp.PhysicalLcn + k, role);
                 }
             }
         }
@@ -824,9 +847,31 @@ public sealed class ReFsVolumeReader
         treeAudits.Sort((a, b) => a.RootIndex.CompareTo(b.RootIndex));
         var activeAuditByRoot = treeAudits.ToDictionary(t => t.RootIndex);
 
-        // SR-04: Independently audit EVERY Standby Checkpoint's full root set (never skip unique standby subtrees!).
-        // Walks every internal spine node of divergent Standby trees while using exact CRC-64 leaf-level COW Merkle
-        // deduplication against already-verified Active leaves of the same root so 64 TiB strict audit stays <= 2.0s!
+        // SR-07: Audit Active CHKP's decoded Object Table (Root #0) sub-trees & per-cluster file extents FIRST
+        // so verified Active sub-tree pages are populated into ownerMap and available as read-only CRC-64 cache
+        // when Standby CHKP independently audits its own Root #0 sub-trees!
+        Dictionary<VerifiedLeafKey, VerifiedObjectSubtreePageInfo>? activeVerifiedSubtreePages = null;
+        if (trackFullOwnership && strictChecksumMode && ownerMap is not null && objectSubtreeRoots is { Count: > 0 })
+        {
+            activeVerifiedSubtreePages = new Dictionary<VerifiedLeafKey, VerifiedObjectSubtreePageInfo>();
+            AuditObjectTableSubtreesAndExtents(
+                objectSubtreeRoots,
+                primaryVbr,
+                containerLookup,
+                ownerMap,
+                sysBandSink,
+                nonRebuiltBandSink,
+                nonTreeExtentAuditErrors,
+                ref verifiedCount,
+                failures,
+                isStandby: false,
+                recordVerifiedSubtrees: activeVerifiedSubtreePages,
+                reuseVerifiedSubtrees: null);
+        }
+
+        // SR-04 & SR-07: Independently audit EVERY Standby Checkpoint's full root set AND its OWN Root #0 Object Table
+        // sub-trees/extents using Standby's own Container Table lookup (never skip Standby Root #0 or reuse Active's
+        // sub-tree list blindly!).
         List<ReFsTreeAudit>? standbyTreeAudits = null;
         if (trackFullOwnership)
         {
@@ -960,6 +1005,8 @@ public sealed class ReFsVolumeReader
                     }
                 }
 
+                var standbyObjectSubtreeRoots = strictChecksumMode ? new List<ReFsPageReference>() : null;
+
                 // Traverse every remaining Standby root (0..12 except 7, 8)
                 for (var rIdx = 0; rIdx < standbyChkp.Roots.Count; rIdx++)
                 {
@@ -995,9 +1042,12 @@ public sealed class ReFsVolumeReader
                         continue;
                     }
 
-                    var canReuseActiveRoot = (isPhysical || standbyCtMappingsMatchActive)
+                    // SR-04/SR-07: NEVER bypass Standby Root #0 in strictChecksumMode — always traverse Standby's own
+                    // Root #0 to claim Standby tree ownership and collect Standby's own Object sub-trees & file extents!
+                    var canReuseActiveRoot = !(rIdx == 0 && strictChecksumMode)
+                        && (isPhysical || standbyCtMappingsMatchActive)
                         && sbRoot.PageRef.RawBytes.SequenceEqual(activeChkp.Roots[rIdx].PageRef.RawBytes)
-                        && activeAuditByRoot.TryGetValue(rIdx, out var matchingActiveAudit);
+                        && activeAuditByRoot.TryGetValue(rIdx, out _);
                     if (canReuseActiveRoot)
                     {
                         standbyTreeAudits.Add(activeAuditByRoot[rIdx]);
@@ -1037,7 +1087,7 @@ public sealed class ReFsVolumeReader
                         checkCrossBandSegmented: false,
                         ownerMap: ownerMap,
                         isStandbyCheckpoint: true,
-                        objectTableLeafCollector: null,
+                        objectTableLeafCollector: rIdx == 0 ? standbyObjectSubtreeRoots : null,
                         recordVerifiedLeaves: null,
                         reuseVerifiedLeaves: canReuseSubLeaves ? activeVerifiedLeavesByRoot![rIdx] : null,
                         reuseCompactSource: null,
@@ -1047,23 +1097,26 @@ public sealed class ReFsVolumeReader
                         strictChecksumMode);
                     standbyTreeAudits.Add(sbAudit);
                 }
+
+                // SR-04 & SR-07: Independently walk Standby CHKP's own Object Table sub-trees & extents using Standby's lookup!
+                if (strictChecksumMode && ownerMap is not null && standbyObjectSubtreeRoots is { Count: > 0 })
+                {
+                    AuditObjectTableSubtreesAndExtents(
+                        standbyObjectSubtreeRoots,
+                        primaryVbr,
+                        standbyLookup,
+                        ownerMap,
+                        sysBandSink,
+                        nonRebuiltBandSink,
+                        nonTreeExtentAuditErrors,
+                        ref verifiedCount,
+                        failures,
+                        isStandby: true,
+                        recordVerifiedSubtrees: null,
+                        reuseVerifiedSubtrees: standbyCtMappingsMatchActive ? activeVerifiedSubtreePages : null);
+                }
             }
             retainedCompactCt8ForStandby = null;
-        }
-
-        // SR-07: Lightweight offline verification of decoded Object Table (Root #0) sub-trees & non-tree file extents
-        if (trackFullOwnership && strictChecksumMode && ownerMap is not null && objectSubtreeRoots is { Count: > 0 })
-        {
-            AuditObjectTableSubtreesAndExtents(
-                objectSubtreeRoots,
-                primaryVbr,
-                containerLookup,
-                ownerMap,
-                sysBandSink,
-                nonRebuiltBandSink,
-                nonTreeExtentAuditErrors,
-                ref verifiedCount,
-                failures);
         }
 
         if (ownerMap is not null && ownerMap.ConflictingLcns.Count > 0 && crossOwnerClusterConflicts is not null)
@@ -1200,10 +1253,13 @@ public sealed class ReFsVolumeReader
         CheckLcn(backupSupb2.PhysicalLcn);
         foreach (var chkp in checkpoints)
         {
-            var end = Math.Min(totalClusters, chkp.PhysicalLcn + 4);
-            for (var cl = chkp.PhysicalLcn; cl < end; cl++)
+            if (chkp.PhysicalLcn > totalClusters || totalClusters - chkp.PhysicalLcn < 4)
             {
-                CheckLcn(cl);
+                continue;
+            }
+            for (ulong k = 0; k < 4; k++)
+            {
+                CheckLcn(chkp.PhysicalLcn + k);
             }
         }
     }
@@ -2090,7 +2146,7 @@ public sealed class ReFsVolumeReader
             var batchErrors = new List<string>?[processCount];
             var batchFailures = new ReFsChecksumFailure?[processCount];
             var batchLeafMeta = recordVerifiedLeaves is not null
-                ? new (VerifiedLeafKey Key, ulong P0, ulong P1, ulong P2, ulong P3, int Live, int Del, bool Valid)?[processCount]
+                ? new (VerifiedLeafKey Key, ulong P0, ulong P1, ulong P2, ulong P3, int Live, int Del, bool Valid, List<ReFsPageReference>? SubRefs, List<(ulong PlcnStart, ulong Len)>? Extents)?[processCount]
                 : null;
             List<(ReFsPageReference Ref, byte ParentLevel)>? unexpectedChildSlot = null;
 
@@ -2183,6 +2239,8 @@ public sealed class ReFsVolumeReader
                     var liveBefore = liveRows;
                     var delBefore = deletedRows;
                     var isValidLeaf = false;
+                    List<ReFsPageReference>? leafSubRefs = null;
+                    List<(ulong PlcnStart, ulong Len)>? leafExtents = null;
 
                     if (batchCollectedPages is not null)
                     {
@@ -2232,6 +2290,12 @@ public sealed class ReFsVolumeReader
                         var compactStart = batchCompactScratch?.Count ?? 0;
                         var leavesBefore = leafPages;
                         unexpectedChildSlot = null;
+                        var captureLeafHints = rootIndex == 0 && batchLeafMeta is not null;
+                        if (captureLeafHints)
+                        {
+                            leafSubRefs = new List<ReFsPageReference>();
+                            leafExtents = new List<(ulong PlcnStart, ulong Len)>();
+                        }
                         ParseStreamingPage(
                             rootIndex,
                             item.Ref,
@@ -2256,7 +2320,11 @@ public sealed class ReFsVolumeReader
                             objectTableLeafCollector,
                             ownerMap,
                             vbr,
-                            containerLookup);
+                            containerLookup,
+                            isStandbyCheckpoint,
+                            strictChecksumMode,
+                            leafSubRefs,
+                            leafExtents);
                         isValidLeaf = leafPages > leavesBefore
                             && verify.Failure is null
                             && (batchErrors[origIdx] is null || batchErrors[origIdx]!.Count == 0);
@@ -2281,7 +2349,9 @@ public sealed class ReFsVolumeReader
                             p3,
                             liveRows - liveBefore,
                             deletedRows - delBefore,
-                            true);
+                            true,
+                            leafSubRefs is { Count: > 0 } ? leafSubRefs : null,
+                            leafExtents is { Count: > 0 } ? leafExtents : null);
                     }
                 }
             }
@@ -2326,7 +2396,8 @@ public sealed class ReFsVolumeReader
                     var cCount = batchCompactRanges is not null ? batchCompactRanges[idx].Count : 0;
                     recordVerifiedLeaves![meta.Key] = new VerifiedLeafInfo(
                         meta.P0, meta.P1, meta.P2, meta.P3,
-                        meta.Live, meta.Del, cStart, cCount);
+                        meta.Live, meta.Del, cStart, cCount,
+                        meta.SubRefs, meta.Extents);
                 }
             }
 
@@ -2478,7 +2549,11 @@ public sealed class ReFsVolumeReader
                     objectTableLeafCollector,
                     ownerMap,
                     vbr,
-                    containerLookup);
+                    containerLookup,
+                    isStandbyCheckpoint,
+                    strictChecksumMode,
+                    leafSubtreeCapture: null,
+                    leafExtentCapture: null);
 
                 if (fullSlot is not null && fullContainerOutput is not null)
                 {
@@ -2599,6 +2674,17 @@ public sealed class ReFsVolumeReader
                                 CollectionsMarshal.AsSpan(reuseCompactSource)
                                     .Slice(reusedLeaf.CompactRowStart, reusedLeaf.CompactRowCount)
                                     .CopyTo(CollectionsMarshal.AsSpan(compactContainerOutput).Slice(dstBase, reusedLeaf.CompactRowCount));
+                            }
+                            if (objectTableLeafCollector is not null && reusedLeaf.ObjectSubtreeRefs is { Count: > 0 })
+                            {
+                                objectTableLeafCollector.AddRange(reusedLeaf.ObjectSubtreeRefs);
+                            }
+                            if (ownerMap is not null && reusedLeaf.DecodedExtents is { Count: > 0 })
+                            {
+                                foreach (var (plcnStart, lenCl) in reusedLeaf.DecodedExtents)
+                                {
+                                    ownerMap.RecordNonTreeExtentRange(plcnStart, lenCl, isStandbyCheckpoint);
+                                }
                             }
                             continue;
                         }
@@ -2772,7 +2858,11 @@ public sealed class ReFsVolumeReader
         List<ReFsPageReference>? objectTableLeafCollector,
         ReFsPhysicalClusterOwnerMap? ownerMap,
         ReFsVbr vbr,
-        in ContainerAddressLookup containerLookup)
+        in ContainerAddressLookup containerLookup,
+        bool isStandbyCheckpoint,
+        bool strictChecksumMode,
+        List<ReFsPageReference>? leafSubtreeCapture,
+        List<(ulong PlcnStart, ulong Len)>? leafExtentCapture)
     {
         var headerDataOffset = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(0x50, 4));
         var nodeBaseLong = 0x50L + headerDataOffset;
@@ -2945,7 +3035,17 @@ public sealed class ReFsVolumeReader
                     {
                         var keySpan = keyLen > 0 ? raw.Slice(rowAbs + keyOff, keyLen) : ReadOnlySpan<byte>.Empty;
                         var valSpan = raw.Slice(rowAbs + valOff, valLen);
-                        CollectObjectTableRowHints(keySpan, valSpan, vbr, in containerLookup, objectTableLeafCollector, ownerMap);
+                        CollectObjectTableRowHints(
+                            keySpan,
+                            valSpan,
+                            vbr,
+                            in containerLookup,
+                            objectTableLeafCollector,
+                            ownerMap,
+                            strictChecksumMode ? (pageErrors ??= []) : null,
+                            isStandbyCheckpoint,
+                            leafSubtreeCapture,
+                            leafExtentCapture);
                     }
                 }
             }
@@ -3054,13 +3154,24 @@ public sealed class ReFsVolumeReader
         ReFsVbr vbr,
         in ContainerAddressLookup containerLookup,
         List<ReFsPageReference>? objectSubtreeCollector,
-        ReFsPhysicalClusterOwnerMap? ownerMap)
+        ReFsPhysicalClusterOwnerMap? ownerMap,
+        List<string>? strictErrors,
+        bool isStandby,
+        List<ReFsPageReference>? leafSubtreeCapture,
+        List<(ulong PlcnStart, ulong Len)>? leafExtentCapture)
     {
         // SR-07: Recognize explicit 24-byte ReFS extent descriptor rows (attribute tag 0x40 in key/header)
-        // mapping (Vcn, Lcn, ClusterCount) so non-tree file extents are recorded in the global owner map!
+        // mapping (Vcn, Lcn, ClusterCount) so non-tree file extents are recorded cluster-by-cluster in the global owner map!
         if (ownerMap is not null && keySpan.Length >= 4 && keySpan[0] == 0x40 && valSpan.Length >= 24)
         {
-            TryRecordDecodedExtent24(valSpan.Slice(0, 24), vbr, in containerLookup, ownerMap);
+            TryRecordDecodedExtent24(
+                valSpan.Slice(0, 24),
+                vbr,
+                in containerLookup,
+                ownerMap,
+                strictErrors,
+                isStandby,
+                leafExtentCapture);
         }
 
         // Recognize embedded 48-byte CRC-64 ReFS 3.14 child object-table PageReference at offset 0x00 or 0x10
@@ -3069,10 +3180,12 @@ public sealed class ReFsVolumeReader
             if (TryExtractStrictChildPageRef(valSpan, 0x00, vbr, in containerLookup, out var pr0))
             {
                 objectSubtreeCollector.Add(pr0);
+                leafSubtreeCapture?.Add(pr0);
             }
             else if (valSpan.Length >= 0x40 && TryExtractStrictChildPageRef(valSpan, 0x10, vbr, in containerLookup, out var pr10))
             {
                 objectSubtreeCollector.Add(pr10);
+                leafSubtreeCapture?.Add(pr10);
             }
         }
     }
@@ -3095,7 +3208,7 @@ public sealed class ReFsVolumeReader
         var ckOff = slice[0x23];
         var ckLen = BinaryPrimitives.ReadUInt16LittleEndian(slice.Slice(0x24, 2));
         var ckAlloc = BinaryPrimitives.ReadUInt16LittleEndian(slice.Slice(0x26, 2));
-        if (lcn0 == 0 || ckType != 2 || ckOff != 8 || ckLen != 8 || ckAlloc != 8)
+        if (lcn0 == 0 || ckType != 2 || ckOff != 8 || ckLen != 8 || (ckAlloc != 0 && ckAlloc != 8))
         {
             return false;
         }
@@ -3117,39 +3230,65 @@ public sealed class ReFsVolumeReader
         ReadOnlySpan<byte> extent24,
         ReFsVbr vbr,
         in ContainerAddressLookup containerLookup,
-        ReFsPhysicalClusterOwnerMap ownerMap)
+        ReFsPhysicalClusterOwnerMap ownerMap,
+        List<string>? strictErrors,
+        bool isStandby,
+        List<(ulong PlcnStart, ulong Len)>? decodedCapture = null)
     {
+        var chkpLabel = isStandby ? "Standby" : "Active";
         if (extent24.Length < 24 || vbr.ClustersPerContainer == 0)
         {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent descriptor is truncated (len={extent24.Length}) or volume cpc=0 (SR-07).");
             return;
         }
+
         // Standard 24-byte extent tuple: [0..7]=Vcn/ClusterCount, [8..15]=Vlcn, [16..23]=ClusterLength
         var vlcn = BinaryPrimitives.ReadUInt64LittleEndian(extent24.Slice(8, 8));
         var lenClusters = BinaryPrimitives.ReadUInt64LittleEndian(extent24.Slice(16, 8));
-        if (vlcn == 0 || lenClusters == 0 || lenClusters > vbr.ClustersPerContainer)
+        if (vlcn == 0 || lenClusters == 0)
         {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent has zero VLCN (0x{vlcn:X}) or zero length ({lenClusters}) (SR-07).");
             return;
         }
+        if (lenClusters > vbr.ClustersPerContainer)
+        {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent at VLCN 0x{vlcn:X} has length {lenClusters} exceeding ClustersPerContainer ({vbr.ClustersPerContainer}); cross-container extents are rejected in strict audit (SR-07).");
+            return;
+        }
+
         var cid = vlcn >> vbr.ContainerShift;
         var inContainerOff = vlcn & vbr.ContainerClusterMask;
-        if (cid == 0 || inContainerOff + lenClusters > vbr.ClustersPerContainer)
+        if (cid == 0)
         {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent at VLCN 0x{vlcn:X} references invalid ContainerId 0 (SR-07).");
             return;
         }
-        if (containerLookup.TryGetPhysicalStartCluster(cid, out var physStart))
+        if (inContainerOff > vbr.ClustersPerContainer - lenClusters)
         {
-            var band = physStart / vbr.ClustersPerContainer;
-            if (band < vbr.TotalContainers)
-            {
-                ownerMap.RecordNonTreeExtentBand(band);
-            }
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent at VLCN 0x{vlcn:X} (CID 0x{cid:X}, off={inContainerOff}, len={lenClusters}) crosses container boundary (cpc={vbr.ClustersPerContainer}) (SR-07).");
+            return;
         }
+        if (!containerLookup.TryGetPhysicalStartCluster(cid, out var physStart))
+        {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent at VLCN 0x{vlcn:X} references unknown ContainerId 0x{cid:X} not present in Container Table (SR-07).");
+            return;
+        }
+        if (physStart > vbr.TotalClusters || inContainerOff > vbr.TotalClusters - physStart || lenClusters > vbr.TotalClusters - physStart - inContainerOff)
+        {
+            strictErrors?.Add($"{chkpLabel} decoded 24-byte extent at VLCN 0x{vlcn:X} (PLCN 0x{physStart + inContainerOff:X}, len={lenClusters}) exceeds volume TotalClusters 0x{vbr.TotalClusters:X} (SR-07).");
+            return;
+        }
+
+        var plcnStart = physStart + inContainerOff;
+        ownerMap.RecordNonTreeExtentRange(plcnStart, lenClusters, isStandby);
+        decodedCapture?.Add((plcnStart, lenClusters));
     }
 
     /// <summary>
-    /// SR-07: Independently walks verified Object Table (Root #0) sub-trees (directories / file tables)
-    /// during strict offline pre-write audit, claiming every sub-tree page's physical clusters into
-    /// <paramref name="ownerMap"/> and recording all decoded 24-byte file data extents against physical bands.
+    /// SR-04 &amp; SR-07: Independently walks verified Object Table (Root #0) sub-trees (directories / file tables)
+    /// for EITHER Active or Standby CHKP during strict offline pre-write audit, claiming every sub-tree page's
+    /// physical clusters into <paramref name="ownerMap"/> (separately per CHKP) and recording all decoded 24-byte
+    /// file data extents cluster-by-cluster without silent skips!
     /// </summary>
     private void AuditObjectTableSubtreesAndExtents(
         List<ReFsPageReference> candidateRoots,
@@ -3160,36 +3299,82 @@ public sealed class ReFsVolumeReader
         BandSink nonRebuiltBandSink,
         List<string> auditErrors,
         ref int verifiedCount,
-        List<ReFsChecksumFailure> globalFailures)
+        List<ReFsChecksumFailure> globalFailures,
+        bool isStandby,
+        Dictionary<VerifiedLeafKey, VerifiedObjectSubtreePageInfo>? recordVerifiedSubtrees,
+        Dictionary<VerifiedLeafKey, VerifiedObjectSubtreePageInfo>? reuseVerifiedSubtrees)
     {
+        var chkpLabel = isStandby ? "Standby" : "Active";
         var pageSize = (int)vbr.MetadataPageSizeBytes;
         var clustersPerPage = (int)vbr.ClustersPerMetadataPage;
         var cpc = vbr.ClustersPerContainer;
         var seenSubPages = new SparsePhysicalClusterBitset(MaxAliasTrackingBandsForTest, MaxAliasTrackingEntriesForTest);
-        var queue = new Queue<ReFsPageReference>();
+        var queue = new Queue<(ReFsPageReference Ref, byte? ParentLevel)>();
         var rawBuf = new byte[pageSize];
         var plcns = new ulong[clustersPerPage];
+        var inlineCellRanges = new ulong[256];
 
         foreach (var r in candidateRoots)
         {
             if (!r.IsEmpty)
             {
-                queue.Enqueue(r);
+                queue.Enqueue((r, null));
             }
         }
 
         while (queue.Count > 0)
         {
-            var pr = queue.Dequeue();
+            var (pr, parentLevel) = queue.Dequeue();
             var addRes = seenSubPages.TryAdd(pr.Lcn0);
             if (addRes == SparseBitsetAddResult.AlreadyPresent)
             {
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree duplicate/aliased page reference to LCN 0x{pr.Lcn0:X} within the same Checkpoint (SR-04/SR-07).");
                 continue;
             }
             if (addRes == SparseBitsetAddResult.BudgetExceeded)
             {
-                auditErrors.Add("Object Table sub-tree audit exceeded exact sparse tracking budget (SR-07).");
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree audit exceeded exact sparse tracking budget (SR-07).");
                 return;
+            }
+
+            // Standby COW cache hit (ONLY when Standby CT mappings are bit-identical to Active):
+            // avoids redundant 16 KiB disk re-read & CRC-64 recomputation while STILL independently enforcing
+            // Standby duplicate detection, Standby cluster ownership claims, per-cluster extent recording, and child traversal!
+            var leafKey = MakeVerifiedLeafKey(pr);
+            if (reuseVerifiedSubtrees is not null && reuseVerifiedSubtrees.TryGetValue(leafKey, out var cached))
+            {
+                if (parentLevel.HasValue && cached.TreeLevel >= parentLevel.Value)
+                {
+                    auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X} TreeLevel ({cached.TreeLevel}) >= parent TreeLevel ({parentLevel.Value}) (SR-04/SR-07).");
+                    continue;
+                }
+                verifiedCount++;
+                for (var c = 0; c < cached.Plcns.Length; c++)
+                {
+                    var plcn = cached.Plcns[c];
+                    ownerMap.ClaimObjectSubtreeCluster(plcn, isStandby);
+                    if (cpc > 0)
+                    {
+                        var band = plcn / cpc;
+                        visitedSystemTreeBands.Add(band);
+                        nonRebuiltBandSink.Add(band);
+                    }
+                }
+                if (cached.Extents is { Count: > 0 })
+                {
+                    foreach (var (plcnStart, lenCl) in cached.Extents)
+                    {
+                        ownerMap.RecordNonTreeExtentRange(plcnStart, lenCl, isStandby);
+                    }
+                }
+                if (cached.Children is { Count: > 0 })
+                {
+                    foreach (var child in cached.Children)
+                    {
+                        queue.Enqueue((child, cached.TreeLevel));
+                    }
+                }
+                continue;
             }
 
             try
@@ -3198,22 +3383,22 @@ public sealed class ReFsVolumeReader
             }
             catch (Exception ex)
             {
-                auditErrors.Add($"Object Table sub-tree page 0x{pr.Lcn0:X} failed to resolve/read: {ex.Message} (SR-07).");
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X} failed to resolve/read: {ex.Message} (SR-07).");
                 continue;
             }
 
-            // Verify external CRC-64 checksum and MSB+ signature
+            // Verify MSB+ signature and external CRC-64 checksum without silent skips!
             var isMsbPlus = rawBuf.AsSpan(0, 4).SequenceEqual("MSB+"u8);
-            var verify = VerifyExternalChecksum($"ObjSub@{pr.Lcn0:X}", pr.Lcn0, rawBuf, pr, allowDiagnosticProbeFallback: false);
-            if (!isMsbPlus || verify.Failure is not null)
+            if (!isMsbPlus)
             {
-                // If an Object Table row merely happened to have matching non-page bytes without MSB+, skip false positives
-                // ONLY if signature is not MSB+; if signature IS MSB+ with bad checksum, ALWAYS record checksum failure!
-                if (isMsbPlus && verify.Failure is not null)
-                {
-                    globalFailures.Add(verify.Failure);
-                    auditErrors.Add($"Object Table sub-tree MSB+ page 0x{pr.Lcn0:X} failed CRC-64 checksum verification (SR-07).");
-                }
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X} is missing MSB+ signature (got 0x{BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(0, 4)):X8}) (SR-04/SR-07).");
+                continue;
+            }
+            var verify = VerifyExternalChecksum($"ObjSub@{pr.Lcn0:X}", pr.Lcn0, rawBuf, pr, allowDiagnosticProbeFallback: false);
+            if (verify.Failure is not null)
+            {
+                globalFailures.Add(verify.Failure);
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree MSB+ page 0x{pr.Lcn0:X} failed CRC-64 checksum verification (SR-07).");
                 continue;
             }
 
@@ -3221,7 +3406,7 @@ public sealed class ReFsVolumeReader
             for (var c = 0; c < clustersPerPage; c++)
             {
                 var plcn = plcns[c];
-                ownerMap.ClaimObjectSubtreeCluster(plcn);
+                ownerMap.ClaimObjectSubtreeCluster(plcn, isStandby);
                 if (cpc > 0)
                 {
                     var band = plcn / cpc;
@@ -3230,10 +3415,14 @@ public sealed class ReFsVolumeReader
                 }
             }
 
-            // Parse rows inside this verified MSB+ object/directory sub-tree page
+            // Parse rows inside this verified MSB+ object/directory sub-tree page with zero silent skips
             var headerDataOffset = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(0x50, 4));
             var nodeBaseLong = 0x50L + headerDataOffset;
-            if (nodeBaseLong < 0x50 || nodeBaseLong + 0x28 > rawBuf.Length) continue;
+            if (nodeBaseLong < 0x50 || nodeBaseLong + 0x28 > rawBuf.Length)
+            {
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X} has invalid B+ nodeBase=0x{nodeBaseLong:X} (SR-04/SR-07).");
+                continue;
+            }
             var nodeBase = (int)nodeBaseLong;
             var dataAreaStart = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + 0x00, 4));
             var dataAreaEnd = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + 0x04, 4));
@@ -3242,6 +3431,13 @@ public sealed class ReFsVolumeReader
             var rowCount = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + 0x14, 4));
             var rowOffsetsEnd = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + 0x20, 4));
             var nodeSpanLen = (uint)(rawBuf.Length - nodeBase);
+
+            if (parentLevel.HasValue && treeLevel >= parentLevel.Value)
+            {
+                auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X} TreeLevel ({treeLevel}) >= parent TreeLevel ({parentLevel.Value}) (SR-04/SR-07).");
+                continue;
+            }
+
             List<string>? subErrs = null;
             ValidateNodeHeaderBounds(-1, pr.Lcn0, nodeSpanLen, dataAreaStart, dataAreaEnd, rowOffsetsStart, rowCount, rowOffsetsEnd, ref subErrs, out var safeRowCount);
             if (subErrs is { Count: > 0 })
@@ -3252,47 +3448,109 @@ public sealed class ReFsVolumeReader
 
             var effectiveDataEnd = Math.Min(dataAreaEnd, nodeSpanLen);
             var effectiveRowOffsetsEnd = Math.Min(rowOffsetsEnd, nodeSpanLen);
-            for (var i = 0; i < safeRowCount; i++)
+            var pageErrorsBefore = auditErrors.Count;
+            var pageChildren = treeLevel > 0 ? new List<ReFsPageReference>() : null;
+            var pageExtents = treeLevel == 0 && recordVerifiedSubtrees is not null ? new List<(ulong PlcnStart, ulong Len)>() : null;
+            ulong[]? rentedRanges = safeRowCount > inlineCellRanges.Length ? ArrayPool<ulong>.Shared.Rent(safeRowCount) : null;
+            Span<ulong> cellRanges = rentedRanges is not null ? rentedRanges.AsSpan(0, safeRowCount) : inlineCellRanges.AsSpan(0, safeRowCount);
+            var validCellCount = 0;
+
+            try
             {
-                var entryDelta = (uint)i * 4u;
-                if (rowOffsetsStart > effectiveRowOffsetsEnd || entryDelta > effectiveRowOffsetsEnd - rowOffsetsStart || 4u > effectiveRowOffsetsEnd - rowOffsetsStart - entryDelta)
+                for (var i = 0; i < safeRowCount; i++)
                 {
-                    break;
-                }
-                var rawEntry = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + (int)(rowOffsetsStart + entryDelta), 4));
-                var rowRelOffset = (int)(rawEntry & 0xFFFFu);
-                var rowAbs = nodeBase + rowRelOffset;
-                if (rowRelOffset < (int)dataAreaStart || (uint)rowRelOffset > effectiveDataEnd || 0x10u > effectiveDataEnd - (uint)rowRelOffset || rowAbs > rawBuf.Length - 0x10)
-                {
-                    continue;
-                }
-                var rowLen = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(rowAbs, 4));
-                var keyOff = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 4, 2));
-                var keyLen = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 6, 2));
-                var rowFlags = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 8, 2));
-                var valOff = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 10, 2));
-                var valLen = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 12, 2));
-                if ((rowFlags & 0x0004u) != 0) continue;
-
-                List<string>? rowErrs = null;
-                if (!ValidateRowCellAndKeyValueBounds(-1, pr.Lcn0, i, rowRelOffset, rowAbs, dataAreaStart, effectiveDataEnd, rawBuf.Length, rowLen, keyOff, keyLen, valOff, valLen, ref rowErrs))
-                {
-                    if (rowErrs is not null) auditErrors.AddRange(rowErrs);
-                    continue;
-                }
-
-                if (treeLevel > 0)
-                {
-                    if (valLen >= 0x28)
+                    var entryDelta = (uint)i * 4u;
+                    if (rowOffsetsStart > effectiveRowOffsetsEnd || entryDelta > effectiveRowOffsetsEnd - rowOffsetsStart || 4u > effectiveRowOffsetsEnd - rowOffsetsStart - entryDelta)
                     {
+                        auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X}: RowOffset entry {i} exceeds RowOffsetsEnd=0x{rowOffsetsEnd:X} (SR-04/SR-07).");
+                        break;
+                    }
+                    var rawEntry = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(nodeBase + (int)(rowOffsetsStart + entryDelta), 4));
+                    var rowRelOffset = (int)(rawEntry & 0xFFFFu);
+                    var rowAbs = nodeBase + rowRelOffset;
+                    if (rowRelOffset < (int)dataAreaStart || (uint)rowRelOffset > effectiveDataEnd || 0x10u > effectiveDataEnd - (uint)rowRelOffset || rowAbs > rawBuf.Length - 0x10)
+                    {
+                        auditErrors.Add($"{chkpLabel} Object Table sub-tree page 0x{pr.Lcn0:X}: Row {i} offset 0x{rowRelOffset:X} lies outside DataArea [0x{dataAreaStart:X}..0x{dataAreaEnd:X}) (SR-04/SR-07).");
+                        continue;
+                    }
+                    var rowLen = BinaryPrimitives.ReadUInt32LittleEndian(rawBuf.AsSpan(rowAbs, 4));
+                    var keyOff = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 4, 2));
+                    var keyLen = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 6, 2));
+                    var rowFlags = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 8, 2));
+                    var valOff = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 10, 2));
+                    var valLen = BinaryPrimitives.ReadUInt16LittleEndian(rawBuf.AsSpan(rowAbs + 12, 2));
+
+                    List<string>? rowErrs = null;
+                    if (!ValidateRowCellAndKeyValueBounds(-1, pr.Lcn0, i, rowRelOffset, rowAbs, dataAreaStart, effectiveDataEnd, rawBuf.Length, rowLen, keyOff, keyLen, valOff, valLen, ref rowErrs))
+                    {
+                        if (rowErrs is not null) auditErrors.AddRange(rowErrs);
+                        continue;
+                    }
+                    cellRanges[validCellCount++] = ((ulong)(uint)rowRelOffset << 32) | rowLen;
+
+                    if ((rowFlags & 0x0004u) != 0) continue;
+
+                    if (treeLevel > 0)
+                    {
+                        if (valLen < 0x28)
+                        {
+                            auditErrors.Add($"{chkpLabel} Object Table sub-tree internal page 0x{pr.Lcn0:X} row {i} has short child value length ({valLen} < 40) (SR-04/SR-07).");
+                            continue;
+                        }
                         var childRef = ParsePageReference(rawBuf, rowAbs + valOff, valLen);
-                        if (!childRef.IsEmpty) queue.Enqueue(childRef);
+                        if (childRef.IsEmpty)
+                        {
+                            auditErrors.Add($"{chkpLabel} Object Table sub-tree internal page 0x{pr.Lcn0:X} row {i} has empty child page reference (SR-04/SR-07).");
+                            continue;
+                        }
+                        pageChildren!.Add(childRef);
+                        queue.Enqueue((childRef, treeLevel));
+                    }
+                    else if (keyLen >= 1 && rawBuf[rowAbs + keyOff] == 0x40)
+                    {
+                        if (valLen < 24)
+                        {
+                            auditErrors.Add($"{chkpLabel} Object Table sub-tree leaf page 0x{pr.Lcn0:X} row {i} has truncated 0x40 extent value length ({valLen} < 24) (SR-07).");
+                            continue;
+                        }
+                        TryRecordDecodedExtent24(
+                            rawBuf.AsSpan(rowAbs + valOff, 24),
+                            vbr,
+                            in containerLookup,
+                            ownerMap,
+                            auditErrors,
+                            isStandby,
+                            pageExtents);
                     }
                 }
-                else if (keyLen >= 1 && rawBuf[rowAbs + keyOff] == 0x40 && valLen >= 24)
+
+                if (treeLevel > 0 && pageChildren!.Count == 0)
                 {
-                    TryRecordDecodedExtent24(rawBuf.AsSpan(rowAbs + valOff, 24), vbr, in containerLookup, ownerMap);
+                    auditErrors.Add($"{chkpLabel} Object Table sub-tree internal page 0x{pr.Lcn0:X} (TreeLevel={treeLevel}) contains zero live child references (SR-04/SR-07).");
                 }
+
+                List<string>? disjointErrs = null;
+                ValidateRowCellsDisjoint(cellRanges, validCellCount, -1, pr.Lcn0, ref disjointErrs);
+                if (disjointErrs is { Count: > 0 })
+                {
+                    auditErrors.AddRange(disjointErrs);
+                }
+            }
+            finally
+            {
+                if (rentedRanges is not null)
+                {
+                    ArrayPool<ulong>.Shared.Return(rentedRanges);
+                }
+            }
+
+            if (recordVerifiedSubtrees is not null && auditErrors.Count == pageErrorsBefore)
+            {
+                recordVerifiedSubtrees[leafKey] = new VerifiedObjectSubtreePageInfo(
+                    plcns.ToArray(),
+                    treeLevel,
+                    pageChildren is { Count: > 0 } ? pageChildren : null,
+                    pageExtents is { Count: > 0 } ? pageExtents : null);
             }
         }
     }

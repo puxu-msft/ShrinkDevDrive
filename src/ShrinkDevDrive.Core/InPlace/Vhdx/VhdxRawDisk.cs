@@ -93,13 +93,21 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
     private bool _batDirty;
     private bool _preWriteGuidBarrierApplied;
     private ulong _nextVhdxLogSequenceNumber = 1;
-    private uint _ringWriteOffset;
+    private uint _logWriteCursor;
+    private Guid _activeSessionLogGuid;
+    private uint _lastActiveLogEntryOffset;
+    private uint _lastActiveLogEntryLength;
     private bool _metadataTableHeaderReservedNonZero;
     private bool _disposed;
 
     internal Action<int, ulong, Guid, Guid, Guid>? OnHeaderSlotFlushedForTest { get; set; }
     internal Action<uint, uint, ulong, Guid>? OnLogEntryWrittenForTest { get; set; }
     internal long PlanHostCompactionCallCount => _planHostCompactionCallCount;
+    public bool HasActiveSessionLog => _activeSessionLogGuid != Guid.Empty;
+    internal Guid ActiveSessionLogGuid => _activeSessionLogGuid;
+    internal uint LogWriteCursor => _logWriteCursor;
+    internal uint LastActiveLogEntryOffset => _lastActiveLogEntryOffset;
+    internal uint LastActiveLogEntryLength => _lastActiveLogEntryLength;
 
     public string FilePath { get; private set; }
     public FileIdentityInfo FileIdentity { get; }
@@ -1394,6 +1402,11 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
         }
 
+        if (_activeSessionLogGuid != Guid.Empty)
+        {
+            RetireActiveLogSession(faultInjectionHook: faultInjectionHook);
+        }
+
         if (alignedEnd < (ulong)_stream.Length)
         {
             // SR-08: Per [MS-VHDX] Updating the Headers, any standalone/resumed writable open must update
@@ -1787,6 +1800,9 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         _batDirty = false;
         _dirtyBatSectors.Clear();
         _preWriteGuidBarrierApplied = false;
+        _activeSessionLogGuid = Guid.Empty;
+        _lastActiveLogEntryOffset = 0;
+        _lastActiveLogEntryLength = 0;
     }
 
     private void SetBatEntry(int batIndex, ulong newValue)
@@ -2049,7 +2065,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Guid? explicitLogGuid = null,
         Guid? explicitDataWriteGuid = null,
         Func<ulong, Guid>? logGuidProvider = null,
-        bool requireSingleLogTransaction = false)
+        bool requireSingleLogTransaction = false,
+        bool keepLogSessionActive = false)
     {
         var dirtySectors = CollectDirtyBatSectors();
         if (dirtySectors.Count > 0)
@@ -2064,9 +2081,17 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 explicitLogGuid,
                 explicitDataWriteGuid,
                 logGuidProvider,
-                requireSingleLogTransaction);
+                requireSingleLogTransaction,
+                keepLogSessionActive);
             _batDirty = false;
             _dirtyBatSectors.Clear();
+            InvalidateAllReadCache();
+            return;
+        }
+
+        if (_activeSessionLogGuid != Guid.Empty && !keepLogSessionActive)
+        {
+            RetireActiveLogSession(onBeforeRawFileOverwrite, onWalBarrier, faultInjectionHook);
             InvalidateAllReadCache();
             return;
         }
@@ -2089,8 +2114,95 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         var newDataWriteGuid = rotateDataWriteGuid
             ? (explicitDataWriteGuid is { } dg && dg != Guid.Empty ? dg : Guid.NewGuid())
             : _activeHeader.DataWriteGuid;
-        WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty, faultInjectionHook);
+        var preservedLogGuid = _activeSessionLogGuid != Guid.Empty ? _activeSessionLogGuid : Guid.Empty;
+        WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, preservedLogGuid, faultInjectionHook);
         InvalidateAllReadCache();
+    }
+
+    internal void CommitSectorUpdatesForTest(
+        IReadOnlyList<VhdxLogSectorUpdate> updates,
+        bool keepLogSessionActive = false,
+        Action<string>? faultInjectionHook = null,
+        Guid? explicitLogGuid = null,
+        Guid? explicitFileWriteGuid = null,
+        bool rotateDataWriteGuid = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+        CommitSectorsThroughVhdxLog(
+            updates,
+            rotateDataWriteGuid: rotateDataWriteGuid,
+            onBeforeRawFileOverwrite: null,
+            onWalBarrier: null,
+            faultInjectionHook: faultInjectionHook,
+            explicitFileWriteGuid: explicitFileWriteGuid,
+            explicitLogGuid: explicitLogGuid,
+            keepLogSessionActive: keepLogSessionActive);
+        InvalidateAllReadCache();
+    }
+
+    /// <summary>
+    /// Unified retirement for an open persistent [MS-VHDX] redo log session: flushes dual headers
+    /// with independent single-slot barriers setting LogGuid = Guid.Empty and advances
+    /// <see cref="_logWriteCursor"/> past the retired terminator sector so subsequent sessions
+    /// never overwrite the immediately preceding terminator slot (SR-08).
+    /// </summary>
+    public void RetireActiveLogSession(
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
+        Action? onWalBarrier = null,
+        Action<string>? faultInjectionHook = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+        if (_activeSessionLogGuid == Guid.Empty)
+        {
+            return;
+        }
+
+        if (onBeforeRawFileOverwrite is not null)
+        {
+            var oldH1 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header1Offset, oldH1);
+            onBeforeRawFileOverwrite(Header1Offset, oldH1);
+
+            var oldH2 = new byte[HeaderChecksummedSize];
+            ReadExactFile(Header2Offset, oldH2);
+            onBeforeRawFileOverwrite(Header2Offset, oldH2);
+
+            onWalBarrier?.Invoke();
+        }
+
+        var logLength = _activeHeader.LogLength;
+        WriteDualHeaders(
+            _activeHeader.FileWriteGuid,
+            _activeHeader.DataWriteGuid,
+            Guid.Empty,
+            faultInjectionHook,
+            firstSlotFaultName: "VhdxLogAfterFirstHeaderSlotRetired");
+
+        _activeSessionLogGuid = Guid.Empty;
+        _lastActiveLogEntryOffset = 0;
+        _lastActiveLogEntryLength = 0;
+        if (logLength >= LogSectorSize)
+        {
+            // Advance past the retired terminator sector so a future session starts in an untouched ring slot.
+            _logWriteCursor = (uint)(((ulong)_logWriteCursor + LogSectorSize) % logLength);
+        }
+    }
+
+    /// <summary>
+    /// Controlled probe helper (NEVER called by production write paths) to test on real Windows 11 vhdmp.sys
+    /// whether activating a non-zero Header.LogGuid with no matching entry in the Log Region causes ERROR_FILE_CORRUPT.
+    /// </summary>
+    internal void WriteNonZeroLogGuidWithEmptyLogRegionForVhdmpProbeOnly(Guid logGuid)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureWritable();
+        if (logGuid == Guid.Empty)
+        {
+            throw new ArgumentException("LogGuid must be non-zero.", nameof(logGuid));
+        }
+        WriteDualHeaders(_activeHeader.FileWriteGuid, _activeHeader.DataWriteGuid, logGuid);
     }
 
     internal IReadOnlyList<int> GetDirtyBatSectorIndicesForTest() => _dirtyBatSectors.OrderBy(i => i).ToList();
@@ -2126,26 +2238,21 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
     }
 
     /// <summary>
-    /// Commits a set of 4 KiB metadata/BAT sector updates using a compliant [MS-VHDX] circular ring-buffer
-    /// Redo Log protocol ("loge" + "desc" + "data" + CRC-32C + two-step single-slot flushed Header.LogGuid
-    /// activation &amp; retirement), advancing <see cref="_ringWriteOffset"/> around the Log Region so consecutive
-    /// transactions in one open session NEVER overwrite the just-used slot at offset 0 (SR-08 &amp; R3-02).
-    ///
-    /// Protocol safety proof across every single power-loss cut point:
-    ///   Precondition: ActiveHeader.LogGuid == Guid.Empty (per [MS-VHDX] 2.5.2, LogGuid == 0 means the log is
-    ///   empty and MUST NOT be replayed on open; any previously retired entries have already flushed their targets).
-    ///   1) Write the complete CRC-32C entry + trailing 4 KiB zero terminator into the next non-overlapping ring
-    ///      slot (<see cref="_ringWriteOffset"/>, Tail == entryRingOff) with a fresh non-zero txLogGuid, then Flush(true).
-    ///      Writing the valid entry while Header.LogGuid is still Empty is REQUIRED so that activating txLogGuid in
-    ///      Step 2 NEVER exposes an empty active log sequence (which [MS-VHDX] 2.5.2 / vhdmp.sys rejects as corrupt).
-    ///      Power loss here leaves Header.LogGuid == Empty (100% clean pre-tx disk).
-    ///   2) Activate txLogGuid via two independent single-slot header flushes (inactive slot seq+1 + Flush, then
-    ///      former active slot seq+2 + Flush). Power loss after slot 1 or slot 2 exposes a complete valid ring entry
-    ///      matching txLogGuid that native Windows vhdmp.sys and ReplayPendingVhdxLog deterministically replay.
-    ///   3) Write all destination 4 KiB sectors and Flush(true).
-    ///   4) Retire txLogGuid -> Guid.Empty via two independent single-slot header flushes, then advance
-    ///      <see cref="_ringWriteOffset"/> past the retired entry (wrapping cleanly modulo LogLength only after
-    ///      prior slots are retired and flushed).
+    /// Single-session persistent [MS-VHDX] circular ring-buffer Redo Log state machine (SR-08 &amp; R3-02):
+    ///   - On a clean disk (ActiveHeader.LogGuid == Empty), writes the first complete CRC-32C entry + trailing
+    ///     zero terminator and flushes BEFORE publishing the non-zero sessionLogGuid into dual headers via two
+    ///     independent single-slot flushes (preventing any vhdmp.sys ERROR_FILE_CORRUPT window where Header.LogGuid
+    ///     is non-zero while no matching entry exists).
+    ///   - Across consecutive sub-batches or repeated commits in the same open write session (when keepLogSessionActive
+    ///     is true or while iterating multi-batch updates), KEEPS the same active sessionLogGuid and advances
+    ///     sequentially around the ring (_logWriteCursor, SequenceNumber++, Tail = entryRingOff): writes the NEW
+    ///     trailing zero terminator + Flush(true) FIRST, then writes the new entry + Flush(true), then writes target
+    ///     sectors + Flush(true) — eliminating repeated retire/overwrite/re-activate cycles while keeping the prior
+    ///     valid entry 100% intact across every cut point!
+    ///   - If a subsequent entry is too large to fit alongside the last active entry + terminator without overlap,
+    ///     cleanly retires the active session first (two-step single-slot flushed LogGuid = Empty) before starting a
+    ///     new session.
+    ///   - Only retires LogGuid = Empty once at the end (or when caller calls <see cref="RetireActiveLogSession"/>).
     /// </summary>
     private void CommitSectorsThroughVhdxLog(
         IReadOnlyList<VhdxLogSectorUpdate> allUpdates,
@@ -2157,15 +2264,16 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Guid? explicitLogGuid = null,
         Guid? explicitDataWriteGuid = null,
         Func<ulong, Guid>? logGuidProvider = null,
-        bool requireSingleLogTransaction = false)
+        bool requireSingleLogTransaction = false,
+        bool keepLogSessionActive = false)
     {
         if (allUpdates.Count == 0)
         {
             return;
         }
 
-        // SR-08 precondition 1: Refuse to write into the Log Region if an unretired active log is present!
-        if (_activeHeader.LogGuid != Guid.Empty)
+        // SR-08 precondition 1: Refuse to write into the Log Region if an EXTERNAL unretired active log is present!
+        if (_activeHeader.LogGuid != Guid.Empty && _activeHeader.LogGuid != _activeSessionLogGuid)
         {
             throw new InvalidOperationException(
                 $"Cannot start a new [MS-VHDX] redo log transaction while ActiveHeader.LogGuid ({_activeHeader.LogGuid}) is non-zero; " +
@@ -2194,6 +2302,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 $"exceeding log capacity {maxDataSectorsPerTx} for LogLength={logLength:N0} B (R3-02).");
         }
 
+        var zeroTerm = new byte[LogSectorSize];
         var subBatchIdx = 0;
         var offset = 0;
         while (offset < allUpdates.Count)
@@ -2206,9 +2315,28 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
             offset += count;
 
+            var descSectors = (64 + 32 * batch.Count + LogSectorSize - 1) / LogSectorSize;
+            var projectedEntryLen = checked((uint)((descSectors + batch.Count) * LogSectorSize));
+
+            // If we have an active session log, ensure the new entry + terminator can advance along the ring
+            // WITHOUT overwriting the immediately preceding active entry (so power loss mid-write always falls back
+            // cleanly to the intact prior entry). If the new entry is too large (> logLength - prevEntryLen - 4K),
+            // cleanly retire the active session first!
+            if (_activeSessionLogGuid != Guid.Empty
+                && (ulong)projectedEntryLen + LogSectorSize > (ulong)logLength - _lastActiveLogEntryLength)
+            {
+                // Dual headers were already pre-journaled when the active log session opened; do not write to a sealed mini-WAL!
+                RetireActiveLogSession(onBeforeRawFileOverwrite: null, onWalBarrier: null, faultInjectionHook: faultInjectionHook);
+            }
+
+            var continuingActiveSession = _activeSessionLogGuid != Guid.Empty && _activeHeader.LogGuid == _activeSessionLogGuid;
             var preHeaderSeq = _activeHeader.SequenceNumber;
             Guid txLogGuid;
-            if (subBatchIdx == 0 && explicitLogGuid is { } eg && eg != Guid.Empty)
+            if (continuingActiveSession)
+            {
+                txLogGuid = _activeSessionLogGuid;
+            }
+            else if (subBatchIdx == 0 && explicitLogGuid is { } eg && eg != Guid.Empty)
             {
                 txLogGuid = eg;
             }
@@ -2228,7 +2356,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             var logSeq = _nextVhdxLogSequenceNumber++;
             var flushedOff = HostFileSizeBytes;
             var lastOff = HostFileSizeBytes;
-            var entryRingOff = _ringWriteOffset % logLength;
+            var entryRingOff = _logWriteCursor % logLength;
             var logEntryBytes = BuildVhdxLogEntry(
                 txLogGuid,
                 logSeq,
@@ -2240,20 +2368,31 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             var entryLen = (uint)logEntryBytes.Length;
             var terminatorRingOff = (uint)(((ulong)entryRingOff + entryLen) % logLength);
 
+            var newFileWriteGuid = explicitFileWriteGuid is { } efg && efg != Guid.Empty
+                ? efg
+                : (continuingActiveSession ? _activeHeader.FileWriteGuid : Guid.NewGuid());
+            var newDataWriteGuid = rotateDataWriteGuid
+                ? (explicitDataWriteGuid is { } edg && edg != Guid.Empty ? edg : Guid.NewGuid())
+                : _activeHeader.DataWriteGuid;
+            var needHeaderUpdateWhileActive = continuingActiveSession
+                && (newFileWriteGuid != _activeHeader.FileWriteGuid || newDataWriteGuid != _activeHeader.DataWriteGuid);
+
             // 1. Pre-journal all affected host bytes into external UndoJournal (if active) BEFORE mutating disk
             if (onBeforeRawFileOverwrite is not null)
             {
-                // Pre-journal exact circular ring span [entryRingOff .. entryRingOff + entryLen + LogSectorSize) modulo logLength
                 var ringPreLen = (uint)Math.Min((ulong)entryLen + LogSectorSize, logLength);
                 PreJournalRingSpan(entryRingOff, ringPreLen, logLength, onBeforeRawFileOverwrite);
 
-                var oldH1 = new byte[HeaderChecksummedSize];
-                ReadExactFile(Header1Offset, oldH1);
-                onBeforeRawFileOverwrite(Header1Offset, oldH1);
+                if (!continuingActiveSession || needHeaderUpdateWhileActive)
+                {
+                    var oldH1 = new byte[HeaderChecksummedSize];
+                    ReadExactFile(Header1Offset, oldH1);
+                    onBeforeRawFileOverwrite(Header1Offset, oldH1);
 
-                var oldH2 = new byte[HeaderChecksummedSize];
-                ReadExactFile(Header2Offset, oldH2);
-                onBeforeRawFileOverwrite(Header2Offset, oldH2);
+                    var oldH2 = new byte[HeaderChecksummedSize];
+                    ReadExactFile(Header2Offset, oldH2);
+                    onBeforeRawFileOverwrite(Header2Offset, oldH2);
+                }
 
                 foreach (var upd in batch)
                 {
@@ -2265,23 +2404,45 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 onWalBarrier?.Invoke();
             }
 
-            // 2. Write compliant [MS-VHDX] circular-ring Log Entry + trailing zero terminator sector, then Flush(true)
-            //    while headers STILL carry LogGuid == Guid.Empty (power loss here leaves pre-tx disk 100% clean!).
-            WriteRingBytes(entryRingOff, logEntryBytes, logLength);
-            var zeroTerm = new byte[LogSectorSize];
-            WriteExactFile(checked(_activeHeader.LogOffset + terminatorRingOff), zeroTerm);
-            _stream.Flush(flushToDisk: true);
-            OnLogEntryWrittenForTest?.Invoke(entryRingOff, entryLen, logSeq, txLogGuid);
+            if (!continuingActiveSession)
+            {
+                // 2A. First entry of session: write valid Log Entry + trailing zero terminator and Flush(true)
+                //     while Header.LogGuid == Empty (guarantees vhdmp.sys NEVER sees non-zero LogGuid with empty log!).
+                WriteRingBytes(entryRingOff, logEntryBytes, logLength);
+                WriteExactFile(checked(_activeHeader.LogOffset + terminatorRingOff), zeroTerm);
+                _stream.Flush(flushToDisk: true);
+                OnLogEntryWrittenForTest?.Invoke(entryRingOff, entryLen, logSeq, txLogGuid);
+                faultInjectionHook?.Invoke("VhdxLogAfterEntryWrittenBeforeActivate");
 
-            // 3. Activate txLogGuid via two-step single-slot independent flush barriers:
-            //    inactive slot (seq+1) + Flush(true), THEN old active slot (seq+2) + Flush(true)!
-            var newFileWriteGuid = explicitFileWriteGuid is { } efg && efg != Guid.Empty ? efg : Guid.NewGuid();
-            var newDataWriteGuid = rotateDataWriteGuid
-                ? (explicitDataWriteGuid is { } edg && edg != Guid.Empty ? edg : Guid.NewGuid())
-                : _activeHeader.DataWriteGuid;
-            WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, txLogGuid, faultInjectionHook);
+                // 3A. Activate sessionLogGuid via two independent single-slot header flushes
+                WriteDualHeaders(
+                    newFileWriteGuid,
+                    newDataWriteGuid,
+                    txLogGuid,
+                    faultInjectionHook,
+                    firstSlotFaultName: "VhdxLogAfterFirstHeaderSlotActivated");
+                _activeSessionLogGuid = txLogGuid;
 
-            faultInjectionHook?.Invoke("AfterVhdxLogHeaderActivated");
+                faultInjectionHook?.Invoke("AfterVhdxLogHeaderActivated");
+            }
+            else
+            {
+                // 2B. Subsequent entry in SAME active sessionLogGuid:
+                //     Write NEW trailing zero terminator + Flush(true) FIRST (leaving prior entry & old terminator intact),
+                //     THEN write the new sequential entry (SequenceNumber++, Tail = entryRingOff) + Flush(true)!
+                WriteExactFile(checked(_activeHeader.LogOffset + terminatorRingOff), zeroTerm);
+                _stream.Flush(flushToDisk: true);
+
+                WriteRingBytes(entryRingOff, logEntryBytes, logLength);
+                _stream.Flush(flushToDisk: true);
+                OnLogEntryWrittenForTest?.Invoke(entryRingOff, entryLen, logSeq, txLogGuid);
+                faultInjectionHook?.Invoke("VhdxLogAfterSubsequentRingAdvance");
+
+                if (needHeaderUpdateWhileActive)
+                {
+                    WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, txLogGuid, faultInjectionHook);
+                }
+            }
 
             // 4. Apply every target 4 KiB sector to its destination offset in the VHDX and Flush(true)
             foreach (var upd in batch)
@@ -2290,10 +2451,18 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
             _stream.Flush(flushToDisk: true);
 
-            // 5. Retire txLogGuid via two-step single-slot independent flush barriers and advance circular ring cursor!
-            WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty, faultInjectionHook);
-            _ringWriteOffset = terminatorRingOff;
+            // 5. Advance circular ring state without retiring until all batches / session complete!
+            _lastActiveLogEntryOffset = entryRingOff;
+            _lastActiveLogEntryLength = entryLen;
+            _logWriteCursor = terminatorRingOff;
             subBatchIdx++;
+        }
+
+        // 6. Unified single retirement once all sub-batches are durable (unless caller holds session open).
+        //    Dual headers were already pre-journaled in step 1 before activation (and sealed for mini-WALs).
+        if (!keepLogSessionActive && _activeSessionLogGuid != Guid.Empty)
+        {
+            RetireActiveLogSession(onBeforeRawFileOverwrite: null, onWalBarrier: null, faultInjectionHook: faultInjectionHook);
         }
     }
 
@@ -2887,7 +3056,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Guid fileWriteGuid,
         Guid dataWriteGuid,
         Guid logGuid,
-        Action<string>? faultInjectionHook = null)
+        Action<string>? faultInjectionHook = null,
+        string? firstSlotFaultName = null)
     {
         var firstSlot = _activeHeader.SlotIndex == 1 ? 2 : 1;
         var secondSlot = _activeHeader.SlotIndex;
@@ -2903,6 +3073,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         _stream.Flush(flushToDisk: true);
         OnHeaderSlotFlushedForTest?.Invoke(firstSlot, seq1, fileWriteGuid, dataWriteGuid, logGuid);
         faultInjectionHook?.Invoke("AfterFirstHeaderSlotFlushed");
+        if (!string.IsNullOrEmpty(firstSlotFaultName))
+        {
+            faultInjectionHook?.Invoke(firstSlotFaultName);
+        }
 
         // Step 2: Persist former active slot ONLY AFTER Step 1 is durable
         WriteUpdatedHeaderSlotFromTemplate(baseTemplate, secondSlot, seq2, fileWriteGuid, dataWriteGuid, logGuid);

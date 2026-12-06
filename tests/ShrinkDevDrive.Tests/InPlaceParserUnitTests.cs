@@ -455,7 +455,16 @@ public sealed class InPlaceParserUnitTests
             //    Verify Stage 1 UndoJournal is TINY (only BAT + VDS + Headers, ZERO dead-tail backup!)
             //    AND verify Stage 1 UndoJournal rolls back to 100% byte-identical original SHA-256!
             ulong stage1JournalSize;
-            using (var journal = UndoJournal.Create(journalPath, hostBefore, targetVhdxPath: vhdxPath))
+            var txId1 = Guid.NewGuid();
+            var txFileGuid1 = Guid.NewGuid();
+            var txDataGuid1 = Guid.NewGuid();
+            using (var journal = UndoJournal.Create(
+                journalPath,
+                hostBefore,
+                targetVhdxPath: vhdxPath,
+                transactionId: txId1,
+                expectedPostFileWriteGuid: txFileGuid1,
+                expectedPostDataWriteGuid: txDataGuid1))
             {
                 using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
                 {
@@ -463,7 +472,10 @@ public sealed class InPlaceParserUnitTests
                         newVirtualDiskSizeBytes: 2 * giB,
                         lowPayloadBlocksToUnmap: new ulong[] { 3, 4, 5, 6 },
                         onBeforeRawFileOverwrite: (off, pre) => journal.RecordPreImage(off, pre),
-                        onWalBarrier: () => journal.Flush());
+                        onWalBarrier: () => journal.Flush(),
+                        explicitFileWriteGuid: txFileGuid1,
+                        explicitDataWriteGuid: txDataGuid1,
+                        logGuidProvider: preSeq => UndoJournal.DeriveTransactionLogGuid(txId1, preSeq));
 
                     Assert.Equal(8UL, s1.FreedHighBatBlocks);
                     Assert.Equal(4UL, s1.UnmappedLowBatBlocks);
@@ -519,7 +531,16 @@ public sealed class InPlaceParserUnitTests
             AssertAllRetainedBlocksIntact(vhdxPath, retainedPatterns);
 
             // 3c. Simulated fault during Stage 2 mini-journal BAT commit -> rollback mini-journal preserves valid Stage 1 VHDX!
-            using (var miniJournal = UndoJournal.Create(journalPath, hostBefore, targetVhdxPath: vhdxPath))
+            var stage2FileGuid = Guid.NewGuid();
+            var stage2LogGuid = Guid.NewGuid();
+            using (var miniJournal = UndoJournal.Create(
+                journalPath,
+                hostBefore,
+                targetVhdxPath: vhdxPath,
+                journalKind: UndoJournalKind.Stage2MiniBatUndo,
+                batchNumber: 1,
+                expectedPostFileWriteGuid: stage2FileGuid,
+                expectedBatchLogGuid: stage2LogGuid))
             {
                 using var rw = VhdxRawDisk.OpenReadWrite(vhdxPath);
                 var plan = rw.PlanHostCompaction();
@@ -528,7 +549,9 @@ public sealed class InPlaceParserUnitTests
                 rw.ApplyCompactionBatAndHeaders(
                     plan.Moves,
                     onBeforeRawFileOverwrite: (off, pre) => miniJournal.RecordPreImage(off, pre),
-                    onWalBarrier: () => miniJournal.Flush());
+                    onWalBarrier: () => miniJournal.Flush(),
+                    explicitFileWriteGuid: stage2FileGuid,
+                    explicitLogGuid: stage2LogGuid);
                 // Simulate crash BEFORE miniJournal.CommitAndDelete() and BEFORE TruncateHostFileTail
             }
             Assert.True(UndoJournal.Rollback(journalPath, vhdxPath) > 0);

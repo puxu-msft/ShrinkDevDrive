@@ -190,6 +190,7 @@ internal sealed class ReFsPhysicalClusterOwnerMap
     private readonly int _maxTrackedBands;
     private readonly Dictionary<ulong, ushort[]> _activeOwners = new();
     private readonly Dictionary<ulong, ushort[]> _standbyOwners = new();
+    private readonly Dictionary<ulong, byte[]> _nonTreeExtentClusterBitsets = new();
     private readonly BandBitSet _activeTreeBands;
     private readonly BandBitSet _standbyTreeBands;
     private readonly BandBitSet _nonRebuiltBands;
@@ -220,6 +221,7 @@ internal sealed class ReFsPhysicalClusterOwnerMap
     public IReadOnlySet<ulong> NonRebuiltOwnedBands => _nonRebuiltBands;
     public IReadOnlySet<ulong> NonTreeExtentBands => _nonTreeExtentBands;
     public IReadOnlySet<ulong> MlogBands => _mlogBands;
+    public int TrackedNonTreeExtentBandCount => _nonTreeExtentClusterBitsets.Count;
 
     public static bool IsRebuiltSystemRoot(int rootIndex) => rootIndex is 1 or 2 or 7 or 8 or 11 or 12;
 
@@ -263,6 +265,47 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         return arr;
     }
 
+    private byte[]? GetOrCreateExtentBitset(ulong band)
+    {
+        if (_nonTreeExtentClusterBitsets.TryGetValue(band, out var bm))
+        {
+            return bm;
+        }
+        // Each band bitset is only 2 KiB for cpc=16384 (16x smaller than ushort[cpc]); allow up to 65,536 bands (128 MiB) or _maxTrackedBands if lower
+        var maxExtentBands = Math.Max(_maxTrackedBands, SparsePhysicalClusterBitset.DefaultMaxAllocatedBands);
+        if (_nonTreeExtentClusterBitsets.Count >= maxExtentBands)
+        {
+            BudgetExceeded = true;
+            return null;
+        }
+        bm = new byte[(_cpc + 7) / 8];
+        _nonTreeExtentClusterBitsets[band] = bm;
+        return bm;
+    }
+
+    public bool HasNonTreeExtentAtCluster(ulong plcn)
+    {
+        if (_cpc == 0 || plcn >= _totalClusters)
+        {
+            return false;
+        }
+        var band = plcn / _cpc;
+        if (!_nonTreeExtentClusterBitsets.TryGetValue(band, out var bm))
+        {
+            return false;
+        }
+        var off = (int)(plcn % _cpc);
+        return (bm[off >> 3] & (1 << (off & 7))) != 0;
+    }
+
+    public IEnumerable<(ulong Band, byte[] Bitset)> EnumerateNonTreeExtentBandBitsets()
+    {
+        foreach (var (band, bm) in _nonTreeExtentClusterBitsets)
+        {
+            yield return (band, bm);
+        }
+    }
+
     public void ClaimFixedSystemCluster(ulong plcn, ReFsClusterOwnerKind kind)
     {
         if (_cpc == 0 || plcn >= _totalClusters)
@@ -281,6 +324,11 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         var band = plcn / _cpc;
         var off = (int)(plcn % _cpc);
         _nonRebuiltBands.Add(band);
+
+        if (HasNonTreeExtentAtCluster(plcn))
+        {
+            AddConflict(plcn, $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {FormatTag(tag, false)} overlaps NonTreeExtent (SR-07).");
+        }
 
         var arr = GetOrCreateBandArray(_activeOwners, band);
         if (arr is null) return;
@@ -314,10 +362,15 @@ internal sealed class ReFsPhysicalClusterOwnerMap
             _nonRebuiltBands.Add(band);
         }
 
+        var newTag = (ushort)(TagTreeBase + rootIndex);
+        if (HasNonTreeExtentAtCluster(plcn))
+        {
+            AddConflict(plcn, $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {FormatTag(newTag, false)} overlaps NonTreeExtent (SR-07).");
+        }
+
         var arr = GetOrCreateBandArray(_activeOwners, band);
         if (arr is null) return;
 
-        var newTag = (ushort)(TagTreeBase + rootIndex);
         var existing = arr[off];
         if (existing != TagNone)
         {
@@ -352,10 +405,24 @@ internal sealed class ReFsPhysicalClusterOwnerMap
             _nonRebuiltBands.Add(band);
         }
 
+        var newTag = (ushort)(TagTreeBase + rootIndex);
+        if (_nonTreeExtentClusterBitsets.TryGetValue(band, out var extBm))
+        {
+            for (var k = 0; k < 4; k++)
+            {
+                var bit = off + k;
+                if ((extBm[bit >> 3] & (1 << (bit & 7))) != 0)
+                {
+                    AddConflict(
+                        plcn0 + (ulong)k,
+                        $"Physical cluster 0x{plcn0 + (ulong)k:X} (Band {band}+{bit}) conflict: {FormatTag(newTag, false)} overlaps NonTreeExtent (SR-07).");
+                }
+            }
+        }
+
         var arr = GetOrCreateBandArray(_activeOwners, band);
         if (arr is null) return;
 
-        var newTag = (ushort)(TagTreeBase + rootIndex);
         if ((arr[off] | arr[off + 1] | arr[off + 2] | arr[off + 3]) == TagNone)
         {
             arr[off] = newTag;
@@ -397,16 +464,22 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         }
 
         var newTag = (ushort)(TagTreeBase + rootIndex);
+        if (HasNonTreeExtentAtCluster(plcn))
+        {
+            AddConflict(
+                plcn,
+                $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {FormatTag(newTag, true)} overlaps NonTreeExtent (SR-04/SR-07).");
+        }
 
-        // 1. Standby tree page MUST NOT overlap Fixed VBR/SUPB/CHKP or a DIFFERENT Active tree root!
+        // 1. Standby tree page MUST NOT overlap Fixed VBR/SUPB/CHKP, ObjectSubtree, or a DIFFERENT Active tree root!
         if (_activeOwners.TryGetValue(band, out var activeArr))
         {
             var activeExisting = activeArr[off];
-            if (activeExisting is TagFixedVbrSupb or TagActiveChkp or TagStandbyChkp)
+            if (activeExisting is TagFixedVbrSupb or TagActiveChkp or TagStandbyChkp or TagObjectSubtree)
             {
                 AddConflict(
                     plcn,
-                    $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: Standby Root #{rootIndex} overlaps fixed structure {FormatTag(activeExisting, false)} (SR-04/SR-07).");
+                    $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: Standby Root #{rootIndex} overlaps Active {FormatTag(activeExisting, false)} (SR-04/SR-07).");
             }
             else if (activeExisting >= TagTreeBase && activeExisting < TagTreeBase + 20 && activeExisting != newTag)
             {
@@ -455,16 +528,30 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         }
 
         var newTag = (ushort)(TagTreeBase + rootIndex);
+        if (_nonTreeExtentClusterBitsets.TryGetValue(band, out var extBm))
+        {
+            for (var k = 0; k < 4; k++)
+            {
+                var bit = off + k;
+                if ((extBm[bit >> 3] & (1 << (bit & 7))) != 0)
+                {
+                    AddConflict(
+                        plcn0 + (ulong)k,
+                        $"Physical cluster 0x{plcn0 + (ulong)k:X} (Band {band}+{bit}) conflict: {FormatTag(newTag, true)} overlaps NonTreeExtent (SR-04/SR-07).");
+                }
+            }
+        }
+
         if (_activeOwners.TryGetValue(band, out var activeArr))
         {
             for (var k = 0; k < 4; k++)
             {
                 var activeExisting = activeArr[off + k];
-                if (activeExisting is TagFixedVbrSupb or TagActiveChkp or TagStandbyChkp)
+                if (activeExisting is TagFixedVbrSupb or TagActiveChkp or TagStandbyChkp or TagObjectSubtree)
                 {
                     AddConflict(
                         plcn0 + (ulong)k,
-                        $"Physical cluster 0x{plcn0 + (ulong)k:X} (Band {band}+{off + k}) conflict: Standby Root #{rootIndex} overlaps fixed structure {FormatTag(activeExisting, false)} (SR-04/SR-07).");
+                        $"Physical cluster 0x{plcn0 + (ulong)k:X} (Band {band}+{off + k}) conflict: Standby Root #{rootIndex} overlaps Active {FormatTag(activeExisting, false)} (SR-04/SR-07).");
                 }
                 else if (activeExisting >= TagTreeBase && activeExisting < TagTreeBase + 20 && activeExisting != newTag)
                 {
@@ -503,7 +590,13 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         }
     }
 
-    public void ClaimObjectSubtreeCluster(ulong plcn)
+    /// <summary>
+    /// SR-04/SR-07: Claims an Object/Directory sub-tree physical cluster into Active OR Standby ownership maps
+    /// independently, forbidding duplicate claims within the SAME Checkpoint and forbidding overlap with
+    /// fixed regions, system trees, or non-tree file extents (while permitting COW sharing of identical
+    /// ObjectSubtree pages across Active and Standby Checkpoints).
+    /// </summary>
+    public void ClaimObjectSubtreeCluster(ulong plcn, bool isStandby = false)
     {
         if (_cpc == 0 || plcn >= _totalClusters)
         {
@@ -514,24 +607,147 @@ internal sealed class ReFsPhysicalClusterOwnerMap
         var off = (int)(plcn % _cpc);
         _nonRebuiltBands.Add(band);
 
-        var arr = GetOrCreateBandArray(_activeOwners, band);
-        if (arr is null) return;
-
-        var existing = arr[off];
-        if (existing != TagNone && existing != TagObjectSubtree)
+        if (HasNonTreeExtentAtCluster(plcn))
         {
             AddConflict(
                 plcn,
-                $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict between {FormatTag(existing, false)} and ObjectSubtree (SR-07).");
+                $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {(isStandby ? "Standby " : "Active ")}ObjectSubtree overlaps NonTreeExtent (SR-07).");
+        }
+
+        if (!isStandby)
+        {
+            var arr = GetOrCreateBandArray(_activeOwners, band);
+            if (arr is null) return;
+
+            var existing = arr[off];
+            if (existing != TagNone)
+            {
+                AddConflict(
+                    plcn,
+                    $"Physical cluster 0x{plcn:X} (Band {band}+{off}) Active CHKP ownership conflict: already claimed by {FormatTag(existing, false)}, cannot also belong to Active ObjectSubtree (SR-04/SR-07).");
+                return;
+            }
+
+            arr[off] = TagObjectSubtree;
             return;
         }
 
-        arr[off] = TagObjectSubtree;
+        // Standby ObjectSubtree MUST NOT overlap Fixed structures or any Active system tree root!
+        // (COW sharing with Active TagObjectSubtree is permitted across checkpoints.)
+        if (_activeOwners.TryGetValue(band, out var activeArr))
+        {
+            var activeExisting = activeArr[off];
+            if (activeExisting != TagNone && activeExisting != TagObjectSubtree)
+            {
+                AddConflict(
+                    plcn,
+                    $"Physical cluster 0x{plcn:X} (Band {band}+{off}) cross-checkpoint conflict: Active {FormatTag(activeExisting, false)} vs Standby ObjectSubtree (SR-04/SR-07).");
+            }
+        }
+
+        var standbyArr = GetOrCreateBandArray(_standbyOwners, band);
+        if (standbyArr is null) return;
+
+        var standbyExisting = standbyArr[off];
+        if (standbyExisting != TagNone)
+        {
+            AddConflict(
+                plcn,
+                $"Physical cluster 0x{plcn:X} (Band {band}+{off}) Standby CHKP ownership conflict: already claimed by {FormatTag(standbyExisting, true)}, cannot also belong to Standby ObjectSubtree (SR-04/SR-07).");
+            return;
+        }
+
+        standbyArr[off] = TagObjectSubtree;
     }
 
     public void RecordNonTreeExtentBand(ulong band)
     {
         _nonTreeExtentBands.Add(band);
+    }
+
+    /// <summary>
+    /// SR-07: Records a decoded non-tree file/object extent interval [plcnStart .. plcnStart + clusterLength)
+    /// into the lazy per-band cluster bitset (2 KiB per touched 16,384-cluster band).
+    /// Multiple file extents may share data clusters (e.g., ReFS CoW block cloning), but NO non-tree extent
+    /// cluster may ever overlap Fixed VBR/SUPB/CHKP, any Active/Standby B+ tree page (especially rebuilt
+    /// Root #1/#2/#7/#8/#11/#12), or any ObjectSubtree page!
+    /// </summary>
+    public void RecordNonTreeExtentRange(ulong plcnStart, ulong clusterLength, bool isStandby = false)
+    {
+        if (_cpc == 0 || clusterLength == 0 || plcnStart >= _totalClusters || clusterLength > _totalClusters - plcnStart)
+        {
+            AddConflict(
+                plcnStart,
+                $"Non-tree extent range [0x{plcnStart:X}..+0x{clusterLength:X}) is empty or exceeds volume bounds TotalClusters=0x{_totalClusters:X} (SR-07).");
+            return;
+        }
+
+        var remaining = clusterLength;
+        var curPlcn = plcnStart;
+        var sourceLabel = isStandby ? "Standby NonTreeExtent" : "Active NonTreeExtent";
+
+        while (remaining > 0)
+        {
+            var band = curPlcn / _cpc;
+            var startOff = (int)(curPlcn % _cpc);
+            var segLen = (int)Math.Min(remaining, (ulong)((int)_cpc - startOff));
+            var endOff = startOff + segLen;
+
+            _nonTreeExtentBands.Add(band);
+            var bm = GetOrCreateExtentBitset(band);
+            if (bm is null)
+            {
+                return;
+            }
+
+            // Set bits for [startOff .. endOff) quickly (byte-bulk inside aligned interior)
+            var bit = startOff;
+            while (bit < endOff && (bit & 7) != 0)
+            {
+                bm[bit >> 3] |= (byte)(1 << (bit & 7));
+                bit++;
+            }
+            var fullByteStart = bit >> 3;
+            var fullByteEnd = endOff >> 3;
+            if (fullByteEnd > fullByteStart)
+            {
+                bm.AsSpan(fullByteStart, fullByteEnd - fullByteStart).Fill(0xFF);
+                bit = fullByteEnd << 3;
+            }
+            while (bit < endOff)
+            {
+                bm[bit >> 3] |= (byte)(1 << (bit & 7));
+                bit++;
+            }
+
+            // Strict per-cluster mutual exclusion against ALL Fixed / CHKP / Tree / ObjectSubtree owners!
+            var hasActive = _activeOwners.TryGetValue(band, out var activeArr);
+            var hasStandby = _standbyOwners.TryGetValue(band, out var standbyArr);
+            if (hasActive || hasStandby)
+            {
+                var bandBase = band * _cpc;
+                for (var off = startOff; off < endOff; off++)
+                {
+                    if (hasActive && activeArr![off] != TagNone)
+                    {
+                        var plcn = bandBase + (ulong)off;
+                        AddConflict(
+                            plcn,
+                            $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {sourceLabel} overlaps Active {FormatTag(activeArr[off], false)} (SR-07).");
+                    }
+                    if (hasStandby && standbyArr![off] != TagNone)
+                    {
+                        var plcn = bandBase + (ulong)off;
+                        AddConflict(
+                            plcn,
+                            $"Physical cluster 0x{plcn:X} (Band {band}+{off}) conflict: {sourceLabel} overlaps Standby {FormatTag(standbyArr[off], true)} (SR-07).");
+                    }
+                }
+            }
+
+            curPlcn += (ulong)segLen;
+            remaining -= (ulong)segLen;
+        }
     }
 
     public void RecordMlogBand(ulong band)
@@ -541,9 +757,9 @@ internal sealed class ReFsPhysicalClusterOwnerMap
     }
 
     /// <summary>
-    /// SR-06: Proves that a physical cluster slated to be cleared during tree rebuild belongs EXCLUSIVELY
+    /// SR-06 &amp; SR-07: Proves that a physical cluster slated to be cleared during tree rebuild belongs EXCLUSIVELY
     /// to an expected rebuilt tree root and is NOT shared with any fixed structure, non-rebuilt tree,
-    /// Standby non-rebuilt tree, or ObjectSubtree!
+    /// Standby non-rebuilt tree, ObjectSubtree, or decoded non-tree file extent!
     /// </summary>
     public bool IsRebuiltClusterExclusiveForClearing(ulong plcn, bool isSmallAllocPool, out string? conflictReason)
     {
@@ -556,6 +772,12 @@ internal sealed class ReFsPhysicalClusterOwnerMap
 
         var band = plcn / _cpc;
         var off = (int)(plcn % _cpc);
+
+        if (HasNonTreeExtentAtCluster(plcn))
+        {
+            conflictReason = $"Cluster 0x{plcn:X} (Band {band}+{off}) is claimed by a non-tree file/object extent and cannot be cleared/reallocated during tree rebuild (SR-06/SR-07).";
+            return false;
+        }
 
         if (!_activeOwners.TryGetValue(band, out var activeArr))
         {
@@ -578,8 +800,8 @@ internal sealed class ReFsPhysicalClusterOwnerMap
             var sTag = standbyArr[off];
             if (sTag != TagNone)
             {
-                var standbyRoot = sTag - TagTreeBase;
-                if (!IsRebuiltSystemRoot(standbyRoot))
+                var isStandbyRebuilt = sTag >= TagTreeBase && sTag < TagTreeBase + 20 && IsRebuiltSystemRoot(sTag - TagTreeBase);
+                if (!isStandbyRebuilt)
                 {
                     conflictReason = $"Cluster 0x{plcn:X} is still referenced by non-rebuilt {FormatTag(sTag, true)} (SR-06).";
                     return false;

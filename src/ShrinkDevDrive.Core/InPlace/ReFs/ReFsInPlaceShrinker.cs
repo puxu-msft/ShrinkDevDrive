@@ -119,6 +119,8 @@ public sealed class ReFsInPlaceShrinker
             _onWalWatermarkPersist = onWalWatermarkPersist;
         }
 
+        public VhdxRawDisk UnderlyingVhdx => _vhdx;
+        public UndoJournal Journal => _journal;
         public ulong VirtualDiskSizeBytes => _vhdx.VirtualDiskSizeBytes;
         public uint LogicalSectorSizeBytes => _vhdx.LogicalSectorSizeBytes;
         public uint PhysicalSectorSizeBytes => _vhdx.PhysicalSectorSizeBytes;
@@ -1042,9 +1044,10 @@ public sealed class ReFsInPlaceShrinker
             blockers.AddRange(gptErrors);
         }
 
-        if (device is VhdxRawDisk rawVhdxGeo && !allowLiveMountedSampling)
+        var rawVhdxUnderlying = device as VhdxRawDisk ?? (device as JournaledVhdxDevice)?.UnderlyingVhdx;
+        if (rawVhdxUnderlying is not null && !allowLiveMountedSampling)
         {
-            var vhdxGeoErrors = rawVhdxGeo.ValidateGeometryForWrite();
+            var vhdxGeoErrors = rawVhdxUnderlying.ValidateGeometryForWrite();
             if (vhdxGeoErrors.Count > 0)
             {
                 blockers.AddRange(vhdxGeoErrors);
@@ -1161,7 +1164,7 @@ public sealed class ReFsInPlaceShrinker
 
         var containerIndexTree = snap.Trees.FirstOrDefault(t => t.RootIndex == 10);
         var hasDirtyCi = containerIndexTree is not null && containerIndexTree.LiveRows > 0;
-        var hasPendingVhdxLog = device is VhdxRawDisk rawVhdx && rawVhdx.HasPendingLog;
+        var hasPendingVhdxLog = rawVhdxUnderlying is not null && rawVhdxUnderlying.HasPendingLog;
         var isLiveSample = allowLiveMountedSampling && (hasDirtyCi || hasPendingVhdxLog);
 
         if (!allowLiveMountedSampling)
@@ -1255,7 +1258,7 @@ public sealed class ReFsInPlaceShrinker
         ulong estimatedRequiredTargetHostBytes = 0;
         ulong estimatedUndoBytes;
 
-        if (device is VhdxRawDisk vhdxDev)
+        if (rawVhdxUnderlying is { } vhdxDev)
         {
             var blockSize = (ulong)vhdxDev.BlockSizeBytes;
             var newPayloadBlocks = VhdxRawDisk.ComputePayloadBlockCount(targetVirtualDiskSizeBytes, vhdxDev.BlockSizeBytes);
@@ -1751,6 +1754,16 @@ public sealed class ReFsInPlaceShrinker
         }
 
         var workingVhdxPath = isResume ? resumeCheckpoint!.EffectiveVhdxPath : fullVhdxPath;
+        var currentPhysicalPath = workingVhdxPath;
+        var candidateIsolatedPath = !string.IsNullOrWhiteSpace(resumeCheckpoint?.IsolatedWorkingVhdxPath)
+            ? Path.GetFullPath(resumeCheckpoint.IsolatedWorkingVhdxPath)
+            : (usePersistentStage1Isolation ? FileIdentityHelper.GetIsolatedWorkingPath(fullVhdxPath, transactionId) : null);
+        var isWorkingPathDirectoryFlushed = true;
+        var stage1HandoffPersisted = false;
+        var walWatermarkTracker = new WalWatermarkTracker(
+            resumeCheckpoint is not null
+                ? Math.Max(resumeCheckpoint.UndoJournalValidLengthBytes, resumeCheckpoint.RequiredUndoJournalLengthBytes)
+                : 0L);
         var originalHostSize = resumeCheckpoint?.OriginalHostFileSizeBytes ?? (ulong)new FileInfo(workingVhdxPath).Length;
         var rollbackEntries = 0;
 
@@ -2038,19 +2051,26 @@ public sealed class ReFsInPlaceShrinker
                     if (!alreadyRenamed && usePersistentStage1Isolation)
                     {
                         FileIdentityHelper.RenameOpenHandleSameDirectory(exclusiveStream.SafeFileHandle, expectedIsolated);
-                        var isoDir = Path.GetDirectoryName(expectedIsolated);
-                        if (!string.IsNullOrEmpty(isoDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(isoDir);
+                        // R4-01: Record on-disk physical rename IMMEDIATELY BEFORE flushing parent directory metadata!
                         stage1Vhdx.UpdateFilePathAfterInHandleRename(expectedIsolated);
+                        currentPhysicalPath = expectedIsolated;
                         workingVhdxPath = expectedIsolated;
                         activeIsolatedPath = expectedIsolated;
                         isolatedByThisRun = true;
+                        isWorkingPathDirectoryFlushed = false;
+
+                        var isoDir = Path.GetDirectoryName(expectedIsolated);
+                        if (!string.IsNullOrEmpty(isoDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(isoDir);
+                        isWorkingPathDirectoryFlushed = true;
                         PersistActiveTransactionIndex(workingVhdxPath);
                         notes.Add($"Resumed Stage1IsolatingTarget anchor and completed atomic in-handle isolation to '{Path.GetFileName(expectedIsolated)}'.");
                     }
                     else
                     {
+                        currentPhysicalPath = openPath;
                         workingVhdxPath = openPath;
                         activeIsolatedPath = alreadyRenamed ? expectedIsolated : null;
+                        isWorkingPathDirectoryFlushed = true;
                         PersistActiveTransactionIndex(workingVhdxPath);
                         notes.Add($"Resumed Stage1IsolatingTarget anchor with target already at '{Path.GetFileName(workingVhdxPath)}'.");
                     }
@@ -2193,14 +2213,19 @@ public sealed class ReFsInPlaceShrinker
 
                         faultInjectionHook?.Invoke("Stage1AfterAnchorBeforeRename");
 
-                        // SR-01: Atomic in-handle rename while continuously holding FileShare.None — zero handle release TOCTOU!
+                        // SR-01 & R4-01: Atomic in-handle rename while continuously holding FileShare.None — zero handle release TOCTOU!
+                        // Update physical path state IMMEDIATELY after File.Move/Rename succeeds, BEFORE flushing parent directory!
                         FileIdentityHelper.RenameOpenHandleSameDirectory(exclusiveStream.SafeFileHandle, candidateIsolated);
-                        var isoDir = Path.GetDirectoryName(candidateIsolated);
-                        if (!string.IsNullOrEmpty(isoDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(isoDir);
                         stage1Vhdx.UpdateFilePathAfterInHandleRename(candidateIsolated);
+                        currentPhysicalPath = candidateIsolated;
                         workingVhdxPath = candidateIsolated;
                         activeIsolatedPath = candidateIsolated;
                         isolatedByThisRun = true;
+                        isWorkingPathDirectoryFlushed = false;
+
+                        var isoDir = Path.GetDirectoryName(candidateIsolated);
+                        if (!string.IsNullOrEmpty(isoDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(isoDir);
+                        isWorkingPathDirectoryFlushed = true;
                         PersistActiveTransactionIndex(workingVhdxPath);
                         notes.Add($"Persisted Stage1IsolatingTarget anchor and isolated target VHDX in-handle as '{Path.GetFileName(candidateIsolated)}'.");
 
@@ -2208,8 +2233,10 @@ public sealed class ReFsInPlaceShrinker
                     }
                     else
                     {
+                        currentPhysicalPath = fullVhdxPath;
                         workingVhdxPath = fullVhdxPath;
                         activeIsolatedPath = null;
+                        isWorkingPathDirectoryFlushed = true;
                     }
 
                     progress?.Report(new ReFsInPlaceShrinkProgress(
@@ -2258,7 +2285,17 @@ public sealed class ReFsInPlaceShrinker
                         allowedTxFileWriteGuid: allowedTxFileWriteGuid,
                         allowedTxDataWriteGuid: allowedTxDataWriteGuid,
                         transactionId: transactionId,
-                        onWalWatermarkPersist: requiredBytes => stage1CoordinatorRef?.PersistRequiredWalWatermark(requiredBytes));
+                        onWalWatermarkPersist: requiredBytes =>
+                        {
+                            // SR-22: Synchronously update outer WalWatermarkTracker BEFORE inner returns so ANY exception
+                            // caught by the outer Stage 1 handler always sees the latest required WAL byte watermark!
+                            walWatermarkTracker.Advance(requiredBytes);
+                            stage1CoordinatorRef?.PersistRequiredWalWatermark(requiredBytes);
+                            if (stage1CoordinatorRef?.CurrentCheckpoint is { } latestCp)
+                            {
+                                activeCheckpoint = latestCp;
+                            }
+                        });
 
                     var stage1Coordinator = new Stage1CheckpointCoordinator(
                         checkpointPath: checkpointPath,
@@ -2284,7 +2321,9 @@ public sealed class ReFsInPlaceShrinker
                         preserveCheckpointOnCancel: preserveCheckpointOnCancel,
                         allowedTxFileWriteGuid: allowedTxFileWriteGuid,
                         allowedTxDataWriteGuid: allowedTxDataWriteGuid,
-                        allowedMaxSequenceNumber: allowedMaxSequenceNumber);
+                        allowedMaxSequenceNumber: allowedMaxSequenceNumber,
+                        watermarkTracker: walWatermarkTracker,
+                        onCheckpointUpdated: updatedCp => activeCheckpoint = updatedCp);
                     stage1CoordinatorRef = stage1Coordinator;
 
                     // R3-03: Strictly refuse any cross-handle preparedAudit captured on a shared read-only handle.
@@ -2357,6 +2396,18 @@ public sealed class ReFsInPlaceShrinker
 
                     unmappedLowBatBlocks = logicalRes.UnmappedLowBatBlocks;
                     lowRegionHostBytesReclaimed = unmappedLowBatBlocks * vhdx.BlockSizeBytes;
+
+                    // SR-22: Seal Stage 1 UndoJournal with CRC-32C SDDEND completion seal & advance final watermark
+                    // once all Stage 1 writes have landed, so whole-frame tail truncation is deterministically detected
+                    // during post-verify failure rollback or crash recovery!
+                    journal.SealAndFlush();
+                    walWatermarkTracker.Advance(journal.CurrentValidLengthBytes);
+                    stage1Coordinator.PersistRequiredWalWatermark(journal.CurrentValidLengthBytes);
+                    if (stage1Coordinator.CurrentCheckpoint is { } sealedCp)
+                    {
+                        activeCheckpoint = sealedCp;
+                    }
+
                     stage1JournalPeakBytes = journal.CurrentJournalSizeBytes;
 
                     notes.Add(
@@ -2468,6 +2519,9 @@ public sealed class ReFsInPlaceShrinker
                         isolatedWorkingVhdxPath: activeIsolatedPath);
 
                     ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, activeCheckpoint);
+                    // SR-03: Irreversible Stage 1 -> Stage 2 handoff gate! Once the Stage 2 checkpoint is durably
+                    // persisted, ANY subsequent rename/flush/WAL-delete error MUST NEVER fall back to Stage 1 rollback!
+                    stage1HandoffPersisted = true;
                 }
 
                 faultInjectionHook?.Invoke("Stage1AfterStage2CheckpointBeforeRenameBack");
@@ -2475,10 +2529,15 @@ public sealed class ReFsInPlaceShrinker
                 if (!string.Equals(workingVhdxPath, fullVhdxPath, StringComparison.OrdinalIgnoreCase) && File.Exists(workingVhdxPath))
                 {
                     File.Move(workingVhdxPath, fullVhdxPath, overwrite: false);
-                    var pubDir = Path.GetDirectoryName(fullVhdxPath);
-                    if (!string.IsNullOrEmpty(pubDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(pubDir);
+                    // R4-01: Record physical on-disk rename IMMEDIATELY BEFORE flushing parent directory metadata!
+                    currentPhysicalPath = fullVhdxPath;
                     workingVhdxPath = fullVhdxPath;
                     activeIsolatedPath = null;
+                    isWorkingPathDirectoryFlushed = false;
+
+                    var pubDir = Path.GetDirectoryName(fullVhdxPath);
+                    if (!string.IsNullOrEmpty(pubDir)) FileIdentityHelper.FlushDirectoryMetadataOrThrow(pubDir);
+                    isWorkingPathDirectoryFlushed = true;
                     PersistActiveTransactionIndex(fullVhdxPath);
 
                     activeCheckpoint = activeCheckpoint with { IsolatedWorkingVhdxPath = null, UpdatedUtc = DateTimeOffset.UtcNow };
@@ -2546,7 +2605,6 @@ public sealed class ReFsInPlaceShrinker
             catch (Exception ex)
             {
                 stage1Vhdx?.Dispose();
-                notes.Add($"Stage 1 shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
                 if (journal is not null)
                 {
                     try { journal.Flush(); } catch { /* ignore */ }
@@ -2554,39 +2612,89 @@ public sealed class ReFsInPlaceShrinker
                     journal = null;
                 }
 
+                // SR-03 & R2-09 & R4-01: IRREVERSIBLE HANDOFF GATE!
+                // Once the Stage 2 checkpoint has been durably persisted on disk, Stage 1 is COMMITTED.
+                // NEVER fall back into Stage 1 rollback (even if rename-back dir flush or CommitAndDelete fails)!
+                // Preserve the Stage 2 checkpoint and return PartialCommit with idempotent cleanup guidance.
+                if (stage1HandoffPersisted)
+                {
+                    var locatedAfterHandoff = ResolveCurrentPhysicalPathByFileIdentity(
+                        targetFileIdentity,
+                        currentPhysicalPath,
+                        workingVhdxPath,
+                        activeIsolatedPath,
+                        candidateIsolatedPath,
+                        fullVhdxPath);
+                    var locationHint = locatedAfterHandoff is not null
+                        ? $"current verified disk path='{locatedAfterHandoff}', dirFlushed={isWorkingPathDirectoryFlushed}"
+                        : "disk path requires FileId inspection";
+                    throw new Stage2CompactionFailedException(
+                        checkpointPath,
+                        fullVhdxPath,
+                        committedStage2Batches: 0,
+                        $"Stage 1 had already committed and persisted the Stage 2 handoff checkpoint '{checkpointPath}'; " +
+                        $"Stage 1 rollback is permanently forbidden ({locationHint}). Pending idempotent cleanup/rename " +
+                        $"is recorded in '{checkpointPath}'; run '--resume' to finish cleanup safely (SR-03/R4-01). Cause: {ex.Message}",
+                        ex);
+                }
+
+                notes.Add($"Stage 1 shrink aborted ({ex.GetType().Name}: {ex.Message}); executing automatic Undo Journal rollback.");
+
+                // R4-01: Relocate the target VHDX on disk by TargetFileIdentity instead of trusting any potentially stale
+                // path string (e.g., if File.Move / RenameOpenHandleSameDirectory succeeded right before directory flush threw)!
+                var relocatedPath = ResolveCurrentPhysicalPathByFileIdentity(
+                    targetFileIdentity,
+                    currentPhysicalPath,
+                    workingVhdxPath,
+                    activeIsolatedPath,
+                    candidateIsolatedPath,
+                    fullVhdxPath);
+                var effectiveRollbackPath = relocatedPath ?? currentPhysicalPath;
+
                 try
                 {
-                    preRollbackCleanup?.Invoke(workingVhdxPath);
+                    preRollbackCleanup?.Invoke(effectiveRollbackPath);
                 }
                 catch
                 {
                     // Best effort detach before rollback
                 }
 
-                // R2-02 & R2-09 & SR-02: Strict crash-safe rollback ordering:
-                //   1) On a SINGLE verified exclusive handle (with rename access), replay full-integrity WAL pre-images
-                //      (if WAL owned by this tx) AND atomically rename isolated working file back to original filename;
-                //   2) Durably flush parent directory metadata (FlushDirectoryMetadataOrThrow);
-                //   3) Re-verify that fullVhdxPath exists and matches TargetFileIdentity (zero orphan working file);
-                //   4) ONLY AFTER the original filename is durably restored and identity-verified, delete WAL, anchor/checkpoint,
+                // R2-02 & R2-09 & R4-01 & SR-02 & SR-22: Strict crash-safe rollback ordering:
+                //   1) Locate target by FileId; if unlocatable, preserve WAL/anchor and emit RecoveryRequired;
+                //   2) On a SINGLE verified exclusive handle (with rename access), replay full-integrity WAL pre-images
+                //      verified against the LIVE WalWatermarkTracker high-water mark (never stale outer activeCheckpoint!)
+                //      AND atomically rename isolated working file back to original filename;
+                //   3) Durably flush parent directory metadata (FlushDirectoryMetadataOrThrow) whenever rename occurred
+                //      OR prior directory flush was unconfirmed;
+                //   4) Re-verify that fullVhdxPath exists and matches TargetFileIdentity (zero orphan working file);
+                //   5) ONLY AFTER directory durability & identity restoration are confirmed, delete WAL, anchor/checkpoint,
                 //      and unregister the persistent active-transaction index!
-                //   NEVER delete anchor/WAL before restoring the original filename!
                 var rollbackReplayVerified = false;
                 var nameRestoreVerified = false;
                 var artifactsCleanedCleanly = false;
                 var rollbackErrorNote = (string?)null;
-                var needsRenameBack = !string.Equals(workingVhdxPath, fullVhdxPath, StringComparison.OrdinalIgnoreCase);
-                var expectedMinWalLen = activeCheckpoint is not null
-                    ? Math.Max(activeCheckpoint.UndoJournalValidLengthBytes, activeCheckpoint.RequiredUndoJournalLengthBytes)
-                    : (long?)null;
+                var needsRenameBack = !string.Equals(effectiveRollbackPath, fullVhdxPath, StringComparison.OrdinalIgnoreCase);
 
-                if (journalOwnedByThisTx && File.Exists(journalPath))
+                var trackedWalBytes = walWatermarkTracker.CurrentRequiredWalBytes;
+                var checkpointWalBytes = activeCheckpoint is not null
+                    ? Math.Max(activeCheckpoint.UndoJournalValidLengthBytes, activeCheckpoint.RequiredUndoJournalLengthBytes)
+                    : 0L;
+                var effectiveRequiredWalBytes = Math.Max(trackedWalBytes, checkpointWalBytes);
+                long? expectedMinWalLen = effectiveRequiredWalBytes > 0 ? effectiveRequiredWalBytes : null;
+
+                if (relocatedPath is null)
+                {
+                    rollbackErrorNote = $"Could not locate target VHDX matching FileId ({targetFileIdentity}) at original or isolated path; preserving all anchors and WAL for manual recovery (R4-01).";
+                    notes.Add(rollbackErrorNote);
+                }
+                else if (journalOwnedByThisTx && File.Exists(journalPath))
                 {
                     try
                     {
-                        using (var rollbackStream = FileIdentityHelper.OpenExclusiveStreamWithRenameRight(workingVhdxPath))
+                        using (var rollbackStream = FileIdentityHelper.OpenExclusiveStreamWithRenameRight(relocatedPath))
                         {
-                            var openId = FileIdentityHelper.GetRequiredFromHandle(rollbackStream.SafeFileHandle, workingVhdxPath);
+                            var openId = FileIdentityHelper.GetRequiredFromHandle(rollbackStream.SafeFileHandle, relocatedPath);
                             if (!targetFileIdentity.Matches(openId))
                             {
                                 throw new InvalidOperationException(
@@ -2604,19 +2712,35 @@ public sealed class ReFsInPlaceShrinker
                             if (needsRenameBack)
                             {
                                 FileIdentityHelper.RenameOpenHandleSameDirectory(rollbackStream.SafeFileHandle, fullVhdxPath);
+                                currentPhysicalPath = fullVhdxPath;
+                                workingVhdxPath = fullVhdxPath;
+                                activeIsolatedPath = null;
+                                isWorkingPathDirectoryFlushed = false;
+
                                 var restoreDir = Path.GetDirectoryName(fullVhdxPath);
                                 if (!string.IsNullOrEmpty(restoreDir))
                                 {
                                     FileIdentityHelper.FlushDirectoryMetadataOrThrow(restoreDir);
                                 }
+                                isWorkingPathDirectoryFlushed = true;
+                            }
+                            else if (!isWorkingPathDirectoryFlushed)
+                            {
+                                var restoreDir = Path.GetDirectoryName(fullVhdxPath);
+                                if (!string.IsNullOrEmpty(restoreDir))
+                                {
+                                    FileIdentityHelper.FlushDirectoryMetadataOrThrow(restoreDir);
+                                }
+                                isWorkingPathDirectoryFlushed = true;
                             }
                         }
 
                         var restoredId = FileIdentityHelper.TryGetFromPath(fullVhdxPath);
-                        nameRestoreVerified = File.Exists(fullVhdxPath)
+                        nameRestoreVerified = isWorkingPathDirectoryFlushed
+                            && File.Exists(fullVhdxPath)
                             && restoredId.IsValid
                             && targetFileIdentity.Matches(restoredId)
-                            && (!needsRenameBack || !File.Exists(workingVhdxPath));
+                            && (!needsRenameBack || !File.Exists(relocatedPath));
 
                         if (rollbackReplayVerified && nameRestoreVerified)
                         {
@@ -2636,35 +2760,51 @@ public sealed class ReFsInPlaceShrinker
                         notes.Add($"Automatic Stage 1 rollback did not complete cleanly (preserving WAL/anchor for recovery): {rbEx.Message}");
                     }
                 }
-                else if (anchorPersistedByThisRun && !File.Exists(journalPath))
+                else if ((anchorPersistedByThisRun || isolatedByThisRun || needsRenameBack) && !File.Exists(journalPath))
                 {
-                    // Failed after anchor persisted BEFORE WAL created -> zero bytes mutated;
-                    // MUST still restore isolated working name in-handle and flush parent dir BEFORE deleting anchor (R2-02)!
+                    // Failed after anchor persisted / isolation rename BEFORE WAL created -> zero bytes mutated;
+                    // MUST relocate by FileId, restore isolated working name in-handle, and durably flush parent dir BEFORE deleting anchor (R2-02 & R4-01)!
                     try
                     {
-                        if (needsRenameBack && File.Exists(workingVhdxPath))
+                        if (needsRenameBack)
                         {
-                            using var renameStream = FileIdentityHelper.OpenExclusiveStreamWithRenameRight(workingVhdxPath);
-                            var openId = FileIdentityHelper.GetRequiredFromHandle(renameStream.SafeFileHandle, workingVhdxPath);
+                            using var renameStream = FileIdentityHelper.OpenExclusiveStreamWithRenameRight(relocatedPath);
+                            var openId = FileIdentityHelper.GetRequiredFromHandle(renameStream.SafeFileHandle, relocatedPath);
                             if (!targetFileIdentity.Matches(openId))
                             {
                                 throw new InvalidOperationException(
                                     $"Isolated target handle identity ({openId}) does not match transaction identity ({targetFileIdentity}).");
                             }
                             FileIdentityHelper.RenameOpenHandleSameDirectory(renameStream.SafeFileHandle, fullVhdxPath);
+                            currentPhysicalPath = fullVhdxPath;
+                            workingVhdxPath = fullVhdxPath;
+                            activeIsolatedPath = null;
+                            isWorkingPathDirectoryFlushed = false;
+
                             var restoreDir = Path.GetDirectoryName(fullVhdxPath);
                             if (!string.IsNullOrEmpty(restoreDir))
                             {
                                 FileIdentityHelper.FlushDirectoryMetadataOrThrow(restoreDir);
                             }
+                            isWorkingPathDirectoryFlushed = true;
+                        }
+                        else if (!isWorkingPathDirectoryFlushed)
+                        {
+                            var restoreDir = Path.GetDirectoryName(fullVhdxPath);
+                            if (!string.IsNullOrEmpty(restoreDir))
+                            {
+                                FileIdentityHelper.FlushDirectoryMetadataOrThrow(restoreDir);
+                            }
+                            isWorkingPathDirectoryFlushed = true;
                         }
 
                         var restoredId = FileIdentityHelper.TryGetFromPath(fullVhdxPath);
                         rollbackReplayVerified = true;
-                        nameRestoreVerified = File.Exists(fullVhdxPath)
+                        nameRestoreVerified = isWorkingPathDirectoryFlushed
+                            && File.Exists(fullVhdxPath)
                             && restoredId.IsValid
                             && targetFileIdentity.Matches(restoredId)
-                            && (!needsRenameBack || !File.Exists(workingVhdxPath));
+                            && (!needsRenameBack || !File.Exists(relocatedPath));
 
                         if (nameRestoreVerified)
                         {
@@ -2683,16 +2823,16 @@ public sealed class ReFsInPlaceShrinker
                         notes.Add($"Failed to restore isolated Stage 1 filename cleanly (preserving anchor for recovery): {rbEx.Message}");
                     }
                 }
-                else if (!isResume && !journalOwnedByThisTx && !isolatedByThisRun && !anchorPersistedByThisRun)
+                else if (!isResume && !journalOwnedByThisTx && !isolatedByThisRun && !anchorPersistedByThisRun && !needsRenameBack && isWorkingPathDirectoryFlushed)
                 {
                     // Fresh pre-check rejected before any isolation, anchor, or WAL was created -> safe to clean active-tx registration
                     FileIdentityHelper.UnregisterActiveTransaction(targetFileIdentity, transactionId);
                 }
 
                 // R2-09: Emit WorkerTerminalState.RolledBack ONLY when full WAL replay + verified same-FileId original path
-                // restoration + artifact cleanup ALL succeeded; otherwise emit RecoveryRequired!
+                // restoration + confirmed directory flush + artifact cleanup ALL succeeded; otherwise emit RecoveryRequired!
                 WorkerTerminalState terminalState;
-                if (!journalOwnedByThisTx && !isolatedByThisRun && !anchorPersistedByThisRun)
+                if (!journalOwnedByThisTx && !isolatedByThisRun && !anchorPersistedByThisRun && !needsRenameBack && isWorkingPathDirectoryFlushed)
                 {
                     terminalState = WorkerTerminalState.Rejected;
                 }
@@ -3197,6 +3337,120 @@ public sealed class ReFsInPlaceShrinker
             PendingCleanupJournalPath: pendingCleanupJournalPath);
     }
 
+    /// <summary>
+    /// SR-22: Shared mutable WAL high-water mark tracker updated synchronously on EVERY overwrite barrier
+    /// inside inner Stage 1 execution so outer catch handlers ALWAYS enforce the latest required WAL length!
+    /// </summary>
+    internal sealed class WalWatermarkTracker
+    {
+        private long _maxRequiredWalBytes;
+
+        public WalWatermarkTracker(long initialRequiredBytes = 0)
+        {
+            _maxRequiredWalBytes = Math.Max(0L, initialRequiredBytes);
+        }
+
+        public long CurrentRequiredWalBytes => Volatile.Read(ref _maxRequiredWalBytes);
+
+        public void Advance(long requiredBytes)
+        {
+            if (requiredBytes <= 0)
+            {
+                return;
+            }
+            long cur;
+            do
+            {
+                cur = Volatile.Read(ref _maxRequiredWalBytes);
+                if (requiredBytes <= cur) return;
+            }
+            while (Interlocked.CompareExchange(ref _maxRequiredWalBytes, requiredBytes, cur) != cur);
+        }
+    }
+
+    /// <summary>
+    /// R4-01: Relocates the target VHDX file on disk by verifying OS FileIdentity across candidate paths
+    /// (original + isolated working paths), eliminating blind reliance on potentially stale string variables
+    /// when a rename succeeded immediately before a directory flush failure.
+    /// </summary>
+    internal static string? ResolveCurrentPhysicalPathByFileIdentity(
+        FileIdentityInfo targetIdentity,
+        params string?[] candidatePaths)
+    {
+        if (!targetIdentity.IsValid || candidatePaths.Length == 0)
+        {
+            return null;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in candidatePaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var full = Path.GetFullPath(raw);
+            if (!seen.Add(full)) continue;
+            var probed = FileIdentityHelper.TryGetFromPath(full);
+            if (probed.IsValid && targetIdentity.Matches(probed))
+            {
+                return full;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// SR-11: Re-verifies full worst-case target host growth + WAL/BAT space budget strictly under the
+    /// continuously-held exclusive VHDX handle using handle-based underlying volume identification and strict
+    /// directory free-space probing (NEVER falling back to logical drive-letter root!).
+    /// </summary>
+    internal static void VerifyExclusiveDiskSpaceBudgetOrThrow(
+        string targetVhdxPath,
+        string undoJournalPath,
+        ulong existingUndoJournalBytes,
+        ReFsInPlaceShrinkPlan plan)
+    {
+        var targetDir = Path.GetDirectoryName(Path.GetFullPath(targetVhdxPath))
+            ?? throw new IOException($"Cannot resolve parent directory of target VHDX '{targetVhdxPath}' for exclusive space budget verification (SR-11).");
+        var journalDir = Path.GetDirectoryName(Path.GetFullPath(undoJournalPath))
+            ?? throw new IOException($"Cannot resolve parent directory of Undo Journal '{undoJournalPath}' for exclusive space budget verification (SR-11).");
+
+        var sameVolume = FileIdentityHelper.AreSameVolumeByHandle(targetDir, journalDir);
+        var requiredTarget = plan.EstimatedRequiredTargetHostBytes;
+        var requiredWal = plan.EstimatedUndoJournalBytes > existingUndoJournalBytes
+            ? plan.EstimatedUndoJournalBytes - existingUndoJournalBytes
+            : 0UL;
+
+        if (sameVolume)
+        {
+            var available = FileIdentityHelper.GetAvailableFreeSpaceForDirectoryStrict(targetDir);
+            var combinedRequired = checked(requiredTarget + requiredWal);
+            if (available < combinedRequired)
+            {
+                throw new InvalidOperationException(
+                    $"Insufficient free space on underlying volume for '{targetDir}' under exclusive pre-write audit: " +
+                    $"required {combinedRequired:N0} B (target growth {requiredTarget:N0} B + remaining WAL/BAT budget {requiredWal:N0} B), " +
+                    $"available {available:N0} B (SR-11).");
+            }
+        }
+        else
+        {
+            var targetAvailable = FileIdentityHelper.GetAvailableFreeSpaceForDirectoryStrict(targetDir);
+            if (targetAvailable < requiredTarget)
+            {
+                throw new InvalidOperationException(
+                    $"Insufficient free space on target VHDX underlying volume for '{targetDir}' under exclusive pre-write audit: " +
+                    $"required {requiredTarget:N0} B, available {targetAvailable:N0} B (SR-11).");
+            }
+
+            var walAvailable = FileIdentityHelper.GetAvailableFreeSpaceForDirectoryStrict(journalDir);
+            if (walAvailable < requiredWal)
+            {
+                throw new InvalidOperationException(
+                    $"Insufficient free space on Undo Journal underlying volume for '{journalDir}' under exclusive pre-write audit: " +
+                    $"required {requiredWal:N0} B, available {walAvailable:N0} B (SR-11).");
+            }
+        }
+    }
+
     private sealed class Stage1CheckpointCoordinator
     {
         private readonly string _checkpointPath;
@@ -3223,6 +3477,8 @@ public sealed class ReFsInPlaceShrinker
         private readonly Guid _allowedTxFileWriteGuid;
         private readonly Guid _allowedTxDataWriteGuid;
         private readonly ulong _allowedMaxSequenceNumber;
+        private readonly WalWatermarkTracker? _watermarkTracker;
+        private readonly Action<ShrinkResumeCheckpoint>? _onCheckpointUpdated;
 
         private IReadOnlyList<ReFsContainerRelocationPlan> _relocationPlan = Array.Empty<ReFsContainerRelocationPlan>();
         private int _checkpointInterval = 1;
@@ -3258,7 +3514,9 @@ public sealed class ReFsInPlaceShrinker
             bool preserveCheckpointOnCancel,
             Guid allowedTxFileWriteGuid = default,
             Guid allowedTxDataWriteGuid = default,
-            ulong allowedMaxSequenceNumber = 0)
+            ulong allowedMaxSequenceNumber = 0,
+            WalWatermarkTracker? watermarkTracker = null,
+            Action<ShrinkResumeCheckpoint>? onCheckpointUpdated = null)
         {
             _checkpointPath = checkpointPath;
             _logicalOriginalVhdxPath = logicalOriginalVhdxPath;
@@ -3284,7 +3542,10 @@ public sealed class ReFsInPlaceShrinker
             _allowedTxFileWriteGuid = allowedTxFileWriteGuid;
             _allowedTxDataWriteGuid = allowedTxDataWriteGuid;
             _allowedMaxSequenceNumber = allowedMaxSequenceNumber;
+            _watermarkTracker = watermarkTracker;
+            _onCheckpointUpdated = onCheckpointUpdated;
             _lastPersistedRequiredWalBytes = resumeCheckpoint?.RequiredUndoJournalLengthBytes ?? 0;
+            _watermarkTracker?.Advance(_lastPersistedRequiredWalBytes);
             CurrentCheckpoint = resumeCheckpoint;
         }
 
@@ -3294,6 +3555,7 @@ public sealed class ReFsInPlaceShrinker
         /// </summary>
         public void PersistRequiredWalWatermark(long requiredWalBytes)
         {
+            _watermarkTracker?.Advance(requiredWalBytes);
             if (requiredWalBytes <= _lastPersistedRequiredWalBytes)
             {
                 return;
@@ -3313,6 +3575,8 @@ public sealed class ReFsInPlaceShrinker
                 ShrinkResumeCheckpoint.SaveAtomic(_checkpointPath, updated);
                 CurrentCheckpoint = updated;
                 _lastPersistedRequiredWalBytes = updated.RequiredUndoJournalLengthBytes;
+                _watermarkTracker?.Advance(_lastPersistedRequiredWalBytes);
+                _onCheckpointUpdated?.Invoke(updated);
                 return;
             }
 
@@ -3460,10 +3724,31 @@ public sealed class ReFsInPlaceShrinker
             CurrentCheckpoint = cp;
             _lastPersistedCompletedContainers = completedCount;
             _lastPersistedRequiredWalBytes = cp.RequiredUndoJournalLengthBytes;
+            _watermarkTracker?.Advance(_lastPersistedRequiredWalBytes);
+            _onCheckpointUpdated?.Invoke(cp);
         }
 
         private void ThrowPaused(int completedCount)
         {
+            // SR-22: Write CRC-32C SDDEND pause seal and update checkpoint watermarks so any whole-frame tail
+            // truncation while paused is deterministically detected (UndoJournal.OpenForAppend cleanly unseals on resume).
+            _journal.SealAndFlush();
+            if (CurrentCheckpoint is { } existing)
+            {
+                var sealedLen = _journal.CurrentValidLengthBytes;
+                var sealedCp = existing with
+                {
+                    UndoJournalValidLengthBytes = sealedLen,
+                    RequiredUndoJournalLengthBytes = Math.Max(existing.RequiredUndoJournalLengthBytes, sealedLen),
+                    UpdatedUtc = DateTimeOffset.UtcNow
+                };
+                ShrinkResumeCheckpoint.SaveAtomic(_checkpointPath, sealedCp);
+                CurrentCheckpoint = sealedCp;
+                _lastPersistedRequiredWalBytes = sealedCp.RequiredUndoJournalLengthBytes;
+                _watermarkTracker?.Advance(_lastPersistedRequiredWalBytes);
+                _onCheckpointUpdated?.Invoke(sealedCp);
+            }
+
             var cp = CurrentCheckpoint ?? throw new InvalidOperationException("Checkpoint not initialized.");
             var token = _pauseToken.IsCancellationRequested ? _pauseToken : _cancellationToken;
             throw new ShrinkPausedException(
@@ -3589,6 +3874,17 @@ public sealed class ReFsInPlaceShrinker
         var cpc = vbr.ClustersPerContainer; // 16,384
         var targetContainers = plan.TargetVolumeTotalContainers;
         var targetClusters = plan.TargetVolumeTotalClusters;
+
+        // SR-11: Re-verify full worst-case BAT/WAL/target space budget strictly under this exclusive handle
+        // BEFORE mutating a single byte on disk (refusing logical drive-root fallback if volume probe fails)!
+        if (device is JournaledVhdxDevice jdevBudget)
+        {
+            VerifyExclusiveDiskSpaceBudgetOrThrow(
+                jdevBudget.UnderlyingVhdx.FilePath,
+                jdevBudget.Journal.JournalPath,
+                jdevBudget.Journal.CurrentJournalSizeBytes,
+                plan);
+        }
 
         checkpointCoordinator?.InitializeOrValidatePlan(computed.Relocations);
 
@@ -4931,7 +5227,7 @@ public sealed class ReFsInPlaceShrinker
                 }
             }
 
-            // Every decoded non-tree file/object extent band MUST be allocated in CT & MediumAlloc!
+            // Every decoded non-tree file/object extent band AND every bit in its per-cluster bitset MUST be allocated in CT & MediumAlloc!
             foreach (var extBand in ownerMap.NonTreeExtentBands)
             {
                 if (extBand >= oldContainers || !oldBands[extBand].Present)
@@ -4945,6 +5241,42 @@ public sealed class ReFsInPlaceShrinker
                     blockers.Add(
                         $"Non-tree extent contradiction (SR-07): decoded file extent references band {extBand}, " +
                         $"but Container Table / MediumAlloc marks it empty/free (f14=0x{st.Flags14:X4}, AllocatedClusters={st.AllocatedClusters}).");
+                }
+            }
+
+            var extClusterMismatchCount = 0;
+            foreach (var (extBand, extBm) in ownerMap.EnumerateNonTreeExtentBandBitsets())
+            {
+                if (extBand >= oldContainers || !oldBands[extBand].Present)
+                {
+                    continue; // Already reported above
+                }
+                ref readonly var st = ref oldBands[extBand];
+                if (st.HasBitmap && st.BitmapBytes is not null)
+                {
+                    var len = Math.Min(extBm.Length, st.BitmapBytes.Length);
+                    for (var bi = 0; bi < len; bi++)
+                    {
+                        var unallocMask = (byte)(extBm[bi] & ~st.BitmapBytes[bi]);
+                        if (unallocMask != 0)
+                        {
+                            var bitInByte = BitOperations.TrailingZeroCount(unallocMask);
+                            var off = (bi << 3) + bitInByte;
+                            var plcn = extBand * cpc + (ulong)off;
+                            blockers.Add(
+                                $"Non-tree extent contradiction (SR-07): decoded file extent occupies physical cluster 0x{plcn:X} (Band {extBand}+{off}), " +
+                                "but MediumAlloc bitmap marks that cluster FREE.");
+                            if (++extClusterMismatchCount >= 8) break;
+                        }
+                    }
+                    if (extClusterMismatchCount >= 8) break;
+                }
+                else if (st.ShortRunKind is MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree or MediumShortRunKind.Unknown or MediumShortRunKind.None)
+                {
+                    blockers.Add(
+                        $"Non-tree extent contradiction (SR-07): decoded file extent occupies clusters in band {extBand}, " +
+                        $"but MediumAlloc short-run marks it FREE/Unknown (Kind={st.ShortRunKind}).");
+                    if (++extClusterMismatchCount >= 8) break;
                 }
             }
         }
@@ -6378,6 +6710,34 @@ public sealed class ReFsInPlaceShrinker
                     {
                         throw new InvalidDataException($"Post-shrink on-disk SmallAlloc bitmap leaves {ownerLabel} cluster 0x{plcn:X} UNALLOCATED (SR-05/SR-07).");
                     }
+                }
+            }
+
+            foreach (var (extBand, extBm) in postOwnerMap.EnumerateNonTreeExtentBandBitsets())
+            {
+                if (extBand >= targetContainers)
+                {
+                    throw new InvalidDataException($"Post-shrink on-disk audit: NonTreeExtent band {extBand} exceeds targetContainers {targetContainers} (SR-07).");
+                }
+                if (onDiskMedBitmaps.TryGetValue(extBand, out var medBm))
+                {
+                    var len = Math.Min(extBm.Length, medBm.Length);
+                    for (var bi = 0; bi < len; bi++)
+                    {
+                        var unallocMask = (byte)(extBm[bi] & ~medBm[bi]);
+                        if (unallocMask != 0)
+                        {
+                            var bitInByte = BitOperations.TrailingZeroCount(unallocMask);
+                            var off = (bi << 3) + bitInByte;
+                            var plcn = extBand * cpc + (ulong)off;
+                            throw new InvalidDataException($"Post-shrink on-disk MediumAlloc bitmap leaves NonTreeExtent cluster 0x{plcn:X} (band {extBand}+{off}) UNALLOCATED (SR-05/SR-07).");
+                        }
+                    }
+                }
+                else if (!onDiskMedShortKind.TryGetValue(extBand, out var kind)
+                    || kind is MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree or MediumShortRunKind.Unknown or MediumShortRunKind.None)
+                {
+                    throw new InvalidDataException($"Post-shrink on-disk MediumAlloc marks NonTreeExtent band {extBand} free/missing (kind={kind}, SR-05/SR-07).");
                 }
             }
         }
