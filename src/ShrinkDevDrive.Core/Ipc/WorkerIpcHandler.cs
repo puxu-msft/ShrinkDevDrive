@@ -698,7 +698,8 @@ public sealed class WorkerIpcHandler
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Detaching", 20, 0, 1, 0, 0, 0, 0, p.VhdxPath,
                     p.ForceDismount ? "Force-flushing, invalidating open handles, and detaching VHDX..." : "Gently flushing and detaching VHDX..."), ct).ConfigureAwait(false);
-                var res = await Task.Run(() => _orchestrator.DetachVhdx(opts, ct), ct).ConfigureAwait(false);
+                var detachProgress = CreateMigrationProgressForwarder(pipe, writeLock, request.RequestId);
+                var res = await Task.Run(() => _orchestrator.DetachVhdx(opts, detachProgress, ct), ct).ConfigureAwait(false);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Completed", 100, 1, 1, 0, 0, 0, 0, p.VhdxPath, "VHDX detached."), ct).ConfigureAwait(false);
                 return (IpcFrameCodec.SerializePayloadToElement(res), WorkerTerminalState.Completed);

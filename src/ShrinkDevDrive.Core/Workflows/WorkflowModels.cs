@@ -161,6 +161,12 @@ public interface IShrinkOrchestrator
 
     DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default);
 
+    DetachWorkflowResult DetachVhdx(
+        DetachWorkflowOptions options,
+        IProgress<MigrationProgress>? progress,
+        CancellationToken cancellationToken = default) =>
+        DetachVhdx(options, cancellationToken);
+
     CompactPlan PlanCompact(CompactWorkflowOptions options, CancellationToken cancellationToken = default);
 
     CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default);

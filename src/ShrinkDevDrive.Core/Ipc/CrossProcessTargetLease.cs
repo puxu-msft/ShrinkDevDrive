@@ -60,16 +60,28 @@ public static class CrossProcessTargetLease
         set => LockDirectoryOverrideLocal.Value = value;
     }
 
-    internal sealed class AcquiredLockEntry(string lockFilePath, FileStream lockStream)
+    /// <summary>
+    /// Optional process-wide default lock directory override used by the test harness so tests
+    /// (including threads spawned with <see cref="ExecutionContext.SuppressFlow"/>) never pollute
+    /// the user's real <c>%LOCALAPPDATA%\ShrinkDevDrive\locks</c> directory.
+    /// </summary>
+    internal static string? ProcessDefaultLockDirectoryOverride { get; set; }
+
+    internal sealed class AcquiredLockEntry(string lockFilePath, FileStream lockStream, string pinnedDirFinalPath)
     {
         public string LockFilePath { get; } = lockFilePath;
         public FileStream LockStream { get; } = lockStream;
+        public string PinnedDirFinalPath { get; } = pinnedDirFinalPath;
     }
 
     private static readonly object ProcessSync = new();
     private static readonly HashSet<string> HeldInCurrentProcess = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> AclVerifiedLockDirs = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, long> LastPruneTickByDir = new(StringComparer.OrdinalIgnoreCase);
     private static readonly AsyncLocal<HashSet<string>?> AmbientExecutionScopeKeys = new();
+
+    internal static readonly TimeSpan DefaultStaleLockMinAge = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan DefaultPruneCooldown = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// Returns true if the current async execution flow is already inside an enclosing authenticated
@@ -124,10 +136,12 @@ public static class CrossProcessTargetLease
     public static string GetDefaultLockDirectory() =>
         !string.IsNullOrWhiteSpace(LockDirectoryOverrideLocal.Value)
             ? Path.GetFullPath(LockDirectoryOverrideLocal.Value)
-            : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ShrinkDevDrive",
-                "locks");
+            : !string.IsNullOrWhiteSpace(ProcessDefaultLockDirectoryOverride)
+                ? Path.GetFullPath(ProcessDefaultLockDirectoryOverride)
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ShrinkDevDrive",
+                    "locks");
 
     private static string ResolveLockDirectory(string? lockDirectoryOverride) =>
         string.IsNullOrWhiteSpace(lockDirectoryOverride)
@@ -790,6 +804,10 @@ public static class CrossProcessTargetLease
             AclVerifiedLockDirs[lockDir] = 1;
         }
 
+        // Low-frequency opportunistic cleanup of orphaned lease-*.lock files older than the grace window.
+        // Never touches .unknown-state.json and tolerates any active lock contention without error.
+        TryPruneStaleLockFilesThrottled(pinnedDirFinalPath);
+
         // R4-02: Fast-path rejection BEFORE touching OS lock files if ANY key has a persistent Unknown-state barrier!
         foreach (var key in orderedKeys)
         {
@@ -852,7 +870,10 @@ public static class CrossProcessTargetLease
 
                         var handle = Kernel32Native.CreateFileW(
                             lockPath,
-                            Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes,
+                            Kernel32Native.GenericRead
+                                | Kernel32Native.GenericWrite
+                                | Kernel32Native.FileReadAttributes
+                                | Kernel32Native.DeleteAccess,
                             dwShareMode: 0, // Exclusive across ALL processes & Windows sessions!
                             saPtr,
                             OpenAlways,
@@ -902,7 +923,7 @@ public static class CrossProcessTargetLease
                         }
 
                         HeldInCurrentProcess.Add(lockPath);
-                        acquired.Add(new AcquiredLockEntry(lockPath, stream));
+                        acquired.Add(new AcquiredLockEntry(lockPath, stream, pinnedDirFinalPath));
                     }
                 }
                 catch
@@ -929,11 +950,193 @@ public static class CrossProcessTargetLease
         }
     }
 
+    /// <summary>
+    /// Opportunistically removes uncontested orphaned <c>lease-*.lock</c> files older than <paramref name="minAge"/>
+    /// from the trusted lock directory. Strictly ignores <c>.unknown-state.json</c> barriers and any lock file
+    /// currently held by this or another process/session (tolerating <c>ERROR_SHARING_VIOLATION</c> without error).
+    /// </summary>
+    public static int PruneStaleLockFiles(
+        string? lockDirectoryOverride = null,
+        TimeSpan? minAge = null,
+        int maxDeleteBudgetMs = 150)
+    {
+        var lockDir = ResolveLockDirectory(lockDirectoryOverride);
+        if (!Directory.Exists(lockDir))
+        {
+            return 0;
+        }
+
+        string pinnedDirFinalPath;
+        using (PipeSecurityHelper.OpenAndVerifyPinnedTrustedDirectory(
+            lockDir,
+            "Cross-process target lease directory",
+            createAndApplyAcl: false,
+            out pinnedDirFinalPath))
+        {
+            return PruneStaleLockFilesInPinnedDirectory(pinnedDirFinalPath, minAge, maxDeleteBudgetMs);
+        }
+    }
+
+    private static void TryPruneStaleLockFilesThrottled(string pinnedDirFinalPath)
+    {
+        try
+        {
+            var nowTick = Environment.TickCount64;
+            var cooldownMs = (long)DefaultPruneCooldown.TotalMilliseconds;
+            var prevTick = LastPruneTickByDir.GetOrAdd(pinnedDirFinalPath, _ => long.MinValue);
+            if (prevTick != long.MinValue && nowTick - prevTick < cooldownMs)
+            {
+                return;
+            }
+
+            if (!LastPruneTickByDir.TryUpdate(pinnedDirFinalPath, nowTick, prevTick))
+            {
+                return;
+            }
+
+            _ = PruneStaleLockFilesInPinnedDirectory(pinnedDirFinalPath, DefaultStaleLockMinAge, maxDeleteBudgetMs: 150);
+        }
+        catch
+        {
+            // Opportunistic lock cleanup must never disrupt lease acquisition.
+        }
+    }
+
+    private static int PruneStaleLockFilesInPinnedDirectory(
+        string pinnedDirFinalPath,
+        TimeSpan? minAge,
+        int maxDeleteBudgetMs)
+    {
+        var effectiveMinAge = minAge ?? DefaultStaleLockMinAge;
+        if (effectiveMinAge < TimeSpan.Zero)
+        {
+            effectiveMinAge = TimeSpan.Zero;
+        }
+
+        var cutoffUtc = DateTime.UtcNow - effectiveMinAge;
+        var sw = Stopwatch.StartNew();
+        var pruned = 0;
+
+        IEnumerable<string> candidates;
+        try
+        {
+            candidates = Directory.EnumerateFiles(pinnedDirFinalPath, "lease-*.lock", SearchOption.TopDirectoryOnly);
+        }
+        catch
+        {
+            return 0;
+        }
+
+        foreach (var filePath in candidates)
+        {
+            if (maxDeleteBudgetMs > 0 && sw.ElapsedMilliseconds >= maxDeleteBudgetMs)
+            {
+                break;
+            }
+
+            var fileName = Path.GetFileName(filePath);
+            if (!fileName.StartsWith("lease-", StringComparison.OrdinalIgnoreCase)
+                || !fileName.EndsWith(".lock", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            lock (ProcessSync)
+            {
+                if (HeldInCurrentProcess.Contains(filePath))
+                {
+                    continue;
+                }
+            }
+
+            if (effectiveMinAge > TimeSpan.Zero)
+            {
+                try
+                {
+                    var lastWriteUtc = File.GetLastWriteTimeUtc(filePath);
+                    var createdUtc = File.GetCreationTimeUtc(filePath);
+                    var newestUtc = lastWriteUtc > createdUtc ? lastWriteUtc : createdUtc;
+                    if (newestUtc > cutoffUtc)
+                    {
+                        continue;
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+            }
+
+            if (TryDeleteUncontestedLockFile(filePath, pinnedDirFinalPath))
+            {
+                pruned++;
+            }
+        }
+
+        return pruned;
+    }
+
+    private static bool TryDeleteUncontestedLockFile(string lockFilePath, string pinnedDirFinalPath)
+    {
+        try
+        {
+            // Re-open exclusively with dwShareMode=0 + DELETE so we NEVER delete a lock file actively held
+            // or newly claimed by another process/session (sharing violation safely skips deletion).
+            using var handle = Kernel32Native.CreateFileW(
+                lockFilePath,
+                Kernel32Native.DeleteAccess | Kernel32Native.FileReadAttributes,
+                dwShareMode: 0,
+                nint.Zero,
+                Kernel32Native.OpenExisting,
+                Kernel32Native.FileAttributeNormal | Kernel32Native.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                return false;
+            }
+
+            PipeSecurityHelper.VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedDirFinalPath, lockFilePath);
+
+            var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
+            return Kernel32Native.SetFileInformationByHandle(
+                handle,
+                Kernel32Native.FileDispositionInfoClass,
+                ref disp,
+                (uint)Marshal.SizeOf<Kernel32Native.FileDispositionInfoNative>());
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void ReleaseEntriesUnderLock(List<AcquiredLockEntry> entries)
     {
         for (var i = entries.Count - 1; i >= 0; i--)
         {
             var entry = entries[i];
+            var markedForDeleteOnHandle = false;
+            try
+            {
+                // Mark delete-on-close on the SAME exclusive (dwShareMode=0) handle BEFORE closing it,
+                // guaranteeing atomic unlink with zero TOCTOU against contending processes!
+                var safeHandle = entry.LockStream.SafeFileHandle;
+                if (!safeHandle.IsInvalid && !safeHandle.IsClosed)
+                {
+                    var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
+                    markedForDeleteOnHandle = Kernel32Native.SetFileInformationByHandle(
+                        safeHandle,
+                        Kernel32Native.FileDispositionInfoClass,
+                        ref disp,
+                        (uint)Marshal.SizeOf<Kernel32Native.FileDispositionInfoNative>());
+                }
+            }
+            catch
+            {
+                // Best effort; fall back to post-close uncontested delete below.
+            }
+
             try
             {
                 entry.LockStream.Dispose();
@@ -945,6 +1148,11 @@ public static class CrossProcessTargetLease
             finally
             {
                 HeldInCurrentProcess.Remove(entry.LockFilePath);
+            }
+
+            if (!markedForDeleteOnHandle)
+            {
+                _ = TryDeleteUncontestedLockFile(entry.LockFilePath, entry.PinnedDirFinalPath);
             }
         }
     }

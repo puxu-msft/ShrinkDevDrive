@@ -417,12 +417,13 @@ public sealed class CliApplication
                 return ExecuteWithTargetLease(json, CrossProcessTargetLease.ExpandLeaseKeys(vhdxPath), () =>
                 {
                     _hardenElevatedPrivileges();
+                    var detachProgress = _formatter.CreateMigrationProgressReporter(json);
                     var result = _orchestrator.DetachVhdx(new DetachWorkflowOptions(
                         VhdxPath: vhdxPath,
                         ForceDismount: force,
                         TerminateUserProcesses: frozenKillTargets.Count > 0,
                         ProcessTargetsToTerminate: frozenKillTargets,
-                        BoundVolumeGuidPaths: boundVolumeGuids), ct);
+                        BoundVolumeGuidPaths: boundVolumeGuids), detachProgress, ct);
                     _formatter.WriteDetachResult(result, json);
                     return ExitCodes.Success;
                 });

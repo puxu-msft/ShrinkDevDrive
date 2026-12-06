@@ -101,6 +101,22 @@ public interface IVolumeService
         new(volumeGuidPath, OnlineSucceeded: true);
 
     /// <summary>
+    /// Best-effort takes the physical disk offline via IOCTL_DISK_SET_DISK_ATTRIBUTES (non-persistent
+    /// DISK_ATTRIBUTE_OFFLINE) to encourage Windows PnP/VDS to release the virtual disk device tree faster
+    /// before DetachVirtualDisk. Never throws; failure does not block the main workflow.
+    /// </summary>
+    (bool Succeeded, int? Win32ErrorCode, string? Diagnostic) TrySetDiskOffline(uint diskNumber) =>
+        (false, null, null);
+
+    /// <summary>
+    /// Best-effort brings a physical disk back online via IOCTL_DISK_SET_DISK_ATTRIBUTES (clearing
+    /// DISK_ATTRIBUTE_OFFLINE), used for failure compensation when DetachVirtualDisk fails after
+    /// TrySetDiskOffline succeeded. Never throws.
+    /// </summary>
+    (bool Succeeded, int? Win32ErrorCode, string? Diagnostic) TrySetDiskOnline(uint diskNumber) =>
+        (false, null, null);
+
+    /// <summary>
     /// Ensures any volumes residing on <paramref name="diskNumber"/> that were previously taken offline
     /// via IOCTL_VOLUME_OFFLINE are brought back online via IOCTL_VOLUME_ONLINE after re-attaching a VHDX,
     /// returning explicit per-volume outcomes (SR-14).

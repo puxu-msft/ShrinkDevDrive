@@ -14,6 +14,24 @@ public sealed partial class VolumeService : IVolumeService
 {
     private const string AutoAttachRegistryPath = @"SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks";
     private const int ErrorNoMoreFiles = 18;
+    internal const uint IoctlDiskSetDiskAttributes = 0x0007C0F4;
+    internal const ulong DiskAttributeOffline = 0x0000000000000001UL;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SetDiskAttributesNative
+    {
+        public uint Version;
+        public byte Persist;
+        public byte Reserved1A;
+        public byte Reserved1B;
+        public byte Reserved1C;
+        public ulong Attributes;
+        public ulong AttributesMask;
+        public uint Reserved2A;
+        public uint Reserved2B;
+        public uint Reserved2C;
+        public uint Reserved2D;
+    }
 
     internal readonly record struct VolumeExtentQueryOutcome(
         bool Succeeded,
@@ -920,6 +938,77 @@ public sealed partial class VolumeService : IVolumeService
 
     public VolumeOnlineOutcome SetVolumeOnline(string volumeGuidPath) =>
         SetVolumeOnlineVerified(volumeGuidPath, expectedDiskNumber: null);
+
+    public (bool Succeeded, int? Win32ErrorCode, string? Diagnostic) TrySetDiskOffline(uint diskNumber) =>
+        TrySetDiskOfflineAttribute(diskNumber, offline: true);
+
+    public (bool Succeeded, int? Win32ErrorCode, string? Diagnostic) TrySetDiskOnline(uint diskNumber) =>
+        TrySetDiskOfflineAttribute(diskNumber, offline: false);
+
+    private static (bool Succeeded, int? Win32ErrorCode, string? Diagnostic) TrySetDiskOfflineAttribute(
+        uint diskNumber,
+        bool offline)
+    {
+        var physicalPath = $@"\\.\PhysicalDrive{diskNumber}";
+        try
+        {
+            using var handle = Kernel32Native.CreateFileW(
+                physicalPath,
+                Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+                Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+                nint.Zero,
+                Kernel32Native.OpenExisting,
+                0,
+                nint.Zero);
+
+            if (handle.IsInvalid)
+            {
+                var openErr = Marshal.GetLastWin32Error();
+                return (false, openErr,
+                    $"CreateFileW failed on '{physicalPath}' for IOCTL_DISK_SET_DISK_ATTRIBUTES(offline={offline}) (Win32 error {openErr}).");
+            }
+
+            var attrsSize = Marshal.SizeOf<SetDiskAttributesNative>();
+            var attrs = new SetDiskAttributesNative
+            {
+                Version = (uint)attrsSize,
+                Persist = 0, // Non-persistent so re-attach does not inherit an offline disk attribute.
+                Attributes = offline ? DiskAttributeOffline : 0UL,
+                AttributesMask = DiskAttributeOffline
+            };
+
+            var buffer = Marshal.AllocHGlobal(attrsSize);
+            try
+            {
+                Marshal.StructureToPtr(attrs, buffer, false);
+                if (!Kernel32Native.DeviceIoControl(
+                        handle,
+                        IoctlDiskSetDiskAttributes,
+                        buffer,
+                        (uint)attrsSize,
+                        nint.Zero,
+                        0,
+                        out _,
+                        nint.Zero))
+                {
+                    var ioctlErr = Marshal.GetLastWin32Error();
+                    return (false, ioctlErr,
+                        $"IOCTL_DISK_SET_DISK_ATTRIBUTES(offline={offline}) failed on '{physicalPath}' (Win32 error {ioctlErr}).");
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+
+            return (true, null, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, null,
+                $"IOCTL_DISK_SET_DISK_ATTRIBUTES(offline={offline}) threw on '{physicalPath}': {ex.Message}");
+        }
+    }
 
     private VolumeOnlineOutcome SetVolumeOnlineVerified(string volumeGuidPath, uint? expectedDiskNumber)
     {

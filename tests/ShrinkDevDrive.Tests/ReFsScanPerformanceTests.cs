@@ -437,7 +437,7 @@ public sealed class ReFsScanPerformanceTests : IDisposable
     // -----------------------------------------------------------------------
     // Synthetic valid GPT + ReFS 3.14 4K dynamic VHDX builder (30 containers = 2 GiB)
     // -----------------------------------------------------------------------
-    private static (ulong PartOffset, List<ulong> Ct7LeafOffsets, List<ulong> Ct8LeafOffsets) CreateSyntheticReFs314Vhdx(
+    internal static (ulong PartOffset, List<ulong> Ct7LeafOffsets, List<ulong> Ct8LeafOffsets) CreateSyntheticReFs314Vhdx(
         string vhdxPath,
         ulong totalContainers)
     {

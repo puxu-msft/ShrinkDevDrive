@@ -16,6 +16,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 {
     private const ulong GptOverheadReserveBytes = 64UL * 1024 * 1024;
     private const ulong RebuildMetadataOverheadBytes = 256UL * 1024 * 1024;
+    public const int PlanSummaryMaxUninspectableProcesses = 15;
+    private const int PlanSummaryMaxOccupiedPathsPerProcess = 3;
+    private const int PlanSummaryMaxCommandLineLength = 160;
 
     private readonly IVirtualDiskService _vhdx;
     private readonly IVolumeService _volume;
@@ -27,6 +30,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
     private readonly Func<string, ulong> _freeSpaceProvider;
     private readonly Func<bool> _isAdministratorProvider;
     private readonly Func<(string? OwnerSid, int? SessionId)>? _requestorIdentityProvider;
+
+    internal TimeSpan DetachHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(2);
+    internal IReadOnlyList<int> AttachSharingViolationRetryDelaysMs { get; set; } = [200, 400, 800];
 
     public ShrinkOrchestrator(
         IVirtualDiskService? vhdx = null,
@@ -168,6 +174,23 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             out var parsedGpt,
             out preparedOfflineAudit,
             out combinedPlanException);
+
+        // Whenever the VHDX is currently attached/mounted online, the volume is NOT cleanly dismounted
+        // and any read-only probe/plan is live-mounted snapshot sampling — even when HasPendingVhdxLog == false
+        // (e.g., freshly mounted with zero new writes yet).
+        if (wasAlreadyAttached)
+        {
+            if (reFsProbe is not null && reFsProbe.IsCleanlyDismounted)
+            {
+                reFsProbe = reFsProbe with { IsCleanlyDismounted = false };
+            }
+
+            if (inPlacePlan is not null && !inPlacePlan.IsLiveMountedSampling)
+            {
+                inPlacePlan = inPlacePlan with { IsLiveMountedSampling = true };
+            }
+        }
+
         combinedInPlacePlan = inPlacePlan;
 
         if (needOfflineGptLayoutFallback && layout is null && !string.IsNullOrEmpty(physicalPath))
@@ -442,7 +465,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             requireExplicitCallerIdentity: true);
     }
 
-    public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default)
+    public DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default) =>
+        DetachVhdx(options, progress: null, cancellationToken);
+
+    public DetachWorkflowResult DetachVhdx(
+        DetachWorkflowOptions options,
+        IProgress<MigrationProgress>? progress,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
         PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
@@ -646,7 +675,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             safetyContext: safetyContext,
             notes: notes,
             cancellationToken: cancellationToken,
-            verifiedDisk: verifiedDisk);
+            verifiedDisk: verifiedDisk,
+            progress: progress);
 
         var dismountedVolumes = volumes.Select(v => v.PrimaryDriveLetter ?? v.VolumeGuidPath).ToList();
         notes.Add(options.ForceDismount
@@ -908,13 +938,117 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 .ToList(),
             Reasons: mergedReasons,
             UninspectableProcessCount: Math.Max(maxUninspectableCount, uninspectableByPid.Count),
-            UninspectableProcesses: uninspectableByPid.Values.OrderByDescending(u => u.FileHandleCount).ToList(),
+            UninspectableProcesses: uninspectableByPid.Values
+                .OrderByDescending(u => VolumeLockInspector.IsKnownLockSuspect(u.ProcessName, u.ServiceNames))
+                .ThenByDescending(u => u.FileHandleCount)
+                .ThenBy(u => u.ProcessId)
+                .ToList(),
             RequiresElevationForFullHandleScan: requiresElevScan,
             AnyVolumeInUse: anyInUse,
             CanForceDismount: canForceDismount,
             ForceDismountSafetyBlockers: safetyBlockers,
             AnyScanIncomplete: incompleteReasons.Count > 0,
             ScanIncompleteReasons: incompleteReasons);
+    }
+
+    /// <summary>
+    /// Trims and deduplicates a <see cref="VhdxLockInspectionReport"/> attached to a <see cref="ShrinkPlan"/>
+    /// or <see cref="CompactPlan"/> dry-run summary:
+    /// 1) Caps top-level <c>UninspectableProcesses</c> to the most representative <see cref="PlanSummaryMaxUninspectableProcesses"/> entries
+    ///    while preserving exact <c>UninspectableProcessCount</c>;
+    /// 2) Strips duplicated per-volume <c>UninspectableProcesses</c>, <c>Reasons</c>, and redundant per-volume
+    ///    <c>OccupyingProcesses</c> details already aggregated at the report root (keeping minimal PID bindings only when multi-volume);
+    /// 3) Caps per-process <c>OccupiedPaths</c> preview length (full details remain available via dedicated <c>locks</c> inspection).
+    /// </summary>
+    internal static VhdxLockInspectionReport TrimLockReportForPlanSummary(VhdxLockInspectionReport report)
+    {
+        var trimmedTopOccupying = report.OccupyingProcesses
+            .Select(p =>
+            {
+                var trimmedPaths = p.OccupiedPaths is { Count: > PlanSummaryMaxOccupiedPathsPerProcess }
+                    ? p.OccupiedPaths.Take(PlanSummaryMaxOccupiedPathsPerProcess).ToList()
+                    : p.OccupiedPaths;
+                var trimmedCmdLine = !string.IsNullOrEmpty(p.CommandLine) && p.CommandLine.Length > PlanSummaryMaxCommandLineLength
+                    ? p.CommandLine[..(PlanSummaryMaxCommandLineLength - 3)] + "..."
+                    : p.CommandLine;
+                return p with
+                {
+                    OccupiedPaths = trimmedPaths,
+                    CommandLine = trimmedCmdLine,
+                    OwnerSid = null
+                };
+            })
+            .ToList();
+
+        var trimmedUninspectable = report.UninspectableProcesses.Count > PlanSummaryMaxUninspectableProcesses
+            ? report.UninspectableProcesses.Take(PlanSummaryMaxUninspectableProcesses).ToList()
+            : report.UninspectableProcesses;
+
+        var isMultiVolume = report.Volumes.Count > 1;
+        var trimmedVolumes = report.Volumes
+            .Select(v => v with
+            {
+                OccupyingProcesses = isMultiVolume
+                    ? v.OccupyingProcesses
+                        .Select(p => new OccupyingProcessInfo(
+                            ProcessId: p.ProcessId,
+                            ProcessName: p.ProcessName,
+                            DisplayName: null,
+                            ExecutablePath: null,
+                            DetectionSource: p.DetectionSource,
+                            IsSystemOrCritical: p.IsSystemOrCritical,
+                            HandleCount: p.HandleCount,
+                            TotalMatchedHandles: p.TotalMatchedHandles))
+                        .ToList()
+                    : Array.Empty<OccupyingProcessInfo>(),
+                DiagnosticMessage = null,
+                Reasons = null,
+                UninspectableProcesses = null,
+                ForceDismountSafetyBlockers = null,
+                ScanIncompleteReason = null
+            })
+            .ToList();
+
+        return report with
+        {
+            Volumes = trimmedVolumes,
+            OccupyingProcesses = trimmedTopOccupying,
+            UninspectableProcesses = trimmedUninspectable
+        };
+    }
+
+    /// <summary>
+    /// Builds compact top-level plan occupying-process entries when <c>LockReport</c> already carries
+    /// the complete occupying-process details, avoiding duplicate verbose paths, command lines, and handle arrays in JSON.
+    /// </summary>
+    private static IReadOnlyList<OccupyingProcessInfo> BuildCompactPlanOccupyingSummary(
+        IReadOnlyList<OccupyingProcessInfo> rawOccupying,
+        VhdxLockInspectionReport? lockReport)
+    {
+        var distinct = rawOccupying.DistinctBy(p => p.ProcessId).ToList();
+        if (lockReport is null || distinct.Count == 0)
+        {
+            return distinct;
+        }
+
+        return distinct
+            .Select(p => new OccupyingProcessInfo(
+                ProcessId: p.ProcessId,
+                ProcessName: p.ProcessName,
+                DisplayName: null,
+                ExecutablePath: null,
+                DetectionSource: p.DetectionSource,
+                CommandLine: null,
+                SessionId: null,
+                IsSystemOrCritical: p.IsSystemOrCritical,
+                HandleCount: p.HandleCount,
+                OccupiedPaths: null,
+                TotalMatchedHandles: p.TotalMatchedHandles,
+                HandleKinds: null,
+                ServiceNames: null,
+                CreationTimeFileTime: null,
+                OwnerSid: null))
+            .ToList();
     }
 
     private static ForceDismountSafetyContext BuildForceDismountSafetyContext(string? stagingDirectory, uint? expectedDiskNumber)
@@ -937,7 +1071,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         ForceDismountSafetyContext safetyContext,
         List<string> notes,
         CancellationToken cancellationToken,
-        IVerifiedVirtualDiskHandle? verifiedDisk = null)
+        IVerifiedVirtualDiskHandle? verifiedDisk = null,
+        IProgress<MigrationProgress>? progress = null)
     {
         // SR-17: Hold a pinned verified virtual disk handle across all volume dismounts through DetachVirtualDisk
         // so the virtual disk object being detached is guaranteed identical to the verified attached disk!
@@ -958,10 +1093,23 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             effectiveExpectedDisk = pinnedDiskNum;
         }
 
+        var fileName = Path.GetFileName(fullPath);
         var states = new List<VolumeDismountState>(volumes.Count);
         var offlined = new List<VolumeDismountState>();
+        uint? diskOfflinedNumber = null;
         try
         {
+            if (volumes.Count > 0)
+            {
+                ReportStageProgress(
+                    progress,
+                    MigrationPhase.PreCheck,
+                    1,
+                    forceDismount
+                        ? $"Flushing, dismounting, and taking {volumes.Count} volume(s) offline on '{fileName}'..."
+                        : $"Flushing and cleanly dismounting {volumes.Count} volume(s) on '{fileName}'...");
+            }
+
             foreach (var vol in volumes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -983,15 +1131,38 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 }
             }
 
+            // When force-dismounting and every volume has completed Flush + FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE,
+            // best-effort take the virtual physical disk itself offline via IOCTL_DISK_SET_DISK_ATTRIBUTES (non-persistent)
+            // to prompt Windows PnP/VDS to release the device stack faster before DetachVirtualDisk.
+            if (forceDismount && effectiveExpectedDisk.HasValue && volumes.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (diskOffOk, diskOffErr, diskOffDiag) = _volume.TrySetDiskOffline(effectiveExpectedDisk.Value);
+                if (diskOffOk)
+                {
+                    diskOfflinedNumber = effectiveExpectedDisk.Value;
+                    notes.Add($"Set PhysicalDrive{diskOfflinedNumber.Value} offline (IOCTL_DISK_SET_DISK_ATTRIBUTES) prior to DetachVirtualDisk.");
+                }
+                else if (diskOffErr.HasValue || !string.IsNullOrWhiteSpace(diskOffDiag))
+                {
+                    notes.Add($"Optional PhysicalDrive{effectiveExpectedDisk.Value} offline before detach skipped: {diskOffDiag ?? $"Win32 error {diskOffErr}"}");
+                }
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
-            if (activeVerifiedDisk is not null)
+            var detachSw = Stopwatch.StartNew();
+            RunWithDetachHeartbeat(progress, fileName, () =>
             {
-                activeVerifiedDisk.Detach();
-            }
-            else
-            {
-                _vhdx.Detach(fullPath);
-            }
+                if (activeVerifiedDisk is not null)
+                {
+                    activeVerifiedDisk.Detach();
+                }
+                else
+                {
+                    _vhdx.Detach(fullPath);
+                }
+            });
+            detachSw.Stop();
 
             var detachedConfirmed = false;
             VirtualDiskAttachStatus lastStatus = new(VirtualDiskAttachQueryState.QueryFailed, null);
@@ -1019,13 +1190,30 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     $"DetachVirtualDisk returned without error for '{fullPath}', but the virtual disk still reports attached at '{lastStatus.PhysicalPath}'.");
             }
 
+            ReportStageProgress(
+                progress,
+                MigrationPhase.PreCheck,
+                2,
+                $"Detached virtual disk '{fileName}' ({detachSw.Elapsed.TotalSeconds:F1}s).");
+
             return states;
         }
         catch (Exception primaryEx)
         {
-            if (offlined.Count > 0)
+            if (diskOfflinedNumber.HasValue || offlined.Count > 0)
             {
-                var compReport = CompensateOfflinedVolumes(offlined, notes);
+                var compSegments = new List<string>();
+                if (diskOfflinedNumber.HasValue)
+                {
+                    var diskComp = CompensateOfflinedDisk(diskOfflinedNumber.Value, notes);
+                    compSegments.Add(diskComp);
+                }
+                if (offlined.Count > 0)
+                {
+                    compSegments.Add(CompensateOfflinedVolumes(offlined, notes));
+                }
+
+                var compReport = string.Join("; ", compSegments);
                 if (primaryEx is OperationCanceledException)
                 {
                     throw new OperationCanceledException(
@@ -1038,6 +1226,157 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     primaryEx);
             }
             throw;
+        }
+    }
+
+    private string CompensateOfflinedDisk(uint diskNumber, List<string> notes)
+    {
+        try
+        {
+            var (onlineOk, onlineErr, onlineDiag) = _volume.TrySetDiskOnline(diskNumber);
+            var msg = onlineOk
+                ? $@"\\.\PhysicalDrive{diskNumber}: DISK ONLINE restored"
+                : $@"\\.\PhysicalDrive{diskNumber}: DISK ONLINE FAILED ({onlineDiag ?? (onlineErr.HasValue ? $"Win32 error {onlineErr.Value}" : "unknown error")})";
+            notes.Add($"Compensation for previously offlined disk -> {msg}");
+            return msg;
+        }
+        catch (Exception ex)
+        {
+            var msg = $@"\\.\PhysicalDrive{diskNumber}: DISK ONLINE EXCEPTION ({ex.Message})";
+            notes.Add($"Compensation for previously offlined disk -> {msg}");
+            return msg;
+        }
+    }
+
+    private void RunWithDetachHeartbeat(
+        IProgress<MigrationProgress>? progress,
+        string fileName,
+        Action detachAction)
+    {
+        if (progress is null)
+        {
+            detachAction();
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        ReportStageProgress(
+            progress,
+            MigrationPhase.PreCheck,
+            1.5,
+            $"Detaching virtual disk '{fileName}' (waiting for Windows kernel/PnP flush)...");
+
+        var interval = DetachHeartbeatInterval;
+        if (interval <= TimeSpan.Zero)
+        {
+            interval = TimeSpan.FromSeconds(2);
+        }
+
+        var gate = new object();
+        var finished = false;
+        using var timer = new Timer(_ =>
+        {
+            lock (gate)
+            {
+                if (finished)
+                {
+                    return;
+                }
+
+                var elapsedSeconds = Math.Max(1, (int)Math.Round(sw.Elapsed.TotalSeconds));
+                try
+                {
+                    ReportStageProgress(
+                        progress,
+                        MigrationPhase.PreCheck,
+                        1.5,
+                        $"Detaching virtual disk '{fileName}' (waiting for Windows kernel/PnP flush: {elapsedSeconds}s elapsed)...");
+                }
+                catch
+                {
+                    // Never allow progress observer exceptions to crash the timer callback.
+                }
+            }
+        }, null, interval, interval);
+
+        try
+        {
+            detachAction();
+        }
+        finally
+        {
+            lock (gate)
+            {
+                finished = true;
+            }
+            timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private static void ReportStageProgress(
+        IProgress<MigrationProgress>? progress,
+        MigrationPhase phase,
+        double percentOverride,
+        string message)
+    {
+        progress?.Report(new MigrationProgress(
+            Phase: phase,
+            DirectoriesProcessed: 0,
+            TotalDirectories: 0,
+            FilesProcessed: 0,
+            TotalFiles: 0,
+            HardLinksCreated: 0,
+            ReparsePointsCreated: 0,
+            BytesCopied: 0,
+            TotalBytes: 0,
+            CurrentRelativePath: message,
+            ExplicitPercentOverride: percentOverride));
+    }
+
+    internal static bool IsTransientSharingViolation(Exception ex)
+    {
+        const int errorSharingViolation = 32;
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is System.ComponentModel.Win32Exception wex && wex.NativeErrorCode == errorSharingViolation)
+            {
+                return true;
+            }
+            if (cur is IOException ioEx && (ioEx.HResult & 0xFFFF) == errorSharingViolation)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal string AttachWithSharingViolationRetry(
+        string vhdxPath,
+        VirtualDiskAttachOptions options,
+        List<string>? notes = null,
+        CancellationToken cancellationToken = default)
+    {
+        var delays = AttachSharingViolationRetryDelaysMs;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                var physicalPath = _vhdx.Attach(vhdxPath, options);
+                if (attempt > 0)
+                {
+                    notes?.Add($"AttachVirtualDisk succeeded on attempt {attempt + 1} after {attempt} transient ERROR_SHARING_VIOLATION (32) retry(ies).");
+                }
+                return physicalPath;
+            }
+            catch (Exception ex) when (attempt < delays.Count && IsTransientSharingViolation(ex))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var delayMs = Math.Max(0, delays[attempt]);
+                if (delayMs > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
         }
     }
 
@@ -1190,18 +1529,20 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             steps.Add("Re-attach VHDX and preserve mount state.");
         }
 
+        var trimmedCompactLockReport = lockReport is not null ? TrimLockReportForPlanSummary(lockReport) : null;
+
         return new CompactPlan(
             VhdxPath: fullPath,
             Inspection: inspection,
             ReTrimPlanned: options.ReTrimBeforeCompact,
             ZeroScanPlanned: options.ZeroScan,
             RequiresElevation: requiresElevation,
-            OccupyingProcesses: occupying.DistinctBy(p => p.ProcessId).ToList(),
+            OccupyingProcesses: BuildCompactPlanOccupyingSummary(occupying, trimmedCompactLockReport),
             Blockers: blockers,
             Warnings: warnings,
             Steps: steps,
             ForceDismountEnabled: options.ForceDismount,
-            LockReport: lockReport);
+            LockReport: trimmedCompactLockReport);
     }
 
     public CompactWorkflowResult Compact(CompactWorkflowOptions options, CancellationToken cancellationToken = default)
@@ -1325,11 +1666,15 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         {
             try
             {
-                var reattachedPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
-                    ReadOnly: false,
-                    NoDriveLetter: false,
-                    PermanentLifetime: true,
-                    AtBoot: _volume.FindAutoAttachEntry(fullPath) is not null));
+                var reattachedPhys = AttachWithSharingViolationRetry(
+                    fullPath,
+                    new VirtualDiskAttachOptions(
+                        ReadOnly: false,
+                        NoDriveLetter: false,
+                        PermanentLifetime: true,
+                        AtBoot: _volume.FindAutoAttachEntry(fullPath) is not null),
+                    notes,
+                    cancellationToken);
                 if (options.ForceDismount)
                 {
                     Thread.Sleep(400);
@@ -1601,6 +1946,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                             reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
                     }
 
+                    var isLiveMountedSampling = inspection.WasAlreadyAttached || inPlacePlan.IsLiveMountedSampling;
+
                     inPlaceSummary = new InPlaceShrinkPlanSummary(
                         OldTotalContainers: inPlacePlan.OldVolumeTotalContainers,
                         TargetTotalContainers: inPlacePlan.TargetVolumeTotalContainers,
@@ -1615,7 +1962,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         EstimatedUndoJournalBytes: inPlacePlan.EstimatedUndoJournalBytes,
                         Checkpoint0Relocated: inPlacePlan.Checkpoint0Relocated,
                         Checkpoint1Relocated: inPlacePlan.Checkpoint1Relocated,
-                        IsLiveMountedSampling: inPlacePlan.IsLiveMountedSampling,
+                        IsLiveMountedSampling: isLiveMountedSampling,
                         UnmappedLowRegionVhdxBlocks: inPlacePlan.UnmappedLowRegionVhdxBlocks,
                         EstimatedLowRegionHostBytesReclaimed: inPlacePlan.EstimatedLowRegionHostBytesReclaimed,
                         EstimatedHighRegionHostBytesReclaimed: inPlacePlan.EstimatedHighRegionHostBytesReclaimed,
@@ -1623,7 +1970,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         EstimatedStage2HostMoveBytes: inPlacePlan.EstimatedStage2HostMoveBytes,
                         EstimatedRequiredTargetHostBytes: inPlacePlan.EstimatedRequiredTargetHostBytes);
 
-                    if (inPlacePlan.IsLiveMountedSampling)
+                    if (isLiveMountedSampling && !warnings.Any(w => w.Code == "LIVE_MOUNTED_SNAPSHOT_SAMPLING"))
                     {
                         warnings.Add(new PlanWarning(
                             "LIVE_MOUNTED_SNAPSHOT_SAMPLING",
@@ -1960,6 +2307,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
         }
 
+        var trimmedShrinkLockReport = lockReport is not null ? TrimLockReportForPlanSummary(lockReport) : null;
+
         return new ShrinkPlan(
             VhdxPath: fullPath,
             Inspection: inspection,
@@ -1978,13 +2327,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             StagingDirectory: stagingDir,
             BackupDirectory: backupDir,
             HostStorageCheck: hostStorageCheck,
-            OccupyingProcesses: occupying.DistinctBy(p => p.ProcessId).ToList(),
+            OccupyingProcesses: BuildCompactPlanOccupyingSummary(occupying, trimmedShrinkLockReport),
             Blockers: blockers,
             Warnings: warnings,
             Steps: steps,
             InPlaceSummary: inPlaceSummary,
             ForceDismountEnabled: options.ForceDismount,
-            LockReport: lockReport);
+            LockReport: trimmedShrinkLockReport);
     }
 
     public ShrinkWorkflowResult Shrink(
@@ -2199,13 +2548,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 if (options.ForceDismount)
                 {
                     EnsureForceDismountSafe(inspection.Volumes, stagingDir);
-                    DismountAndDetachWithCompensation(fullPath, inspection.Volumes, forceDismount: true, safetyCtx, notes, cancellationToken);
+                    DismountAndDetachWithCompensation(fullPath, inspection.Volumes, forceDismount: true, safetyCtx, notes, cancellationToken, progress: progress);
                     notes.Add("Force-flushed, invalidated open handles (FSCTL_DISMOUNT_VOLUME + verified IOCTL_VOLUME_OFFLINE), and dismounted live ReFS 3.14 volume prior to offline in-place shrink.");
                 }
                 else
                 {
                     EnsureVolumesNotInUse(inspection.Volumes);
-                    DismountAndDetachWithCompensation(fullPath, inspection.Volumes, forceDismount: false, safetyCtx, notes, cancellationToken);
+                    DismountAndDetachWithCompensation(fullPath, inspection.Volumes, forceDismount: false, safetyCtx, notes, cancellationToken, progress: progress);
                     notes.Add("Flushed and cleanly dismounted live ReFS 3.14 volume prior to offline in-place shrink.");
                 }
 
@@ -2213,45 +2562,32 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 Thread.Sleep(500);
             }
 
-            // Now that the VHDX is guaranteed cleanly detached (zero unflushed vhdmp log), run pre-flight plan & Undo Journal space check.
-            // R3-03: Never pass a cross-handle shared read-only preparedAudit into ShrinkVhdx; ShrinkVhdx ALWAYS executes its
-            // authoritative strict 13-tree audit inside its continuously held exclusive FileShare.None handle.
-            ReFsInPlaceShrinkPlan prePlan;
-            if (!inspection.WasAlreadyAttached
-                && preCapturedDetachedPlan is { CanProceed: true })
+            // R3-03 & Post-Prod Opt #1: ShrinkVhdx ALWAYS executes its authoritative strict 13-tree audit and
+            // VerifyExclusiveDiskSpaceBudgetOrThrow inside its continuously held exclusive FileShare.None handle.
+            // Reuse an already-captured offline plan for fast pre-flight checks when detached, and NEVER open
+            // a redundant extra VhdxRawDisk.OpenReadOnly + full 13-tree PlanOnDevice pass right after Detach!
+            if (!inspection.WasAlreadyAttached && preCapturedDetachedPlan is not null)
             {
-                prePlan = preCapturedDetachedPlan;
-            }
-            else
-            {
-                using var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath);
-                prePlan = _reFsInPlaceShrinker.PlanOnDevice(
-                    roVhdx,
-                    options.TargetVirtualSizeBytes,
-                    reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
-                    allowLiveMountedSampling: false,
-                    reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
-            }
+                if (!preCapturedDetachedPlan.CanProceed)
+                {
+                    throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", preCapturedDetachedPlan.Blockers)}");
+                }
 
-            if (!prePlan.CanProceed)
-            {
-                throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
-            }
-
-            var isCrossVol = !FileIdentityHelper.AreSameVolumeByHandle(targetDir, stagingDir);
-            var targetFree = _freeSpaceProvider(targetDir);
-            var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
-            var requiredTarget = prePlan.EstimatedRequiredTargetHostBytes;
-            var requiredWal = prePlan.EstimatedUndoJournalBytes;
-            var enoughSpace = isCrossVol
-                ? (stagingFree >= requiredWal && targetFree >= requiredTarget)
-                : (targetFree >= checked(requiredWal + requiredTarget));
-            if (!enoughSpace)
-            {
-                throw new IOException(
-                    isCrossVol
-                        ? $"Insufficient free space: staging '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredWal)} WAL), target '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTarget)} low blocks)."
-                        : $"Insufficient free space on '{stagingDir}' for Undo Journal + low blocks: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredWal + requiredTarget))} required.");
+                var isCrossVol = !FileIdentityHelper.AreSameVolumeByHandle(targetDir, stagingDir);
+                var targetFree = _freeSpaceProvider(targetDir);
+                var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
+                var requiredTarget = preCapturedDetachedPlan.EstimatedRequiredTargetHostBytes;
+                var requiredWal = preCapturedDetachedPlan.EstimatedUndoJournalBytes;
+                var enoughSpace = isCrossVol
+                    ? (stagingFree >= requiredWal && targetFree >= requiredTarget)
+                    : (targetFree >= checked(requiredWal + requiredTarget));
+                if (!enoughSpace)
+                {
+                    throw new IOException(
+                        isCrossVol
+                            ? $"Insufficient free space: staging '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredWal)} WAL), target '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTarget)} low blocks)."
+                            : $"Insufficient free space on '{stagingDir}' for Undo Journal + low blocks: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredWal + requiredTarget))} required.");
+                }
             }
 
             var inPlaceProgress = CreateInPlaceProgressAdapter(progress);
@@ -2293,9 +2629,10 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
             notes.AddRange(shrinkRes.Notes);
 
+            VirtualDiskInfo? finalizedDiskInfo = null;
             if (inspection.WasAlreadyAttached)
             {
-                FinalizePostInPlaceMountAndAutoAttach(
+                finalizedDiskInfo = FinalizePostInPlaceMountAndAutoAttach(
                     fullPath: fullPath,
                     originalMountPaths: originalMountPaths,
                     restoreDriveLetter: options.RestoreDriveLetter,
@@ -2303,18 +2640,27 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     isDevDrive: isDevDrive,
                     wasTrustedDevDrive: wasTrustedDevDrive,
                     notes: notes,
-                    expectedVolumeGuids: expectedVolumeGuids);
+                    expectedVolumeGuids: expectedVolumeGuids,
+                    progress: progress,
+                    cancellationToken: cancellationToken);
             }
 
-            var afterDisk = _vhdx.GetInfo(fullPath);
+            var afterVirtualBytes = finalizedDiskInfo?.VirtualSizeBytes ?? shrinkRes.NewVirtualDiskSizeBytes;
+            var afterHostBytes = finalizedDiskInfo?.HostFileSizeBytes ?? shrinkRes.NewHostFileSizeBytes;
+            if (afterVirtualBytes == 0 || afterHostBytes == 0)
+            {
+                var afterDisk = _vhdx.GetInfo(fullPath);
+                afterVirtualBytes = afterDisk.VirtualSizeBytes;
+                afterHostBytes = afterDisk.HostFileSizeBytes;
+            }
             sw.Stop();
 
             return BuildInPlaceWorkflowResult(
                 fullPath: fullPath,
                 virtualSizeBeforeBytes: beforeDisk.VirtualSizeBytes,
-                virtualSizeAfterBytes: afterDisk.VirtualSizeBytes,
+                virtualSizeAfterBytes: afterVirtualBytes,
                 hostFileSizeBeforeBytes: beforeDisk.HostFileSizeBytes,
-                hostFileSizeAfterBytes: afterDisk.HostFileSizeBytes,
+                hostFileSizeAfterBytes: afterHostBytes,
                 elapsed: sw.Elapsed,
                 notes: notes,
                 shrinkRes: shrinkRes);
@@ -2406,27 +2752,37 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
         notes.AddRange(shrinkRes.Notes);
 
+        VirtualDiskInfo? finalizedDiskInfo = null;
         if (restoreMountAfterResume)
         {
-            FinalizePostInPlaceMountAndAutoAttach(
+            finalizedDiskInfo = FinalizePostInPlaceMountAndAutoAttach(
                 fullPath: fullPath,
                 originalMountPaths: checkpoint.OriginalMountPaths,
                 restoreDriveLetter: options.RestoreDriveLetter,
                 wasAutoAttach: checkpoint.WasAutoAttach,
                 isDevDrive: checkpoint.IsDevDrive,
                 wasTrustedDevDrive: checkpoint.WasTrustedDevDrive,
-                notes: notes);
+                notes: notes,
+                progress: progress,
+                cancellationToken: cancellationToken);
         }
 
-        var afterDisk = _vhdx.GetInfo(fullPath);
+        var afterVirtualBytes = finalizedDiskInfo?.VirtualSizeBytes ?? shrinkRes.NewVirtualDiskSizeBytes;
+        var afterHostBytes = finalizedDiskInfo?.HostFileSizeBytes ?? shrinkRes.NewHostFileSizeBytes;
+        if (afterVirtualBytes == 0 || afterHostBytes == 0)
+        {
+            var afterDisk = _vhdx.GetInfo(fullPath);
+            afterVirtualBytes = afterDisk.VirtualSizeBytes;
+            afterHostBytes = afterDisk.HostFileSizeBytes;
+        }
         sw.Stop();
 
         return BuildInPlaceWorkflowResult(
             fullPath: fullPath,
             virtualSizeBeforeBytes: checkpoint.OriginalVirtualDiskSizeBytes > 0 ? checkpoint.OriginalVirtualDiskSizeBytes : shrinkRes.OldVirtualDiskSizeBytes,
-            virtualSizeAfterBytes: afterDisk.VirtualSizeBytes,
+            virtualSizeAfterBytes: afterVirtualBytes,
             hostFileSizeBeforeBytes: checkpoint.OriginalHostFileSizeBytes > 0 ? checkpoint.OriginalHostFileSizeBytes : shrinkRes.OldHostFileSizeBytes,
-            hostFileSizeAfterBytes: afterDisk.HostFileSizeBytes,
+            hostFileSizeAfterBytes: afterHostBytes,
             elapsed: sw.Elapsed,
             notes: notes,
             shrinkRes: shrinkRes);
@@ -2477,17 +2833,25 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             return (null, null, null);
         }
 
+        var mountValidatorAttached = false;
+
         Action<string> preRollbackCleanup = pathToDetach =>
         {
-            if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(pathToDetach)))
+            if (mountValidatorAttached || !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(pathToDetach)))
             {
                 _vhdx.Detach(pathToDetach);
+                mountValidatorAttached = false;
                 Thread.Sleep(400);
             }
         };
 
         Action<string> preStage2Detach = pathToDetach =>
         {
+            if (!mountValidatorAttached)
+            {
+                return;
+            }
+
             var attachedPhys = _vhdx.TryGetPhysicalPath(pathToDetach);
             if (!string.IsNullOrEmpty(attachedPhys))
             {
@@ -2506,16 +2870,18 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 _vhdx.Detach(pathToDetach);
                 Thread.Sleep(400);
             }
+            mountValidatorAttached = false;
         };
 
         Action<string> mountValidator = shrunkPath =>
         {
             faultInjectionHook?.Invoke("BeforeMountValidation");
 
-            var roPhys = _vhdx.Attach(shrunkPath, new VirtualDiskAttachOptions(
+            var roPhys = AttachWithSharingViolationRetry(shrunkPath, new VirtualDiskAttachOptions(
                 ReadOnly: true,
                 NoDriveLetter: true,
                 PermanentLifetime: true));
+            mountValidatorAttached = true;
             Thread.Sleep(500);
             try
             {
@@ -2552,9 +2918,10 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
             finally
             {
-                if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(shrunkPath)))
+                if (mountValidatorAttached)
                 {
                     _vhdx.Detach(shrunkPath);
+                    mountValidatorAttached = false;
                     Thread.Sleep(350);
                 }
             }
@@ -2563,7 +2930,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         return (mountValidator, preRollbackCleanup, preStage2Detach);
     }
 
-    private void FinalizePostInPlaceMountAndAutoAttach(
+    private VirtualDiskInfo? FinalizePostInPlaceMountAndAutoAttach(
         string fullPath,
         IReadOnlyList<string> originalMountPaths,
         bool restoreDriveLetter,
@@ -2571,13 +2938,26 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         bool isDevDrive,
         bool wasTrustedDevDrive,
         List<string> notes,
-        IReadOnlyCollection<string>? expectedVolumeGuids = null)
+        IReadOnlyCollection<string>? expectedVolumeGuids = null,
+        IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
-        var newPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
-            ReadOnly: false,
-            NoDriveLetter: originalMountPaths.Count > 0 && restoreDriveLetter,
-            PermanentLifetime: true,
-            AtBoot: wasAutoAttach));
+        var fileName = Path.GetFileName(fullPath);
+        ReportStageProgress(
+            progress,
+            MigrationPhase.VerifyingMount,
+            97,
+            $"Re-attaching shrunk virtual disk '{fileName}' and restoring mount points...");
+
+        var newPhys = AttachWithSharingViolationRetry(
+            fullPath,
+            new VirtualDiskAttachOptions(
+                ReadOnly: false,
+                NoDriveLetter: originalMountPaths.Count > 0 && restoreDriveLetter,
+                PermanentLifetime: true,
+                AtBoot: wasAutoAttach),
+            notes,
+            cancellationToken);
         Thread.Sleep(600);
 
         var newDiskNum = _volume.ParseDiskNumber(newPhys);
@@ -2626,17 +3006,26 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
         }
 
+        VirtualDiskInfo? refreshedInfo = null;
         if (wasAutoAttach)
         {
-            var shrunkInfo = _vhdx.GetInfo(fullPath);
-            var activeId = shrunkInfo.VirtualDiskId != Guid.Empty
-                ? shrunkInfo.VirtualDiskId
-                : shrunkInfo.Identifier;
+            refreshedInfo = _vhdx.GetInfo(fullPath);
+            var activeId = refreshedInfo.VirtualDiskId != Guid.Empty
+                ? refreshedInfo.VirtualDiskId
+                : refreshedInfo.Identifier;
             var pruned = _volume.CleanupStaleAutoAttachEntries(fullPath, activeId);
             notes.Add(pruned > 0
                 ? $"Verified AT_BOOT auto-attach and pruned {pruned} stale AutoAttachVirtualDisks entry(ies)."
                 : "Verified AT_BOOT auto-attach registration.");
         }
+
+        ReportStageProgress(
+            progress,
+            MigrationPhase.Completed,
+            100,
+            $"Re-attached '{fileName}' and restored volume mount state.");
+
+        return refreshedInfo;
     }
 
     private void TryBestEffortReattachRestoredOriginal(
@@ -2654,7 +3043,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 Thread.Sleep(300);
             }
 
-            var restoredPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
+            var restoredPhys = AttachWithSharingViolationRetry(fullPath, new VirtualDiskAttachOptions(
                 ReadOnly: false,
                 NoDriveLetter: originalMountPaths.Count > 0 && restoreDriveLetter,
                 PermanentLifetime: true,
@@ -2852,11 +3241,15 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
             if (inspection.WasAlreadyAttached)
             {
-                var reattachedPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
-                    ReadOnly: false,
-                    NoDriveLetter: false,
-                    PermanentLifetime: true,
-                    AtBoot: inspection.AutoAttachEntry is not null));
+                var reattachedPhys = AttachWithSharingViolationRetry(
+                    fullPath,
+                    new VirtualDiskAttachOptions(
+                        ReadOnly: false,
+                        NoDriveLetter: false,
+                        PermanentLifetime: true,
+                        AtBoot: inspection.AutoAttachEntry is not null),
+                    notes,
+                    cancellationToken);
                 Thread.Sleep(400);
                 var reattachedDisk = _volume.ParseDiskNumber(reattachedPhys);
                 if (options.ForceDismount)
@@ -3319,11 +3712,15 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                         return;
                     }
 
-                    var newPhys = _vhdx.Attach(swappedPath, new VirtualDiskAttachOptions(
-                        ReadOnly: false,
-                        NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
-                        PermanentLifetime: true,
-                        AtBoot: wasAutoAttach));
+                    var newPhys = AttachWithSharingViolationRetry(
+                        swappedPath,
+                        new VirtualDiskAttachOptions(
+                            ReadOnly: false,
+                            NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
+                            PermanentLifetime: true,
+                            AtBoot: wasAutoAttach),
+                        notes,
+                        cancellationToken);
                     Thread.Sleep(500);
 
                     var newDiskNum = _volume.ParseDiskNumber(newPhys);
@@ -3416,11 +3813,13 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
                     if (File.Exists(fullPath))
                     {
-                        var restoredPhys = _vhdx.Attach(fullPath, new VirtualDiskAttachOptions(
-                            ReadOnly: false,
-                            NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
-                            PermanentLifetime: true,
-                            AtBoot: wasAutoAttach));
+                        var restoredPhys = AttachWithSharingViolationRetry(
+                            fullPath,
+                            new VirtualDiskAttachOptions(
+                                ReadOnly: false,
+                                NoDriveLetter: originalMountPaths.Count > 0 && options.RestoreDriveLetter,
+                                PermanentLifetime: true,
+                                AtBoot: wasAutoAttach));
                         Thread.Sleep(400);
 
                         var restoredDiskNum = _volume.ParseDiskNumber(restoredPhys);

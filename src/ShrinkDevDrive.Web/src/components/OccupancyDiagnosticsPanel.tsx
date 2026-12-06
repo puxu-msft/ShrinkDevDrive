@@ -430,6 +430,11 @@ export function OccupancyDiagnosticsPanel({
                   <span className="text-[10px]">{u.reason}</span>
                 </div>
               ))}
+              {uninspectableCount > uninspectableProcesses.length && (
+                <div className="text-[10px] text-amber-800/80 dark:text-amber-200/80 pt-0.5">
+                  已显示前 {uninspectableProcesses.length} 个代表性进程（共 {uninspectableCount} 个）；点击「重新扫描 / 提权扫描完整句柄」可获取完整清单。
+                </div>
+              )}
             </div>
           )}
         </div>
