@@ -119,13 +119,43 @@ public static class GptDiskParser
             errors.Add($"Unsupported GPT logical sector size {layout.LogicalSectorSizeBytes} (expected 512 or 4096).");
         }
 
-        if (!layout.ProtectiveMbr.HasBootSignature || !layout.ProtectiveMbr.HasGptProtectivePartition)
+        // SR-09: Strictly validate standard UEFI Protective MBR across all 4 MBR partition slots:
+        // - 0x55AA boot signature;
+        // - EXACTLY ONE 0xEE protective partition with BootIndicator == 0x00 and StartingLba == 1;
+        // - SizeInLba covering full disk (min(0xFFFFFFFF, TotalSectors - 1)) or 0xFFFFFFFF;
+        // - ALL 3 other MBR partition slots completely zeroed (rejects Hybrid MBR & duplicate/stray entries).
+        var pmbr = layout.ProtectiveMbr;
+        if (!pmbr.HasBootSignature || !pmbr.HasGptProtectivePartition)
         {
             errors.Add("Missing valid GPT Protective MBR (0xEE partition or 0x55AA boot signature).");
         }
-        else if (layout.ProtectiveMbr.StartingLba != 1)
+        else
         {
-            errors.Add($"Unsupported Protective MBR StartingLba {layout.ProtectiveMbr.StartingLba} (expected 1).");
+            if (pmbr.ProtectivePartitionCount != 1)
+            {
+                errors.Add($"Unsupported Protective MBR layout: found {pmbr.ProtectivePartitionCount} 0xEE protective partition entries (expected exact 1, SR-09).");
+            }
+            if (pmbr.NonEmptyNonProtectivePartitionCount > 0 || pmbr.HasNonZeroOtherMbrSlots)
+            {
+                errors.Add(
+                    $"Unsupported Hybrid or non-standard MBR layout: detected {pmbr.NonEmptyNonProtectivePartitionCount} additional non-0xEE MBR partition(s) / non-zero bytes in other MBR slots; only standard Protective MBR is supported (SR-09).");
+            }
+            if (pmbr.ProtectiveBootIndicator != 0x00)
+            {
+                errors.Add($"Invalid Protective MBR BootIndicator 0x{pmbr.ProtectiveBootIndicator:X2} (expected 0x00 per UEFI specification, SR-09).");
+            }
+            if (pmbr.StartingLba != 1)
+            {
+                errors.Add($"Unsupported Protective MBR StartingLba {pmbr.StartingLba} (expected 1).");
+            }
+            var expectedPmbrSize = layout.TotalSectors > 0
+                ? (uint)Math.Min(0xFFFF_FFFFUL, layout.TotalSectors - 1)
+                : 0u;
+            if (pmbr.SizeInLba == 0 || (pmbr.SizeInLba != expectedPmbrSize && pmbr.SizeInLba != 0xFFFF_FFFFu))
+            {
+                errors.Add(
+                    $"Invalid Protective MBR SizeInLba 0x{pmbr.SizeInLba:X8} (expected 0x{expectedPmbrSize:X8} covering disk or 0xFFFFFFFF per UEFI GPT specification, SR-09).");
+            }
         }
 
         var primary = layout.PrimaryHeader;
@@ -258,18 +288,68 @@ public static class GptDiskParser
     private static ProtectiveMbrInfo ParseProtectiveMbr(ReadOnlySpan<byte> mbr)
     {
         var bootSig = mbr[510] == 0x55 && mbr[511] == 0xAA;
+        var protectiveCount = 0;
+        var nonProtectiveCount = 0;
+        var hasNonZeroOtherSlots = false;
+        byte firstProtectiveBootInd = 0;
+        uint firstProtectiveStart = 0;
+        uint firstProtectiveSize = 0;
+
         for (var i = 0; i < 4; i++)
         {
             var off = 446 + i * 16;
-            var type = mbr[off + 4];
+            var slot = mbr.Slice(off, 16);
+            var isAllZero = slot.IndexOfAnyExcept((byte)0) < 0;
+            if (isAllZero)
+            {
+                continue;
+            }
+
+            var type = slot[4];
             if (type == 0xEE)
             {
-                var startLba = BinaryPrimitives.ReadUInt32LittleEndian(mbr.Slice(off + 8, 4));
-                var sizeLba = BinaryPrimitives.ReadUInt32LittleEndian(mbr.Slice(off + 12, 4));
-                return new ProtectiveMbrInfo(bootSig, true, type, startLba, sizeLba);
+                if (protectiveCount == 0)
+                {
+                    firstProtectiveBootInd = slot[0];
+                    firstProtectiveStart = BinaryPrimitives.ReadUInt32LittleEndian(slot.Slice(8, 4));
+                    firstProtectiveSize = BinaryPrimitives.ReadUInt32LittleEndian(slot.Slice(12, 4));
+                }
+                protectiveCount++;
+            }
+            else
+            {
+                hasNonZeroOtherSlots = true;
+                if (type != 0)
+                {
+                    nonProtectiveCount++;
+                }
             }
         }
-        return new ProtectiveMbrInfo(bootSig, false, mbr[446 + 4], 0, 0);
+
+        if (protectiveCount > 0)
+        {
+            return new ProtectiveMbrInfo(
+                HasBootSignature: bootSig,
+                HasGptProtectivePartition: true,
+                PartitionType: 0xEE,
+                StartingLba: firstProtectiveStart,
+                SizeInLba: firstProtectiveSize,
+                ProtectivePartitionCount: protectiveCount,
+                NonEmptyNonProtectivePartitionCount: nonProtectiveCount,
+                HasNonZeroOtherMbrSlots: hasNonZeroOtherSlots,
+                ProtectiveBootIndicator: firstProtectiveBootInd);
+        }
+
+        return new ProtectiveMbrInfo(
+            HasBootSignature: bootSig,
+            HasGptProtectivePartition: false,
+            PartitionType: mbr[446 + 4],
+            StartingLba: 0,
+            SizeInLba: 0,
+            ProtectivePartitionCount: 0,
+            NonEmptyNonProtectivePartitionCount: nonProtectiveCount,
+            HasNonZeroOtherMbrSlots: hasNonZeroOtherSlots,
+            ProtectiveBootIndicator: 0);
     }
 
     private static (GptHeader Header, byte[] RawArray) ParseHeaderAndArray(

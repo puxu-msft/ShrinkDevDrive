@@ -38,14 +38,22 @@ public sealed record UndoJournalHeaderInfo(
     ulong PreSequenceNumber = 0,
     Guid PreFileWriteGuid = default,
     Guid PreDataWriteGuid = default,
-    string? FirstErrorMessage = null);
+    string? FirstErrorMessage = null,
+    string? OriginalVhdxPath = null,
+    Guid PreLogGuid = default,
+    Guid ExpectedPostFileWriteGuid = default,
+    Guid ExpectedBatchLogGuid = default,
+    bool IsSealed = false,
+    bool RequiresCompletionSeal = false);
 
 /// <summary>
 /// Crash-safe host-file Undo Journal (.shrink-undo / .shrink-compact-undo) for offline in-place VHDX shrink operations.
-/// Header v3 (SDDUNDO3) binds the journal to an explicit TransactionId, OS-level FileIdentityInfo
-/// (VolumeSerialNumber + 128-bit FileId), and pre-transaction VHDX header generation under CRC-32C protection,
-/// enforces FileMode.CreateNew by default (preventing accidental truncation of an active WAL), and performs
-/// single-handle full-integrity verification before replaying any frame.
+/// Header v4 (SDDUNDO4) binds the journal to an explicit TransactionId, OS-level FileIdentityInfo
+/// (VolumeSerialNumber + 128-bit FileId), both working and original VHDX paths (R2-02), and exact
+/// pre/post VHDX header generations (PreSequenceNumber, PreFileWriteGuid, PreDataWriteGuid, PreLogGuid,
+/// ExpectedPostFileWriteGuid, ExpectedBatchLogGuid) under CRC-32C protection, enforces FileMode.CreateNew
+/// by default, supports CRC-protected SDDEND completion seals to catch whole-frame truncation (SR-22), and
+/// performs single-handle full-integrity + fail-closed identity/generation verification before replay (SR-02).
 /// </summary>
 public sealed class UndoJournal : IDisposable
 {
@@ -55,6 +63,10 @@ public sealed class UndoJournal : IDisposable
     private static ReadOnlySpan<byte> MagicV1 => "SDDUNDO1"u8;
     private static ReadOnlySpan<byte> MagicV2 => "SDDUNDO2"u8;
     private static ReadOnlySpan<byte> MagicV3 => "SDDUNDO3"u8;
+    private static ReadOnlySpan<byte> MagicV4 => "SDDUNDO4"u8;
+    private static ReadOnlySpan<byte> TailSealMagic => "SDDEND\0\0"u8;
+    private const uint HeaderFlagRequireCompletionSeal = 0x1u;
+    private const int TailSealSizeBytes = 28;
 
     private const int JournalBufferSizeBytes = 1024 * 1024; // 1 MiB sequential buffer with explicit WAL Flush() barriers
     private const int RollbackCopyBufferSizeBytes = 8 * 1024 * 1024; // 8 MiB rollback replay buffer
@@ -66,6 +78,7 @@ public sealed class UndoJournal : IDisposable
 
     public string JournalPath => _journalPath;
     public string? TargetVhdxPath { get; }
+    public string? OriginalVhdxPath { get; }
     public ulong OriginalFileLength { get; }
     public DateTimeOffset CreatedUtc { get; }
     public Guid TransactionId { get; }
@@ -75,6 +88,11 @@ public sealed class UndoJournal : IDisposable
     public ulong PreSequenceNumber { get; }
     public Guid PreFileWriteGuid { get; }
     public Guid PreDataWriteGuid { get; }
+    public Guid PreLogGuid { get; }
+    public Guid ExpectedPostFileWriteGuid { get; }
+    public Guid ExpectedBatchLogGuid { get; }
+    public bool RequiresCompletionSeal { get; }
+    public bool IsSealed { get; private set; }
     public int EntryCount { get; private set; }
     public ulong CurrentJournalSizeBytes => _disposed ? 0UL : (ulong)_stream.Length;
     public long CurrentValidLengthBytes => _disposed ? 0L : _stream.Position;
@@ -85,6 +103,7 @@ public sealed class UndoJournal : IDisposable
         FileStream stream,
         ulong originalFileLength,
         string? targetVhdxPath,
+        string? originalVhdxPath,
         DateTimeOffset createdUtc,
         Guid transactionId,
         UndoJournalKind journalKind,
@@ -93,6 +112,11 @@ public sealed class UndoJournal : IDisposable
         ulong preSequenceNumber,
         Guid preFileWriteGuid,
         Guid preDataWriteGuid,
+        Guid preLogGuid,
+        Guid expectedPostFileWriteGuid,
+        Guid expectedBatchLogGuid,
+        bool requiresCompletionSeal,
+        bool isSealed = false,
         int existingEntryCount = 0,
         bool truncatedIncompleteTailOnOpen = false)
     {
@@ -100,6 +124,7 @@ public sealed class UndoJournal : IDisposable
         _stream = stream;
         OriginalFileLength = originalFileLength;
         TargetVhdxPath = targetVhdxPath;
+        OriginalVhdxPath = originalVhdxPath;
         CreatedUtc = createdUtc;
         TransactionId = transactionId;
         JournalKind = journalKind;
@@ -108,6 +133,11 @@ public sealed class UndoJournal : IDisposable
         PreSequenceNumber = preSequenceNumber;
         PreFileWriteGuid = preFileWriteGuid;
         PreDataWriteGuid = preDataWriteGuid;
+        PreLogGuid = preLogGuid;
+        ExpectedPostFileWriteGuid = expectedPostFileWriteGuid;
+        ExpectedBatchLogGuid = expectedBatchLogGuid;
+        RequiresCompletionSeal = requiresCompletionSeal;
+        IsSealed = isSealed;
         EntryCount = existingEntryCount;
         TruncatedIncompleteTailOnOpen = truncatedIncompleteTailOnOpen;
     }
@@ -123,7 +153,12 @@ public sealed class UndoJournal : IDisposable
         ulong preSequenceNumber = 0,
         Guid preFileWriteGuid = default,
         Guid preDataWriteGuid = default,
-        bool overwriteExisting = false)
+        bool overwriteExisting = false,
+        string? originalVhdxPath = null,
+        Guid preLogGuid = default,
+        Guid expectedPostFileWriteGuid = default,
+        Guid expectedBatchLogGuid = default,
+        bool requireCompletionSeal = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
         var fullPath = Path.GetFullPath(journalPath);
@@ -142,6 +177,9 @@ public sealed class UndoJournal : IDisposable
         var normalizedTarget = string.IsNullOrWhiteSpace(targetVhdxPath)
             ? null
             : Path.GetFullPath(targetVhdxPath);
+        var normalizedOriginal = string.IsNullOrWhiteSpace(originalVhdxPath)
+            ? normalizedTarget
+            : Path.GetFullPath(originalVhdxPath);
 
         if (!targetFileIdentity.IsValid && !string.IsNullOrWhiteSpace(normalizedTarget) && File.Exists(normalizedTarget))
         {
@@ -151,14 +189,16 @@ public sealed class UndoJournal : IDisposable
         var txId = transactionId is { } tid && tid != Guid.Empty ? tid : Guid.NewGuid();
         var createdUtc = DateTimeOffset.UtcNow;
         var pathBytes = normalizedTarget is not null ? Encoding.UTF8.GetBytes(normalizedTarget) : [];
+        var origPathBytes = normalizedOriginal is not null ? Encoding.UTF8.GetBytes(normalizedOriginal) : [];
+        var headerFlags = requireCompletionSeal ? HeaderFlagRequireCompletionSeal : 0u;
 
         var fileMode = overwriteExisting ? FileMode.Create : FileMode.CreateNew;
         var stream = new FileStream(fullPath, fileMode, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.SequentialScan);
         try
         {
-            var headerLen = 116 + pathBytes.Length + 4;
+            var headerLen = 172 + pathBytes.Length + origPathBytes.Length + 4;
             var header = new byte[headerLen];
-            MagicV3.CopyTo(header.AsSpan(0, 8));
+            MagicV4.CopyTo(header.AsSpan(0, 8));
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(8, 8), originalTargetFileLength);
             BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(16, 8), createdUtc.UtcTicks);
             txId.TryWriteBytes(header.AsSpan(24, 16));
@@ -170,10 +210,19 @@ public sealed class UndoJournal : IDisposable
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(72, 8), preSequenceNumber);
             preFileWriteGuid.TryWriteBytes(header.AsSpan(80, 16));
             preDataWriteGuid.TryWriteBytes(header.AsSpan(96, 16));
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(112, 4), (uint)pathBytes.Length);
+            preLogGuid.TryWriteBytes(header.AsSpan(112, 16));
+            expectedPostFileWriteGuid.TryWriteBytes(header.AsSpan(128, 16));
+            expectedBatchLogGuid.TryWriteBytes(header.AsSpan(144, 16));
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(160, 4), headerFlags);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(164, 4), (uint)pathBytes.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(168, 4), (uint)origPathBytes.Length);
             if (pathBytes.Length > 0)
             {
-                pathBytes.CopyTo(header.AsSpan(116));
+                pathBytes.CopyTo(header.AsSpan(172));
+            }
+            if (origPathBytes.Length > 0)
+            {
+                origPathBytes.CopyTo(header.AsSpan(172 + pathBytes.Length));
             }
 
             var hdrCrc = VhdxChecksums.ComputeCrc32C(header.AsSpan(0, headerLen - 4));
@@ -185,6 +234,7 @@ public sealed class UndoJournal : IDisposable
                 stream,
                 originalTargetFileLength,
                 normalizedTarget,
+                normalizedOriginal,
                 createdUtc,
                 txId,
                 journalKind,
@@ -192,7 +242,11 @@ public sealed class UndoJournal : IDisposable
                 targetFileIdentity,
                 preSequenceNumber,
                 preFileWriteGuid,
-                preDataWriteGuid);
+                preDataWriteGuid,
+                preLogGuid,
+                expectedPostFileWriteGuid,
+                expectedBatchLogGuid,
+                requireCompletionSeal);
         }
         catch
         {
@@ -203,9 +257,9 @@ public sealed class UndoJournal : IDisposable
 
     /// <summary>
     /// Opens an existing Undo Journal (.shrink-undo) for resumable append across checkpointed Stage 1 sessions.
-    /// Validates the header CRC, target VHDX path, file identity, transaction ID, and every complete frame CRC-32C;
-    /// if a crash/power-loss left an incomplete or corrupted trailing partial frame past expectedValidLength,
-    /// truncates safely to the exact end of the last valid complete frame and seeks to EOF for appending.
+    /// Validates the header CRC, target VHDX path, fail-closed file identity, transaction ID, and every complete
+    /// frame CRC-32C; if a crash/power-loss left an incomplete or corrupted trailing partial frame past
+    /// expectedValidLength, truncates safely to the exact end of the last valid complete frame and seeks to EOF.
     /// </summary>
     public static UndoJournal OpenForAppend(
         string journalPath,
@@ -233,19 +287,21 @@ public sealed class UndoJournal : IDisposable
                 throw new InvalidDataException($"Invalid or corrupted Undo Journal header in '{fullPath}'.");
             }
 
-            if (expectedTransactionId != Guid.Empty && hdr.TransactionId != Guid.Empty && hdr.TransactionId != expectedTransactionId)
+            if (expectedTransactionId != Guid.Empty && (hdr.TransactionId == Guid.Empty || hdr.TransactionId != expectedTransactionId))
             {
                 throw new InvalidDataException(
                     $"Undo journal '{fullPath}' TransactionId ({hdr.TransactionId}) does not match checkpoint TransactionId ({expectedTransactionId}).");
             }
 
-            if (expectedTargetFileIdentity.IsValid && hdr.TargetFileIdentity.IsValid && !hdr.TargetFileIdentity.Matches(expectedTargetFileIdentity))
+            if (expectedTargetFileIdentity.IsValid)
             {
-                throw new InvalidDataException(
-                    $"Undo journal '{fullPath}' target file identity ({hdr.TargetFileIdentity}) does not match expected target VHDX ({expectedTargetFileIdentity}).");
+                if (!hdr.TargetFileIdentity.IsValid || !hdr.TargetFileIdentity.Matches(expectedTargetFileIdentity))
+                {
+                    throw new InvalidDataException(
+                        $"Undo journal '{fullPath}' target file identity ({hdr.TargetFileIdentity}) does not match expected target VHDX ({expectedTargetFileIdentity}).");
+                }
             }
-
-            if (!expectedTargetFileIdentity.IsValid && !string.IsNullOrWhiteSpace(hdr.TargetPath))
+            else if (!string.IsNullOrWhiteSpace(hdr.TargetPath))
             {
                 var normalizedRecorded = Path.GetFullPath(hdr.TargetPath);
                 if (!string.Equals(normalizedRecorded, normalizedExpectedTarget, StringComparison.OrdinalIgnoreCase))
@@ -255,7 +311,11 @@ public sealed class UndoJournal : IDisposable
                 }
             }
 
-            var scan = ScanFramesOnOpenStream(stream, hdr.OriginalLength, collectEntryTable: false);
+            var scan = ScanFramesOnOpenStream(stream, hdr.OriginalLength, hdr.RequiresCompletionSeal, collectEntryTable: false);
+            if (scan.IsSealed)
+            {
+                throw new InvalidDataException($"Refusing to append to already-sealed undo journal '{fullPath}'.");
+            }
 
             // If corruption/truncation occurred BEFORE the checkpoint-confirmed valid length, refuse to silently truncate!
             if (expectedValidLength.HasValue && scan.LastValidOffset < expectedValidLength.Value)
@@ -284,6 +344,7 @@ public sealed class UndoJournal : IDisposable
                 stream,
                 hdr.OriginalLength,
                 hdr.TargetPath ?? normalizedExpectedTarget,
+                hdr.OriginalPath ?? hdr.TargetPath ?? normalizedExpectedTarget,
                 hdr.CreatedUtc,
                 hdr.TransactionId,
                 hdr.JournalKind,
@@ -292,6 +353,11 @@ public sealed class UndoJournal : IDisposable
                 hdr.PreSequenceNumber,
                 hdr.PreFileWriteGuid,
                 hdr.PreDataWriteGuid,
+                hdr.PreLogGuid,
+                hdr.ExpectedPostFileWriteGuid,
+                hdr.ExpectedBatchLogGuid,
+                hdr.RequiresCompletionSeal,
+                isSealed: false,
                 existingEntryCount: scan.ValidEntryCount,
                 truncatedIncompleteTailOnOpen: hadIncompleteTail);
         }
@@ -305,6 +371,10 @@ public sealed class UndoJournal : IDisposable
     public void RecordPreImage(ulong hostFileOffset, ReadOnlySpan<byte> originalBytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsSealed)
+        {
+            throw new InvalidOperationException("Cannot record additional pre-images into an already-sealed UndoJournal.");
+        }
         if (originalBytes.IsEmpty)
         {
             return;
@@ -337,8 +407,35 @@ public sealed class UndoJournal : IDisposable
     }
 
     /// <summary>
+    /// Appends a CRC-32C protected SDDEND completion seal recording the exact entry count and payload end offset,
+    /// and flushes the journal to disk so whole-frame tail truncation is deterministically detected (SR-22).
+    /// </summary>
+    public void SealAndFlush()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsSealed)
+        {
+            _stream.Flush(flushToDisk: true);
+            return;
+        }
+
+        var sealedEndOffset = _stream.Position;
+        Span<byte> seal = stackalloc byte[TailSealSizeBytes];
+        TailSealMagic.CopyTo(seal.Slice(0, 8));
+        BinaryPrimitives.WriteUInt32LittleEndian(seal.Slice(8, 4), 0u);
+        BinaryPrimitives.WriteUInt32LittleEndian(seal.Slice(12, 4), (uint)EntryCount);
+        BinaryPrimitives.WriteInt64LittleEndian(seal.Slice(16, 8), sealedEndOffset);
+        var crc = VhdxChecksums.ComputeCrc32C(seal.Slice(0, 24));
+        BinaryPrimitives.WriteUInt32LittleEndian(seal.Slice(24, 4), crc);
+
+        _stream.Write(seal);
+        _stream.Flush(flushToDisk: true);
+        IsSealed = true;
+    }
+
+    /// <summary>
     /// Reads and validates an Undo Journal file strictly read-only in a single open handle,
-    /// returning exact LastValidOffset, FirstErrorOffset, IsComplete, and IntegrityStatus (SR-22).
+    /// returning exact LastValidOffset, FirstErrorOffset, IsComplete, IsSealed, and IntegrityStatus (SR-22).
     /// </summary>
     public static UndoJournalHeaderInfo Inspect(string journalPath)
     {
@@ -372,12 +469,14 @@ public sealed class UndoJournal : IDisposable
                     FirstErrorMessage: "Invalid or corrupted Undo Journal header.");
             }
 
-            var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, collectEntryTable: false);
+            var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, hdr.RequiresCompletionSeal, collectEntryTable: false);
             var resolvedTarget = !string.IsNullOrWhiteSpace(hdr.TargetPath)
                 ? hdr.TargetPath
                 : InferTargetPathFromJournalName(fullJournalPath);
 
-            var isComplete = scan.IntegrityStatus == UndoJournalIntegrityStatus.Valid && scan.LastValidOffset == jfs.Length;
+            var isComplete = scan.IntegrityStatus == UndoJournalIntegrityStatus.Valid
+                && scan.LastValidOffset == jfs.Length
+                && (!hdr.RequiresCompletionSeal || scan.IsSealed);
 
             return new UndoJournalHeaderInfo(
                 JournalPath: fullJournalPath,
@@ -398,7 +497,13 @@ public sealed class UndoJournal : IDisposable
                 PreSequenceNumber: hdr.PreSequenceNumber,
                 PreFileWriteGuid: hdr.PreFileWriteGuid,
                 PreDataWriteGuid: hdr.PreDataWriteGuid,
-                FirstErrorMessage: scan.FirstErrorMessage);
+                FirstErrorMessage: scan.FirstErrorMessage,
+                OriginalVhdxPath: hdr.OriginalPath ?? resolvedTarget,
+                PreLogGuid: hdr.PreLogGuid,
+                ExpectedPostFileWriteGuid: hdr.ExpectedPostFileWriteGuid,
+                ExpectedBatchLogGuid: hdr.ExpectedBatchLogGuid,
+                IsSealed: scan.IsSealed,
+                RequiresCompletionSeal: hdr.RequiresCompletionSeal);
         }
         catch (Exception ex)
         {
@@ -419,8 +524,8 @@ public sealed class UndoJournal : IDisposable
     }
 
     /// <summary>
-    /// Verifies ALL frames in a SINGLE open journal handle and validates target file identity &amp; VHDX generation
-    /// on a SINGLE exclusive target handle BEFORE replaying pre-images in strictly reverse order (SR-02 &amp; SR-22).
+    /// Verifies ALL frames in a SINGLE open journal handle and validates fail-closed target file identity &amp;
+    /// VHDX generation on a SINGLE exclusive target handle BEFORE replaying pre-images in strictly reverse order (SR-02 &amp; SR-22).
     /// </summary>
     public static int Rollback(
         string journalPath,
@@ -440,8 +545,8 @@ public sealed class UndoJournal : IDisposable
             throw new InvalidDataException($"Invalid or corrupted Undo Journal header in '{fullJournalPath}'.");
         }
 
-        var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, collectEntryTable: true);
-        EnsureRollbackIntegrity(fullJournalPath, scan, expectedMinValidLength, allowTruncatedTailAfterExpectedLength);
+        var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, hdr.RequiresCompletionSeal, collectEntryTable: true);
+        EnsureRollbackIntegrity(fullJournalPath, hdr, scan, expectedMinValidLength, allowTruncatedTailAfterExpectedLength);
 
         var resolvedTarget = !string.IsNullOrWhiteSpace(targetVhdxPath)
             ? Path.GetFullPath(targetVhdxPath)
@@ -480,8 +585,8 @@ public sealed class UndoJournal : IDisposable
             throw new InvalidDataException($"Invalid or corrupted Undo Journal header in '{fullJournalPath}'.");
         }
 
-        var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, collectEntryTable: true);
-        EnsureRollbackIntegrity(fullJournalPath, scan, expectedMinValidLength, allowTruncatedTailAfterExpectedLength);
+        var scan = ScanFramesOnOpenStream(jfs, hdr.OriginalLength, hdr.RequiresCompletionSeal, collectEntryTable: true);
+        EnsureRollbackIntegrity(fullJournalPath, hdr, scan, expectedMinValidLength, allowTruncatedTailAfterExpectedLength);
         VerifyTargetStreamBeforeReplay(fullJournalPath, targetStream.Name, hdr, targetStream, allowManualIdentityOverride);
 
         ReplayEntriesToStream(jfs, targetStream, scan.Entries!, hdr.OriginalLength);
@@ -490,10 +595,17 @@ public sealed class UndoJournal : IDisposable
 
     private static void EnsureRollbackIntegrity(
         string journalPath,
+        ParsedHeader hdr,
         FrameScanResult scan,
         long? expectedMinValidLength,
         bool allowTruncatedTailAfterExpectedLength)
     {
+        if (hdr.RequiresCompletionSeal && !scan.IsSealed)
+        {
+            throw new InvalidDataException(
+                $"Undo journal '{journalPath}' is missing its required SDDEND completion seal (validOffset={scan.LastValidOffset:N0}); refusing rollback against potentially truncated WAL.");
+        }
+
         if (expectedMinValidLength.HasValue && scan.LastValidOffset < expectedMinValidLength.Value)
         {
             throw new InvalidDataException(
@@ -529,59 +641,145 @@ public sealed class UndoJournal : IDisposable
             return;
         }
 
+        // SR-02: Fail-closed OS file identity check — NEVER skip verification when either side lacks valid identity!
         var liveIdentity = FileIdentityHelper.GetFromHandle(targetStream.SafeFileHandle);
-        if (hdr.TargetFileIdentity.IsValid && liveIdentity.IsValid && !hdr.TargetFileIdentity.Matches(liveIdentity))
+        if (!liveIdentity.IsValid)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to replay undo journal '{journalPath}' onto '{targetPath}': could not obtain live OS file identity for target handle. Inspect manually before overriding.");
+        }
+        if (!hdr.TargetFileIdentity.IsValid)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to replay undo journal '{journalPath}' onto '{targetPath}': journal does not record a valid OS file identity (legacy or unbound WAL). Inspect manually before overriding.");
+        }
+        if (!hdr.TargetFileIdentity.Matches(liveIdentity))
         {
             throw new InvalidOperationException(
                 $"Refusing to replay undo journal '{journalPath}' onto '{targetPath}': target file identity ({liveIdentity}) does not match journal-recorded identity ({hdr.TargetFileIdentity}). " +
                 "The file at this path appears to have been replaced. Inspect manually before overriding.");
         }
 
-        // For Stage 2 mini-WALs, additionally verify the live VHDX header generation BEFORE mutating any byte (SR-02)!
-        if (hdr.JournalKind == UndoJournalKind.Stage2MiniBatUndo && hdr.PreDataWriteGuid != Guid.Empty)
+        // SR-02: Strict VHDX generation & file-length gate for BOTH Stage 1 and Stage 2 journals!
+        if (hdr.JournalKind == UndoJournalKind.Stage2MiniBatUndo)
         {
-            var (ok, liveSeq, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
-            if (!ok)
+            if (targetStream.Length != checked((long)hdr.OriginalLength))
             {
                 throw new InvalidOperationException(
-                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.");
+                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) differs from batch pre-image length ({hdr.OriginalLength:N0} B).");
             }
 
-            if (liveDataGuid != hdr.PreDataWriteGuid)
+            if (hdr.PreDataWriteGuid != Guid.Empty || hdr.PreFileWriteGuid != Guid.Empty)
             {
-                throw new InvalidOperationException(
-                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) does not match batch pre-image DataWriteGuid ({hdr.PreDataWriteGuid}). " +
-                    "The disk was externally mounted or modified after the interrupted batch.");
-            }
+                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
+                if (!ok)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.");
+                }
 
-            // A single [MS-VHDX] redo-log batch advances SequenceNumber by at most 4 (2 for LogGuid activation + 2 for clear) plus optional pre-write barrier (+2)
-            if (liveSeq < hdr.PreSequenceNumber || liveSeq > hdr.PreSequenceNumber + 8)
+                if (hdr.PreDataWriteGuid != Guid.Empty && liveDataGuid != hdr.PreDataWriteGuid)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) does not match batch pre-image DataWriteGuid ({hdr.PreDataWriteGuid}). " +
+                        "The disk was externally mounted or modified after the interrupted batch.");
+                }
+
+                if (hdr.ExpectedPostFileWriteGuid != Guid.Empty)
+                {
+                    if (liveFileGuid != hdr.PreFileWriteGuid && liveFileGuid != hdr.ExpectedPostFileWriteGuid)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) matches neither batch pre-image ({hdr.PreFileWriteGuid}) nor expected batch post-write ({hdr.ExpectedPostFileWriteGuid}). " +
+                            "The disk was modified outside this batch (even if DataWriteGuid was preserved).");
+                    }
+                }
+                else if (hdr.PreFileWriteGuid != Guid.Empty && liveSeq == hdr.PreSequenceNumber && liveFileGuid != hdr.PreFileWriteGuid)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) does not match batch pre-image FileWriteGuid ({hdr.PreFileWriteGuid}).");
+                }
+
+                if (hdr.ExpectedBatchLogGuid != Guid.Empty)
+                {
+                    if (liveLogGuid != hdr.PreLogGuid && liveLogGuid != hdr.ExpectedBatchLogGuid)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) matches neither pre-image ({hdr.PreLogGuid}) nor expected batch log ({hdr.ExpectedBatchLogGuid}).");
+                    }
+                }
+                else if (liveSeq == hdr.PreSequenceNumber && liveLogGuid != hdr.PreLogGuid)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) does not match pre-image LogGuid ({hdr.PreLogGuid}).");
+                }
+
+                var maxSeqDelta = hdr.ExpectedPostFileWriteGuid != Guid.Empty ? 16UL : 8UL;
+                if (liveSeq < hdr.PreSequenceNumber || liveSeq > hdr.PreSequenceNumber + maxSeqDelta)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) is outside allowable batch window [{hdr.PreSequenceNumber}..{hdr.PreSequenceNumber + maxSeqDelta}] (LogGuid={liveLogGuid}).");
+                }
+            }
+        }
+        else if (hdr.JournalKind == UndoJournalKind.Stage1Undo)
+        {
+            if (hdr.PreFileWriteGuid != Guid.Empty || hdr.PreDataWriteGuid != Guid.Empty)
             {
-                throw new InvalidOperationException(
-                    $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) is outside allowable batch window [{hdr.PreSequenceNumber}..{hdr.PreSequenceNumber + 8}] (LogGuid={liveLogGuid}).");
+                if (targetStream.Length < checked((long)hdr.OriginalLength))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': live file length ({targetStream.Length:N0} B) is smaller than pre-transaction length ({hdr.OriginalLength:N0} B).");
+                }
+
+                var (ok, liveSeq, liveFileGuid, liveDataGuid, liveLogGuid) = TryReadActiveVhdxHeaderFromStream(targetStream);
+                if (!ok)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}': target VHDX '{targetPath}' headers could not be parsed cleanly.");
+                }
+
+                if (liveSeq < hdr.PreSequenceNumber)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) regressed below pre-transaction SequenceNumber ({hdr.PreSequenceNumber}).");
+                }
+
+                if (liveSeq == hdr.PreSequenceNumber)
+                {
+                    if ((hdr.PreFileWriteGuid != Guid.Empty && liveFileGuid != hdr.PreFileWriteGuid)
+                        || (hdr.PreDataWriteGuid != Guid.Empty && liveDataGuid != hdr.PreDataWriteGuid)
+                        || liveLogGuid != hdr.PreLogGuid)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX header at SequenceNumber {liveSeq} does not match recorded pre-transaction GUIDs.");
+                    }
+                }
             }
         }
     }
 
-    private static (bool Ok, ulong SequenceNumber, Guid DataWriteGuid, Guid LogGuid) TryReadActiveVhdxHeaderFromStream(FileStream fs)
+    private static (bool Ok, ulong SequenceNumber, Guid FileWriteGuid, Guid DataWriteGuid, Guid LogGuid) TryReadActiveVhdxHeaderFromStream(FileStream fs)
     {
         if (fs.Length < (long)(VhdxRawDisk.Header2Offset + VhdxRawDisk.HeaderChecksummedSize))
         {
-            return (false, 0, Guid.Empty, Guid.Empty);
+            return (false, 0, Guid.Empty, Guid.Empty, Guid.Empty);
         }
 
         var h1 = TryParseHeaderSlot(fs, VhdxRawDisk.Header1Offset);
         var h2 = TryParseHeaderSlot(fs, VhdxRawDisk.Header2Offset);
         if (h1.Ok && h2.Ok)
         {
-            return h2.Seq > h1.Seq ? (true, h2.Seq, h2.DataGuid, h2.LogGuid) : (true, h1.Seq, h1.DataGuid, h1.LogGuid);
+            return h2.Seq > h1.Seq
+                ? (true, h2.Seq, h2.FileGuid, h2.DataGuid, h2.LogGuid)
+                : (true, h1.Seq, h1.FileGuid, h1.DataGuid, h1.LogGuid);
         }
-        if (h1.Ok) return (true, h1.Seq, h1.DataGuid, h1.LogGuid);
-        if (h2.Ok) return (true, h2.Seq, h2.DataGuid, h2.LogGuid);
-        return (false, 0, Guid.Empty, Guid.Empty);
+        if (h1.Ok) return (true, h1.Seq, h1.FileGuid, h1.DataGuid, h1.LogGuid);
+        if (h2.Ok) return (true, h2.Seq, h2.FileGuid, h2.DataGuid, h2.LogGuid);
+        return (false, 0, Guid.Empty, Guid.Empty, Guid.Empty);
     }
 
-    private static (bool Ok, ulong Seq, Guid DataGuid, Guid LogGuid) TryParseHeaderSlot(FileStream fs, ulong offset)
+    private static (bool Ok, ulong Seq, Guid FileGuid, Guid DataGuid, Guid LogGuid) TryParseHeaderSlot(FileStream fs, ulong offset)
     {
         var buf = new byte[VhdxRawDisk.HeaderChecksummedSize];
         fs.Seek((long)offset, SeekOrigin.Begin);
@@ -589,17 +787,18 @@ public sealed class UndoJournal : IDisposable
         while (total < buf.Length)
         {
             var n = fs.Read(buf, total, buf.Length - total);
-            if (n == 0) return (false, 0, Guid.Empty, Guid.Empty);
+            if (n == 0) return (false, 0, Guid.Empty, Guid.Empty, Guid.Empty);
             total += n;
         }
-        if (!buf.AsSpan(0, 4).SequenceEqual("head"u8)) return (false, 0, Guid.Empty, Guid.Empty);
+        if (!buf.AsSpan(0, 4).SequenceEqual("head"u8)) return (false, 0, Guid.Empty, Guid.Empty, Guid.Empty);
         var stored = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(4, 4));
         var computed = VhdxChecksums.ComputeStructureChecksum(buf);
-        if (stored != computed) return (false, 0, Guid.Empty, Guid.Empty);
+        if (stored != computed) return (false, 0, Guid.Empty, Guid.Empty, Guid.Empty);
         var seq = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8));
+        var fileGuid = new Guid(buf.AsSpan(16, 16));
         var dataGuid = new Guid(buf.AsSpan(32, 16));
         var logGuid = new Guid(buf.AsSpan(48, 16));
-        return (true, seq, dataGuid, logGuid);
+        return (true, seq, fileGuid, dataGuid, logGuid);
     }
 
     private readonly record struct FrameScanResult(
@@ -608,14 +807,22 @@ public sealed class UndoJournal : IDisposable
         long? FirstErrorOffset,
         UndoJournalIntegrityStatus IntegrityStatus,
         string? FirstErrorMessage,
-        List<(long DataFilePosition, ulong TargetOffset, int Length)>? Entries);
+        List<(long DataFilePosition, ulong TargetOffset, int Length)>? Entries,
+        bool IsSealed);
 
-    private static FrameScanResult ScanFramesOnOpenStream(Stream jfs, ulong originalTargetLength, bool collectEntryTable)
+    private static FrameScanResult ScanFramesOnOpenStream(
+        Stream jfs,
+        ulong originalTargetLength,
+        bool requireCompletionSeal,
+        bool collectEntryTable)
     {
         var entries = collectEntryTable ? new List<(long DataFilePosition, ulong TargetOffset, int Length)>() : null;
         var lastValidOffset = jfs.Position;
         var validCount = 0;
+        var isSealed = false;
         Span<byte> prefix = stackalloc byte[16];
+        Span<byte> sealTail = stackalloc byte[TailSealSizeBytes - 16];
+        Span<byte> fullSeal = stackalloc byte[TailSealSizeBytes];
         var crcBuf = new byte[1024 * 1024];
 
         while (jfs.Position < jfs.Length)
@@ -629,13 +836,67 @@ public sealed class UndoJournal : IDisposable
                     frameStart,
                     UndoJournalIntegrityStatus.TruncatedTail,
                     $"Truncated frame header ({jfs.Length - frameStart} trailing byte(s)).",
-                    entries);
+                    entries,
+                    isSealed);
             }
 
             ReadExact(jfs, prefix);
             var targetOff = BinaryPrimitives.ReadUInt64LittleEndian(prefix.Slice(0, 8));
             var length = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(8, 4));
             var storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(12, 4));
+
+            // Recognize 28-byte CRC-protected SDDEND completion seal (SR-22)
+            if (length == 0 && prefix.Slice(0, 8).SequenceEqual(TailSealMagic))
+            {
+                if (jfs.Length - frameStart < TailSealSizeBytes)
+                {
+                    return new FrameScanResult(
+                        validCount,
+                        lastValidOffset,
+                        frameStart,
+                        UndoJournalIntegrityStatus.TruncatedTail,
+                        $"Truncated SDDEND completion seal ({jfs.Length - frameStart} < {TailSealSizeBytes} bytes).",
+                        entries,
+                        IsSealed: false);
+                }
+
+                ReadExact(jfs, sealTail);
+                prefix.CopyTo(fullSeal.Slice(0, 16));
+                sealTail.CopyTo(fullSeal.Slice(16, TailSealSizeBytes - 16));
+
+                var sealedEntryCount = BinaryPrimitives.ReadUInt32LittleEndian(fullSeal.Slice(12, 4));
+                var sealedOffset = BinaryPrimitives.ReadInt64LittleEndian(fullSeal.Slice(16, 8));
+                var sealStoredCrc = BinaryPrimitives.ReadUInt32LittleEndian(fullSeal.Slice(24, 4));
+                var sealComputedCrc = VhdxChecksums.ComputeCrc32C(fullSeal.Slice(0, 24));
+
+                if (sealStoredCrc != sealComputedCrc || sealedEntryCount != (uint)validCount || sealedOffset != frameStart)
+                {
+                    return new FrameScanResult(
+                        validCount,
+                        lastValidOffset,
+                        frameStart,
+                        UndoJournalIntegrityStatus.CorruptedFrame,
+                        $"Corrupted SDDEND seal at offset {frameStart:N0} (entries={sealedEntryCount}/{validCount}, sealedOff={sealedOffset:N0}, crc=0x{sealStoredCrc:X8}/0x{sealComputedCrc:X8}).",
+                        entries,
+                        IsSealed: false);
+                }
+
+                if (jfs.Position != jfs.Length)
+                {
+                    return new FrameScanResult(
+                        validCount,
+                        lastValidOffset,
+                        jfs.Position,
+                        UndoJournalIntegrityStatus.CorruptedFrame,
+                        $"Unexpected trailing bytes ({jfs.Length - jfs.Position:N0} B) after SDDEND completion seal.",
+                        entries,
+                        IsSealed: false);
+                }
+
+                isSealed = true;
+                lastValidOffset = jfs.Position;
+                break;
+            }
 
             if (length == 0 || length > MaxSingleFrameBytes)
             {
@@ -645,7 +906,8 @@ public sealed class UndoJournal : IDisposable
                     frameStart,
                     UndoJournalIntegrityStatus.InvalidFrameBounds,
                     $"Frame {validCount} has invalid length {length:N0} (cap {MaxSingleFrameBytes:N0}).",
-                    entries);
+                    entries,
+                    isSealed);
             }
 
             if (targetOff > (ulong)long.MaxValue || targetOff > originalTargetLength || length > originalTargetLength - targetOff)
@@ -656,7 +918,8 @@ public sealed class UndoJournal : IDisposable
                     frameStart,
                     UndoJournalIntegrityStatus.InvalidFrameBounds,
                     $"Frame {validCount} range [0x{targetOff:X}..+0x{length:X}) exceeds original file length 0x{originalTargetLength:X}.",
-                    entries);
+                    entries,
+                    isSealed);
             }
 
             if ((ulong)(jfs.Length - jfs.Position) < length)
@@ -667,7 +930,8 @@ public sealed class UndoJournal : IDisposable
                     frameStart,
                     UndoJournalIntegrityStatus.TruncatedTail,
                     $"Frame {validCount} payload truncated (need {length:N0} B, only {jfs.Length - jfs.Position:N0} B available).",
-                    entries);
+                    entries,
+                    isSealed);
             }
 
             var dataPos = jfs.Position;
@@ -690,7 +954,8 @@ public sealed class UndoJournal : IDisposable
                     frameStart,
                     UndoJournalIntegrityStatus.CorruptedFrame,
                     $"Frame {validCount} CRC-32C mismatch (stored=0x{storedCrc:X8}, computed=0x{crc:X8}).",
-                    entries);
+                    entries,
+                    isSealed);
             }
 
             entries?.Add((dataPos, targetOff, (int)length));
@@ -698,7 +963,19 @@ public sealed class UndoJournal : IDisposable
             lastValidOffset = jfs.Position;
         }
 
-        return new FrameScanResult(validCount, lastValidOffset, null, UndoJournalIntegrityStatus.Valid, null, entries);
+        if (requireCompletionSeal && !isSealed)
+        {
+            return new FrameScanResult(
+                validCount,
+                lastValidOffset,
+                lastValidOffset,
+                UndoJournalIntegrityStatus.TruncatedTail,
+                "Undo journal is missing required SDDEND completion seal (incomplete write or whole-frame tail truncation).",
+                entries,
+                IsSealed: false);
+        }
+
+        return new FrameScanResult(validCount, lastValidOffset, null, UndoJournalIntegrityStatus.Valid, null, entries, isSealed);
     }
 
     private static void ReplayEntriesToStream(
@@ -740,6 +1017,7 @@ public sealed class UndoJournal : IDisposable
         bool IsValid,
         ulong OriginalLength,
         string? TargetPath,
+        string? OriginalPath,
         DateTimeOffset CreatedUtc,
         Guid TransactionId,
         UndoJournalKind JournalKind,
@@ -747,7 +1025,11 @@ public sealed class UndoJournal : IDisposable
         FileIdentityInfo TargetFileIdentity,
         ulong PreSequenceNumber,
         Guid PreFileWriteGuid,
-        Guid PreDataWriteGuid);
+        Guid PreDataWriteGuid,
+        Guid PreLogGuid,
+        Guid ExpectedPostFileWriteGuid,
+        Guid ExpectedBatchLogGuid,
+        bool RequiresCompletionSeal);
 
     private static ParsedHeader ReadHeader(Stream jfs)
     {
@@ -773,7 +1055,7 @@ public sealed class UndoJournal : IDisposable
                 return default;
             }
             var origLen = BinaryPrimitives.ReadUInt64LittleEndian(fullV1.Slice(8, 8));
-            return new ParsedHeader(true, origLen, null, DateTimeOffset.MinValue, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty);
+            return new ParsedHeader(true, origLen, null, null, DateTimeOffset.MinValue, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, false);
         }
 
         if (magic.SequenceEqual(MagicV2))
@@ -808,7 +1090,7 @@ public sealed class UndoJournal : IDisposable
             var created = ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks
                 ? new DateTimeOffset(ticks, TimeSpan.Zero)
                 : DateTimeOffset.MinValue;
-            return new ParsedHeader(true, origLen, targetPath, created, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty);
+            return new ParsedHeader(true, origLen, targetPath, targetPath, created, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, false);
         }
 
         if (magic.SequenceEqual(MagicV3))
@@ -857,6 +1139,7 @@ public sealed class UndoJournal : IDisposable
                 true,
                 origLen,
                 targetPath,
+                targetPath,
                 created,
                 txId,
                 kind,
@@ -864,7 +1147,79 @@ public sealed class UndoJournal : IDisposable
                 new FileIdentityInfo(volSerial, fidLow, fidHigh),
                 preSeq,
                 preFileGuid,
-                preDataGuid);
+                preDataGuid,
+                Guid.Empty,
+                Guid.Empty,
+                Guid.Empty,
+                false);
+        }
+
+        if (magic.SequenceEqual(MagicV4))
+        {
+            if (jfs.Length < 176)
+            {
+                return default;
+            }
+            Span<byte> fixedRest = stackalloc byte[164]; // offsets [8..171]
+            ReadExact(jfs, fixedRest);
+            var origLen = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(0, 8));
+            var ticks = BinaryPrimitives.ReadInt64LittleEndian(fixedRest.Slice(8, 8));
+            var txId = new Guid(fixedRest.Slice(16, 16));
+            var kind = (UndoJournalKind)BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(32, 4));
+            var batchNum = (int)BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(36, 4));
+            var volSerial = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(40, 8));
+            var fidLow = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(48, 8));
+            var fidHigh = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(56, 8));
+            var preSeq = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(64, 8));
+            var preFileGuid = new Guid(fixedRest.Slice(72, 16));
+            var preDataGuid = new Guid(fixedRest.Slice(88, 16));
+            var preLogGuid = new Guid(fixedRest.Slice(104, 16));
+            var expPostFileGuid = new Guid(fixedRest.Slice(120, 16));
+            var expBatchLogGuid = new Guid(fixedRest.Slice(136, 16));
+            var hdrFlags = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(152, 4));
+            var pathLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(156, 4));
+            var origPathLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(160, 4));
+
+            if (pathLen > 65536 || origPathLen > 65536 || jfs.Length < 176L + pathLen + origPathLen)
+            {
+                return default;
+            }
+
+            var varLen = (int)(pathLen + origPathLen);
+            var headerBuf = new byte[172 + varLen + 4];
+            magic.CopyTo(headerBuf.AsSpan(0, 8));
+            fixedRest.CopyTo(headerBuf.AsSpan(8, 164));
+            ReadExact(jfs, headerBuf.AsSpan(172, varLen + 4));
+
+            var stored = BinaryPrimitives.ReadUInt32LittleEndian(headerBuf.AsSpan(172 + varLen, 4));
+            var computed = VhdxChecksums.ComputeCrc32C(headerBuf.AsSpan(0, 172 + varLen));
+            if (stored != computed)
+            {
+                return default;
+            }
+
+            var targetPath = pathLen > 0 ? Encoding.UTF8.GetString(headerBuf, 172, (int)pathLen) : null;
+            var origPath = origPathLen > 0 ? Encoding.UTF8.GetString(headerBuf, 172 + (int)pathLen, (int)origPathLen) : targetPath;
+            var created = ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks
+                ? new DateTimeOffset(ticks, TimeSpan.Zero)
+                : DateTimeOffset.MinValue;
+            return new ParsedHeader(
+                true,
+                origLen,
+                targetPath,
+                origPath,
+                created,
+                txId,
+                kind,
+                batchNum,
+                new FileIdentityInfo(volSerial, fidLow, fidHigh),
+                preSeq,
+                preFileGuid,
+                preDataGuid,
+                preLogGuid,
+                expPostFileGuid,
+                expBatchLogGuid,
+                (hdrFlags & HeaderFlagRequireCompletionSeal) != 0);
         }
 
         return default;

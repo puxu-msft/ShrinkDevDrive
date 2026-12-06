@@ -10,7 +10,39 @@ public enum ShrinkResumePhase
     Stage1RelocatingContainers,
     Stage1CommittingMetadata,
     Stage2CompactingHost,
-    Stage2TruncatingTail
+    Stage2TruncatingTail,
+    Stage1IsolatingTarget,
+    Stage2RotatingHeader
+}
+
+/// <summary>
+/// Thrown when Stage 2 host compaction or tail truncation fails AFTER Stage 1 has already
+/// durably committed and retired its Stage 1 Undo Journal (SR-03 &amp; R2-09).
+/// Callers MUST NOT treat this as a rolled-back Stage 1 or blindly remount the VHDX;
+/// the Stage 2 checkpoint remains on disk for safe inspection or '--resume'.
+/// </summary>
+public sealed class Stage2CompactionFailedException : InvalidOperationException
+{
+    public const string DefaultErrorCode = "STAGE2_COMPACTION_FAILED";
+
+    public string ErrorCode => DefaultErrorCode;
+    public string CheckpointPath { get; }
+    public string VhdxPath { get; }
+    public bool Stage1AlreadyCommitted => true;
+    public int CommittedStage2Batches { get; }
+
+    public Stage2CompactionFailedException(
+        string checkpointPath,
+        string vhdxPath,
+        int committedStage2Batches,
+        string message,
+        Exception? innerException = null)
+        : base(message, innerException)
+    {
+        CheckpointPath = checkpointPath;
+        VhdxPath = vhdxPath;
+        CommittedStage2Batches = committedStage2Batches;
+    }
 }
 
 public sealed record ShrinkResumeMountMetadata(
@@ -144,7 +176,10 @@ public sealed record ShrinkResumeCheckpoint(
     string? IsolatedWorkingVhdxPath = null,
     int Stage2CommittedBatchNumber = 0,
     ulong ExpectedTruncatedHostFileLength = 0,
-    string? PendingCleanupJournalPath = null)
+    string? PendingCleanupJournalPath = null,
+    Guid PendingFileWriteGuid = default,
+    ulong PendingSequenceNumber = 0,
+    long RequiredUndoJournalLengthBytes = 0)
 {
     public const int CurrentVersion = 1;
     public const string DefaultFileExtension = ".shrink-resume.json";
@@ -223,6 +258,20 @@ public sealed record ShrinkResumeCheckpoint(
         }
 
         File.Move(tmpPath, fullPath, overwrite: true);
+
+        // SR-03: Flush parent directory metadata (best-effort on Windows) and verify the replaced
+        // directory entry is immediately visible and readable before any caller deletes a superseded WAL.
+        if (!string.IsNullOrEmpty(dir))
+        {
+            FileIdentityHelper.TryFlushDirectoryMetadata(dir);
+        }
+
+        using var verifyFs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (verifyFs.Length != jsonBytes.Length)
+        {
+            throw new IOException(
+                $"Persisted resume checkpoint '{fullPath}' verification failed (length={verifyFs.Length}, expected={jsonBytes.Length}).");
+        }
     }
 
     public static ShrinkResumeCheckpoint Load(string checkpointPath)
@@ -272,18 +321,53 @@ public sealed record ShrinkResumeCheckpoint(
         var diffs = new List<string>();
         var h = vhdx.ActiveHeader;
 
-        if (TargetFileIdentity.IsValid && vhdx.FileIdentity.IsValid && !TargetFileIdentity.Matches(vhdx.FileIdentity))
+        if (TargetFileIdentity.IsValid)
         {
-            diffs.Add($"FileIdentity expected ({TargetFileIdentity}) but found ({vhdx.FileIdentity})");
+            if (!vhdx.FileIdentity.IsValid)
+            {
+                diffs.Add($"FileIdentity expected ({TargetFileIdentity}) but live handle identity could not be read");
+            }
+            else if (!TargetFileIdentity.Matches(vhdx.FileIdentity))
+            {
+                diffs.Add($"FileIdentity expected ({TargetFileIdentity}) but found ({vhdx.FileIdentity})");
+            }
         }
-        if (h.SequenceNumber != ExpectedSequenceNumber)
+
+        // R2-01 & SR-08: When an anchored header rotation is pending (Stage2RotatingHeader or Stage2TruncatingTail
+        // pre-truncate barrier), accept the pre-rotation state, the mid-rotation single-slot state (seq+1, PendingFileWriteGuid),
+        // or the completed rotation state (PendingSequenceNumber, PendingFileWriteGuid).
+        var allowsPendingRotation = PendingFileWriteGuid != Guid.Empty
+            && PendingSequenceNumber > ExpectedSequenceNumber
+            && Phase is ShrinkResumePhase.Stage2RotatingHeader or ShrinkResumePhase.Stage2TruncatingTail;
+
+        var matchedPreRotation = h.SequenceNumber == ExpectedSequenceNumber
+            && h.FileWriteGuid == ExpectedFileWriteGuid;
+        var matchedPendingRotation = allowsPendingRotation
+            && h.FileWriteGuid == PendingFileWriteGuid
+            && (h.SequenceNumber == ExpectedSequenceNumber + 1 || h.SequenceNumber == PendingSequenceNumber);
+
+        if (!matchedPreRotation && !matchedPendingRotation)
         {
-            diffs.Add($"SequenceNumber expected {ExpectedSequenceNumber} but found {h.SequenceNumber}");
+            if (allowsPendingRotation)
+            {
+                diffs.Add(
+                    $"Header generation expected pre=({ExpectedSequenceNumber}, {ExpectedFileWriteGuid}) " +
+                    $"or pending=({ExpectedSequenceNumber + 1}/{PendingSequenceNumber}, {PendingFileWriteGuid}) " +
+                    $"but found ({h.SequenceNumber}, {h.FileWriteGuid})");
+            }
+            else
+            {
+                if (h.SequenceNumber != ExpectedSequenceNumber)
+                {
+                    diffs.Add($"SequenceNumber expected {ExpectedSequenceNumber} but found {h.SequenceNumber}");
+                }
+                if (h.FileWriteGuid != ExpectedFileWriteGuid)
+                {
+                    diffs.Add($"FileWriteGuid expected {ExpectedFileWriteGuid} but found {h.FileWriteGuid}");
+                }
+            }
         }
-        if (h.FileWriteGuid != ExpectedFileWriteGuid)
-        {
-            diffs.Add($"FileWriteGuid expected {ExpectedFileWriteGuid} but found {h.FileWriteGuid}");
-        }
+
         if (h.DataWriteGuid != ExpectedDataWriteGuid)
         {
             diffs.Add($"DataWriteGuid expected {ExpectedDataWriteGuid} but found {h.DataWriteGuid}");

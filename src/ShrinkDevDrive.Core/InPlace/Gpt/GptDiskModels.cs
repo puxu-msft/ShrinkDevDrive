@@ -43,7 +43,11 @@ public sealed record ProtectiveMbrInfo(
     bool HasGptProtectivePartition,
     byte PartitionType,
     uint StartingLba,
-    uint SizeInLba);
+    uint SizeInLba,
+    int ProtectivePartitionCount = 1,
+    int NonEmptyNonProtectivePartitionCount = 0,
+    bool HasNonZeroOtherMbrSlots = false,
+    byte ProtectiveBootIndicator = 0);
 
 public sealed record GptDiskLayout(
     uint LogicalSectorSizeBytes,

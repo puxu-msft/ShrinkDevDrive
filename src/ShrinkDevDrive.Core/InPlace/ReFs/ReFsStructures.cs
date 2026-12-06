@@ -1,4 +1,129 @@
+using System.Collections;
+
 namespace ShrinkDevDrive.Core.InPlace.ReFs;
+
+/// <summary>
+/// Compact, fixed-memory bitset representing visited physical bands (e.g., 1,048,576 bands on a 64 TiB volume
+/// occupy only 128 KiB total with O(1) Add/Contains and zero GC reference overhead, SR-04).
+/// </summary>
+internal sealed class BandBitSet : IReadOnlySet<ulong>
+{
+    private const ulong MaxBitsetBands = 16_777_216UL; // 2 MiB hard upper bound
+    private readonly ulong[] _words;
+    private readonly ulong _capacityBands;
+    private HashSet<ulong>? _overflow;
+    private int _count;
+
+    public BandBitSet(ulong totalBands)
+    {
+        _capacityBands = Math.Min(Math.Max(totalBands, 64UL), MaxBitsetBands);
+        _words = new ulong[(_capacityBands + 63UL) / 64UL];
+    }
+
+    public int Count => _count;
+
+    public bool Add(ulong band)
+    {
+        if (band < _capacityBands)
+        {
+            var wordIdx = (int)(band >> 6);
+            var mask = 1UL << (int)(band & 63);
+            if ((_words[wordIdx] & mask) != 0)
+            {
+                return false;
+            }
+            _words[wordIdx] |= mask;
+            _count++;
+            return true;
+        }
+
+        _overflow ??= [];
+        if (_overflow.Add(band))
+        {
+            _count++;
+            return true;
+        }
+        return false;
+    }
+
+    public bool Contains(ulong item)
+    {
+        if (item < _capacityBands)
+        {
+            return (_words[(int)(item >> 6)] & (1UL << (int)(item & 63))) != 0;
+        }
+        return _overflow is not null && _overflow.Contains(item);
+    }
+
+    public IEnumerator<ulong> GetEnumerator()
+    {
+        for (var w = 0; w < _words.Length; w++)
+        {
+            var word = _words[w];
+            while (word != 0)
+            {
+                var tz = System.Numerics.BitOperations.TrailingZeroCount(word);
+                yield return ((ulong)w << 6) | (uint)tz;
+                word &= word - 1;
+            }
+        }
+        if (_overflow is not null)
+        {
+            foreach (var b in _overflow)
+            {
+                yield return b;
+            }
+        }
+    }
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    public bool IsProperSubsetOf(IEnumerable<ulong> other)
+    {
+        var otherSet = other as ISet<ulong> ?? new HashSet<ulong>(other);
+        return _count < otherSet.Count && IsSubsetOf(otherSet);
+    }
+
+    public bool IsProperSupersetOf(IEnumerable<ulong> other)
+    {
+        var otherSet = other as ISet<ulong> ?? new HashSet<ulong>(other);
+        return _count > otherSet.Count && IsSupersetOf(otherSet);
+    }
+
+    public bool IsSubsetOf(IEnumerable<ulong> other)
+    {
+        var otherSet = other as ISet<ulong> ?? new HashSet<ulong>(other);
+        foreach (var b in this)
+        {
+            if (!otherSet.Contains(b)) return false;
+        }
+        return true;
+    }
+
+    public bool IsSupersetOf(IEnumerable<ulong> other)
+    {
+        foreach (var b in other)
+        {
+            if (!Contains(b)) return false;
+        }
+        return true;
+    }
+
+    public bool Overlaps(IEnumerable<ulong> other)
+    {
+        foreach (var b in other)
+        {
+            if (Contains(b)) return true;
+        }
+        return false;
+    }
+
+    public bool SetEquals(IEnumerable<ulong> other)
+    {
+        var otherSet = other as ISet<ulong> ?? new HashSet<ulong>(other);
+        return _count == otherSet.Count && IsSubsetOf(otherSet);
+    }
+}
 
 public sealed record ReFsVbr(
     ulong SectorOffsetInVolume,
@@ -256,11 +381,17 @@ public sealed record ReFsVolumeSnapshot(
         Completeness == ReFsAuditCompleteness.ValidComplete
         && TotalChecksumsFailed == 0
         && ContainerTablesMatch
-        && AllSuperblocksConsistent;
+        && AllSuperblocksConsistent
+        && AllCheckpointsStructurallyValid
+        && (RebuiltToNonRebuiltClusterConflicts is null || RebuiltToNonRebuiltClusterConflicts.Count == 0)
+        && (CrossBandSegmentedPageErrors is null || CrossBandSegmentedPageErrors.Count == 0);
 
     internal List<ReFsCompactContainerEntry>? CompactContainerTable7 { get; init; }
     internal bool CompactContainerTable7SortedByCid { get; init; }
     internal Dictionary<ulong, (byte[] RawKey, byte[] RawValue)>? RetainedRawContainerRows { get; init; }
     internal IReadOnlyDictionary<int, List<ReFsBPlusPage>>? CollectedTreePages { get; init; }
     internal IReadOnlyDictionary<int, List<ulong>>? TreeVisitedPhysicalLcns { get; init; }
+    internal bool AllCheckpointsStructurallyValid { get; init; } = true;
+    internal IReadOnlySet<ulong>? RebuiltToNonRebuiltClusterConflicts { get; init; }
+    internal IReadOnlyList<string>? CrossBandSegmentedPageErrors { get; init; }
 }

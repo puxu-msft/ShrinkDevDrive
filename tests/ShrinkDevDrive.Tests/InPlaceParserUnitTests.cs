@@ -175,7 +175,7 @@ public sealed class InPlaceParserUnitTests
             File.WriteAllBytes(targetFile, original);
             var originalSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original));
 
-            using (var journal = UndoJournal.Create(journalFile, (ulong)original.Length))
+            using (var journal = UndoJournal.Create(journalFile, (ulong)original.Length, targetVhdxPath: targetFile))
             {
                 using var fs = new FileStream(targetFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 

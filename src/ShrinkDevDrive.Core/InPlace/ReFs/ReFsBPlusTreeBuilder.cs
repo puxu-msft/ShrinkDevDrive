@@ -39,26 +39,22 @@ public static class ReFsBPlusTreeBuilder
     private const int RowHeaderSize = 0x10;
     private const int PageRefSize = 0x30;
 
-    /// <summary>
-    /// Computes how many total 16 KiB pages a tree with the given sorted leaf rows will occupy,
-    /// using the exact same byte-accurate dynamic leaf &amp; internal packing algorithm as <see cref="Build"/>
-    /// (supports arbitrary separator key widths without hardcoded fan-out constants, SR-13).
-    /// </summary>
-    public static int EstimateTotalPages(
-        IReadOnlyList<ReFsBuiltLeafRow> sortedLeafRows,
-        int rootTableDescriptorLength) =>
-        EstimateTotalPages(sortedLeafRows, rootTableDescriptorLength, ReFsTreeKind.Generic);
+    private sealed record TreePackingPlan(
+        bool SingleRootLeaf,
+        List<List<ReFsBuiltLeafRow>> LeafGroups,
+        List<List<(int Start, int Count)>> NonRootInternalLevels,
+        int TotalPages);
 
-    public static int EstimateTotalPages(
+    /// <summary>
+    /// Computes the exact shared leaf + internal grouping plan for both <see cref="EstimateTotalPages"/> and <see cref="Build"/>.
+    /// Enforces strict fan-out convergence on every non-root internal level (nextLevelCount &lt; currentLevelCount),
+    /// rejecting non-converging wide-key layouts immediately with InvalidOperationException instead of looping (R2-06).
+    /// </summary>
+    private static TreePackingPlan PlanTreeStructure(
         IReadOnlyList<ReFsBuiltLeafRow> sortedLeafRows,
         int rootTableDescriptorLength,
         ReFsTreeKind treeKind)
     {
-        if (sortedLeafRows.Count == 0)
-        {
-            return 1;
-        }
-
         var rootNodeCapacity = PageSize - PageHeaderSize - rootTableDescriptorLength - NodeHeaderSize;
         var childNodeCapacity = PageSize - PageHeaderSize - NonRootTableDescSize - NodeHeaderSize;
         if (rootNodeCapacity <= 64 || childNodeCapacity <= 64)
@@ -66,9 +62,9 @@ public static class ReFsBPlusTreeBuilder
             throw new ArgumentOutOfRangeException(nameof(rootTableDescriptorLength), "Table descriptor exceeds page capacity.");
         }
 
-        if (FitsInSingleNode(sortedLeafRows, rootNodeCapacity))
+        if (sortedLeafRows.Count == 0 || FitsInSingleNode(sortedLeafRows, rootNodeCapacity))
         {
-            return 1;
+            return new TreePackingPlan(SingleRootLeaf: true, LeafGroups: [], NonRootInternalLevels: [], TotalPages: 1);
         }
 
         var leafGroups = PartitionLeafRows(sortedLeafRows, childNodeCapacity);
@@ -79,16 +75,32 @@ public static class ReFsBPlusTreeBuilder
             currentLevelSepKeyLens.Add(ComputeSeparatorKeyLength(group[^1], treeKind));
         }
 
+        var internalLevels = new List<List<(int Start, int Count)>>();
         while (true)
         {
             if (FitsInternalLevelInRoot(currentLevelSepKeyLens, rootNodeCapacity))
             {
-                totalPages += 1; // Root Internal page
-                return totalPages;
+                totalPages += 1; // Final Root Internal page
+                return new TreePackingPlan(
+                    SingleRootLeaf: false,
+                    LeafGroups: leafGroups,
+                    NonRootInternalLevels: internalLevels,
+                    TotalPages: totalPages);
             }
 
             var groups = PartitionInternalLevelByKeyLengths(currentLevelSepKeyLens, childNodeCapacity);
+            // R2-06: Strict convergence guard — every intermediate internal level MUST strictly reduce node count!
+            if (groups.Count >= currentLevelSepKeyLens.Count)
+            {
+                var maxKeyLen = currentLevelSepKeyLens.Count > 0 ? currentLevelSepKeyLens.Max() : 0;
+                throw new InvalidOperationException(
+                    $"B+ tree internal level cannot converge: {currentLevelSepKeyLens.Count} child page(s) partitioned into {groups.Count} parent group(s) " +
+                    $"due to wide separator keys (maxKeyLen={maxKeyLen} B, childInternalBudget={childNodeCapacity - 16} B, rootBudget={rootNodeCapacity - 16} B).");
+            }
+
+            internalLevels.Add(groups);
             totalPages += groups.Count;
+
             var nextSepKeyLens = new List<int>(groups.Count);
             foreach (var (start, count) in groups)
             {
@@ -97,6 +109,22 @@ public static class ReFsBPlusTreeBuilder
             currentLevelSepKeyLens = nextSepKeyLens;
         }
     }
+
+    /// <summary>
+    /// Computes how many total 16 KiB pages a tree with the given sorted leaf rows will occupy,
+    /// using the exact same shared byte-accurate dynamic leaf &amp; internal packing plan as <see cref="Build"/>
+    /// (supports arbitrary separator key widths and rejects non-converging wide keys, SR-13 &amp; R2-06).
+    /// </summary>
+    public static int EstimateTotalPages(
+        IReadOnlyList<ReFsBuiltLeafRow> sortedLeafRows,
+        int rootTableDescriptorLength) =>
+        EstimateTotalPages(sortedLeafRows, rootTableDescriptorLength, ReFsTreeKind.Generic);
+
+    public static int EstimateTotalPages(
+        IReadOnlyList<ReFsBuiltLeafRow> sortedLeafRows,
+        int rootTableDescriptorLength,
+        ReFsTreeKind treeKind) =>
+        PlanTreeStructure(sortedLeafRows, rootTableDescriptorLength, treeKind).TotalPages;
 
     public delegate (ulong LogicalLcn, ulong PhysicalLcn) PageLcnAllocator();
 
@@ -117,14 +145,9 @@ public static class ReFsBPlusTreeBuilder
         var allPages = new List<ReFsBuiltPage>();
         var rootDesc = (byte[])rootTableDescriptorTemplate.Clone();
 
-        var rootNodeCapacity = PageSize - PageHeaderSize - rootDesc.Length - NodeHeaderSize;
-        var childNodeCapacity = PageSize - PageHeaderSize - NonRootTableDescSize - NodeHeaderSize;
-        if (rootNodeCapacity <= 64 || childNodeCapacity <= 64)
-        {
-            throw new ArgumentOutOfRangeException(nameof(rootTableDescriptorTemplate), "Root table descriptor exceeds page capacity.");
-        }
+        var plan = PlanTreeStructure(sortedLeafRows, rootDesc.Length, treeKind);
 
-        if (sortedLeafRows.Count == 0 || FitsInSingleNode(sortedLeafRows, rootNodeCapacity))
+        if (plan.SingleRootLeaf)
         {
             BinaryPrimitives.WriteUInt64LittleEndian(rootDesc.AsSpan(0x18, 8), 0UL);
             BinaryPrimitives.WriteUInt64LittleEndian(rootDesc.AsSpan(0x20, 8), (ulong)sortedLeafRows.Count);
@@ -144,11 +167,9 @@ public static class ReFsBPlusTreeBuilder
             return new ReFsBuiltTree(rootPage, allPages, LeafPageCount: 1, InternalPageCount: 0);
         }
 
-        // Multi-level tree: pack leaves into non-root leaf pages
-        var leafGroups = PartitionLeafRows(sortedLeafRows, childNodeCapacity);
-        var currentLevelPages = new List<ReFsBuiltPage>(leafGroups.Count);
-
-        foreach (var group in leafGroups)
+        // Multi-level tree: execute the exact pre-validated grouping plan without risking page-pool exhaustion
+        var currentLevelPages = new List<ReFsBuiltPage>(plan.LeafGroups.Count);
+        foreach (var group in plan.LeafGroups)
         {
             var (logLcn, physLcn) = allocatePage();
             var leaf = BuildLeafPage(
@@ -169,15 +190,8 @@ public static class ReFsBPlusTreeBuilder
         var internalCount = 0;
         byte treeLevel = 1;
 
-        while (true)
+        foreach (var groups in plan.NonRootInternalLevels)
         {
-            var sepKeyLens = currentLevelPages.Select(p => p.MaxSeparatorKey.Length).ToList();
-            if (FitsInternalLevelInRoot(sepKeyLens, rootNodeCapacity))
-            {
-                break;
-            }
-
-            var groups = PartitionInternalLevelByKeyLengths(sepKeyLens, childNodeCapacity);
             var nextLevel = new List<ReFsBuiltPage>(groups.Count);
             foreach (var (start, count) in groups)
             {

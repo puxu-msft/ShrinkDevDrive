@@ -134,6 +134,10 @@ public sealed record VhdxLogSectorUpdate(
     ulong FileOffset,
     byte[] Sector4K);
 
+public sealed record VhdxLogZeroRange(
+    ulong FileOffset,
+    ulong ZeroLength);
+
 public sealed record VhdxParsedLogEntry(
     ulong LogRegionOffset,
     uint EntryLength,
@@ -143,4 +147,5 @@ public sealed record VhdxParsedLogEntry(
     ulong FlushedFileOffset,
     ulong LastFileOffset,
     bool IsChecksumValid,
-    IReadOnlyList<VhdxLogSectorUpdate> Sectors);
+    IReadOnlyList<VhdxLogSectorUpdate> Sectors,
+    IReadOnlyList<VhdxLogZeroRange>? ZeroRanges = null);

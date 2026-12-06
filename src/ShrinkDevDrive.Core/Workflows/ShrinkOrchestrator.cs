@@ -1224,7 +1224,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var stagingDir = string.IsNullOrWhiteSpace(options.StagingDirectory)
             ? targetDir
             : Path.GetFullPath(options.StagingDirectory);
-        var isCrossVolume = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
+        var isCrossVolume = !FileIdentityHelper.AreSameVolumeByHandle(targetDir, stagingDir);
 
         ulong? estimatedMinSafe = null;
         InPlaceShrinkPlanSummary? inPlaceSummary = null;
@@ -1922,7 +1922,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
             }
 
-            var isCrossVol = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
+            var isCrossVol = !FileIdentityHelper.AreSameVolumeByHandle(targetDir, stagingDir);
             var targetFree = _freeSpaceProvider(targetDir);
             var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
             var requiredTarget = prePlan.EstimatedRequiredTargetHostBytes;
@@ -2002,13 +2002,17 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 notes: notes,
                 shrinkRes: shrinkRes);
         }
-        catch (Exception ex) when (ex is not ShrinkPausedException and not SimulatedProcessCrashException)
+        catch (Exception ex) when (ex is not ShrinkPausedException
+                                    and not SimulatedProcessCrashException
+                                    and not Stage2CompactionFailedException)
         {
-            // ReFsInPlaceShrinker already ran PreRollbackCleanup + UndoJournal.Rollback; if source was originally attached,
-            // best-effort re-attach the byte-identical restored original VHDX and restore its mount points!
-            // IMPORTANT: Do NOT re-attach on ShrinkPausedException or SimulatedProcessCrashException, because attaching
-            // would mutate the VHDX header SequenceNumber/FileWriteGuid and invalidate the saved resume checkpoint fingerprint!
-            if (inspection.WasAlreadyAttached && detachedSource && File.Exists(fullPath))
+            // SR-03 & R2-09: ONLY best-effort re-attach the original VHDX when Stage 1 actually rolled back cleanly
+            // (i.e., NO pending checkpoint and NO pending Undo Journal remain on disk!).
+            // Never remount on Stage2CompactionFailedException (Stage 1 already committed!), ShrinkPausedException,
+            // SimulatedProcessCrashException, or when any unresolved transaction artifact remains on disk, because
+            // attaching would mutate the VHDX header SequenceNumber/FileWriteGuid and break safe resume/recovery!
+            var stage1CleanlyRolledBack = !File.Exists(checkpointPath) && !File.Exists(undoJournalPath);
+            if (stage1CleanlyRolledBack && inspection.WasAlreadyAttached && detachedSource && File.Exists(fullPath))
             {
                 TryBestEffortReattachRestoredOriginal(fullPath, originalMountPaths, options.RestoreDriveLetter, wasAutoAttach);
             }
@@ -2455,15 +2459,23 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // SR-25: Clear commit boundary — once ResizePartition mutates the NTFS partition, NO silent fallback
-        // to RebuildAndMigrate is allowed; any subsequent failure or cancellation reports exact partial-commit state!
-        _volume.ResizePartition(diskNum, dataPartition.PartitionNumber, desiredPartitionBytes, cancellationToken);
-        var partitionResized = true;
-        var vhdxResized = false;
-        notes.Add($"Shrank NTFS partition #{dataPartition.PartitionNumber} to {FormatBytes(desiredPartitionBytes)}.");
+        // SR-25: Record mutation intent BEFORE invoking ResizePartition!
+        // Once ResizePartition is initiated, the Storage provider may have already committed even if the call
+        // cancels, returns non-zero, or throws. NEVER fall back automatically to RebuildAndMigrate past this
+        // boundary — always read back actual live partition & VHDX sizes and report honest state!
+        var originalPartitionBytes = (ulong)Math.Max(0L, dataPartition.LengthBytes);
+        var originalVhdxVirtualBytes = beforeDisk.VirtualSizeBytes;
+        var resizePartitionIntentRecorded = true;
+        var resizePartitionReturned = false;
+        var vhdxResizeIntentRecorded = false;
+        var vhdxResizeReturned = false;
 
         try
         {
+            _volume.ResizePartition(diskNum, dataPartition.PartitionNumber, desiredPartitionBytes, cancellationToken);
+            resizePartitionReturned = true;
+            notes.Add($"Shrank NTFS partition #{dataPartition.PartitionNumber} to {FormatBytes(desiredPartitionBytes)}.");
+
             var volumes = _volume.EnumerateVolumesForDisk(diskNum, queryDevDrive: false);
             foreach (var vol in volumes)
             {
@@ -2485,8 +2497,9 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
 
             cancellationToken.ThrowIfCancellationRequested();
             var alignedTargetVirtual = AlignUp(options.TargetVirtualSizeBytes, 1024UL * 1024);
+            vhdxResizeIntentRecorded = true;
             _vhdx.Resize(fullPath, alignedTargetVirtual, resizeToSmallestSafe: false);
-            vhdxResized = true;
+            vhdxResizeReturned = true;
             notes.Add($"Resized VHDX virtual capacity to {FormatBytes(alignedTargetVirtual)}.");
 
             var compact = _vhdx.Compact(fullPath, zeroScan: true);
@@ -2512,11 +2525,61 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 }
             }
         }
-        catch (Exception ex) when (partitionResized)
+        catch (Exception ex) when (resizePartitionIntentRecorded)
         {
+            // SR-25: Read back actual live partition and VHDX sizes to report honest post-interruption state
+            // and strictly prevent automatic fallback to RebuildAndMigrate!
+            ulong? observedPartitionBytes = null;
+            ulong? observedVhdxVirtualBytes = null;
+            bool? observedAttached = null;
+
+            try
+            {
+                var liveVhdxInfo = _vhdx.GetInfo(fullPath);
+                observedVhdxVirtualBytes = liveVhdxInfo.VirtualSizeBytes;
+            }
+            catch
+            {
+                // Best-effort read-back; unknown state reported honestly below
+            }
+
+            try
+            {
+                var livePhys = _vhdx.TryGetPhysicalPath(fullPath);
+                observedAttached = !string.IsNullOrEmpty(livePhys);
+                if (!string.IsNullOrEmpty(livePhys))
+                {
+                    var liveDiskNum = _volume.ParseDiskNumber(livePhys);
+                    var liveLayout = _volume.GetDiskLayout(liveDiskNum);
+                    var livePart = liveLayout.Partitions.FirstOrDefault(p => p.PartitionNumber == dataPartition.PartitionNumber);
+                    if (livePart is not null)
+                    {
+                        observedPartitionBytes = (ulong)Math.Max(0L, livePart.LengthBytes);
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort read-back; unknown state reported honestly below
+            }
+
+            var partitionOutcome = observedPartitionBytes.HasValue
+                ? (observedPartitionBytes.Value < originalPartitionBytes
+                    ? $"committed ({FormatBytes(originalPartitionBytes)} -> {FormatBytes(observedPartitionBytes.Value)})"
+                    : $"unchanged at {FormatBytes(observedPartitionBytes.Value)}")
+                : (resizePartitionReturned ? $"returned for target {FormatBytes(desiredPartitionBytes)} (live read-back unavailable)" : "unknown (interrupted during ResizePartition; live read-back unavailable)");
+
+            var vhdxOutcome = observedVhdxVirtualBytes.HasValue
+                ? (observedVhdxVirtualBytes.Value < originalVhdxVirtualBytes
+                    ? $"committed ({FormatBytes(originalVhdxVirtualBytes)} -> {FormatBytes(observedVhdxVirtualBytes.Value)})"
+                    : $"unchanged at {FormatBytes(observedVhdxVirtualBytes.Value)}")
+                : (vhdxResizeReturned ? "returned (live read-back unavailable)" : (vhdxResizeIntentRecorded ? "unknown (interrupted during ResizeVirtualDisk)" : "not started"));
+
             var stateSummary =
-                $"NTFS in-place shrink was interrupted AFTER ResizePartition succeeded (partition #{dataPartition.PartitionNumber} already resized to {FormatBytes(desiredPartitionBytes)}, vhdxResized={vhdxResized}). " +
-                "Refusing automatic Rebuild fallback on a partially mutated disk. Re-inspect the disk (you may re-run shrink or expand the partition via Disk Management).";
+                $"NTFS in-place shrink was interrupted after ResizePartition mutation intent was recorded " +
+                $"(partition #{dataPartition.PartitionNumber}: {partitionOutcome}; VHDX capacity: {vhdxOutcome}; attached={observedAttached?.ToString() ?? "unknown"}). " +
+                "Refusing automatic RebuildAndMigrate fallback on a potentially mutated disk. Re-inspect the disk before taking recovery action.";
+
             if (ex is OperationCanceledException)
             {
                 throw new OperationCanceledException($"{stateSummary} Cause: {ex.Message}", ex, cancellationToken);
@@ -2594,7 +2657,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             : Path.GetFullPath(options.StagingDirectory);
         Directory.CreateDirectory(stagingDir);
 
-        var isCrossVolume = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
+        var isCrossVolume = !FileIdentityHelper.AreSameVolumeByHandle(targetDir, stagingDir);
         var targetFree = _freeSpaceProvider(targetDir);
         var stagingFree = isCrossVolume ? _freeSpaceProvider(stagingDir) : targetFree;
         var estimatedStagingBytes = EstimateStagingHostBytes(beforeDisk, sourceVolume.UsedBytes, options.TargetVirtualSizeBytes);

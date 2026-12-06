@@ -1213,12 +1213,12 @@ public sealed class Wave1StorageHardeningTests : IDisposable
         {
             uint f14 = b switch
             {
-                0 => 0x4001u,
+                0 => 0x0001u, // System fixed (VBR / Primary SUPB)
                 1 or 2 or 3 => 0x2000u,
-                4 => 0x4009u, // SmallAlloc pool
-                5 => 0x4001u, // System fixed (holds CHKP#0 & CHKP#1)
-                6 => 0x4000u, // ContainerAlloc pool
-                _ => 0x4001u  // oldLastBand
+                4 => 0x4001u, // SmallAlloc pool
+                5 => 0x0001u, // System fixed (holds CHKP#0 & CHKP#1)
+                6 => 0x4200u, // ContainerAlloc pool
+                _ => 0x0001u  // oldLastBand (System fixed tail Backup SUPB/VBR)
             };
             var key = new byte[16];
             BinaryPrimitives.WriteUInt64LittleEndian(key.AsSpan(0, 8), (b + 1) * 0x10);

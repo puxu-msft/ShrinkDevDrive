@@ -557,6 +557,17 @@ public sealed class ReFsScanPerformanceTests : IDisposable
             return (vlcn, plcn);
         }
 
+        // Root #0 (Object Table), Root #3 (Schema Table), Root #4 (Parent-Child Table) — required non-empty roots (SR-04)
+        var minimalDesc = new byte[0x50];
+        BinaryPrimitives.WriteUInt32LittleEndian(minimalDesc.AsSpan(0, 4), (uint)minimalDesc.Length);
+        var builtObj = ReFsBPlusTreeBuilder.Build([], minimalDesc, ReFsTreeKind.Generic, volSigU32, vClock, 0x02, AllocCaPage);
+        var builtSchema = ReFsBPlusTreeBuilder.Build([], minimalDesc, ReFsTreeKind.Generic, volSigU32, vClock, 0x01, AllocCaPage);
+        var builtParentChild = ReFsBPlusTreeBuilder.Build([], minimalDesc, ReFsTreeKind.Generic, volSigU32, vClock, 0x03, AllocCaPage);
+        foreach (var p in builtObj.AllPages.Concat(builtSchema.AllPages).Concat(builtParentChild.AllPages))
+        {
+            vhdx.Write(partOffset + p.PhysicalLcn * clusterSize, p.RawPage);
+        }
+
         // Root #11 (Integrity State)
         var r11Key = new byte[16];
         BinaryPrimitives.WriteUInt64LittleEndian(r11Key.AsSpan(8, 8), totalClusters);
@@ -606,8 +617,11 @@ public sealed class ReFsScanPerformanceTests : IDisposable
         // 4. Write CHKP#0 and CHKP#1 (13 root entries, valid CRC-32C self-checksum)
         var rootRefs = new Dictionary<int, ReFsPageReference>
         {
+            [0] = builtObj.RootPage.PageRef,
             [1] = builtMed.RootPage.PageRef,
             [2] = builtCa.RootPage.PageRef,
+            [3] = builtSchema.RootPage.PageRef,
+            [4] = builtParentChild.RootPage.PageRef,
             [7] = builtCt7.RootPage.PageRef,
             [8] = builtCt8.RootPage.PageRef,
             [10] = builtCi.RootPage.PageRef,
