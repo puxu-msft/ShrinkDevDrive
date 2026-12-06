@@ -434,7 +434,7 @@ public sealed partial class VolumeService : IVolumeService
         || (registeredPath.EndsWith(Path.GetFileName(normalizedFullPath), StringComparison.OrdinalIgnoreCase)
             && normalizedFullPath.EndsWith(registeredPath.TrimStart('\\', '?'), StringComparison.OrdinalIgnoreCase));
 
-    private const string StaticInitializeAndFormatScript = """
+    internal const string StaticInitializeAndFormatScript = """
         $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
         $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
@@ -457,12 +457,23 @@ public sealed partial class VolumeService : IVolumeService
         $part = New-Partition @partParams
         $partNum = $part.PartitionNumber
         $vol = $null
-        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        for ($attempt = 0; $attempt -lt 6; $attempt++) {
             try {
                 if ($attempt -gt 0) {
-                    Start-Sleep -Milliseconds (300 * $attempt)
-                    try { Update-HostStorageCache } catch {}
-                    $part = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum -ErrorAction Stop
+                    Start-Sleep -Milliseconds (500 * $attempt)
+                    $refreshed = $null
+                    for ($poll = 0; $poll -lt 20; $poll++) {
+                        if (($attempt -ge 2 -and $poll -eq 0) -or $poll -eq 2 -or $poll -eq 10) {
+                            try { Update-HostStorageCache } catch {}
+                        }
+                        $refreshed = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum -ErrorAction SilentlyContinue
+                        if ($null -ne $refreshed) { break }
+                        Start-Sleep -Milliseconds 150
+                    }
+                    if ($null -eq $refreshed) {
+                        $refreshed = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum -ErrorAction Stop
+                    }
+                    $part = $refreshed
                 }
                 $fmtParams = @{ Partition = $part; FileSystem = [string]$p.fileSystem; Confirm = $false; Force = $true }
                 if ($p.devDrive) { $fmtParams['DevDrive'] = $true }
@@ -471,7 +482,8 @@ public sealed partial class VolumeService : IVolumeService
                 $vol = Format-Volume @fmtParams
                 break
             } catch {
-                if ($attempt -eq 2 -or ($_.Exception.Message -notmatch 'Element not found|StorageWMI 2|Unspecified Error')) {
+                $errText = "$($_.Exception.Message) $($_.FullyQualifiedErrorId)"
+                if ($attempt -eq 5 -or ($errText -notmatch 'No matching MSFT_Partition|CmdletizationQuery_NotFound|Element not found|StorageWMI 2|Unspecified Error|not found')) {
                     throw
                 }
             }

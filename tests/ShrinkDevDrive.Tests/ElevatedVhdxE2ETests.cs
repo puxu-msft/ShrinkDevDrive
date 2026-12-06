@@ -15,6 +15,7 @@ using ShrinkDevDrive.Tests.Infrastructure;
 
 namespace ShrinkDevDrive.Tests;
 
+[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedVhdxE2ETests
 {
@@ -452,6 +453,7 @@ public sealed class ElevatedVhdxE2ETests
     }
 }
 
+[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedVhdxLocksAndDismountE2ETests
 {

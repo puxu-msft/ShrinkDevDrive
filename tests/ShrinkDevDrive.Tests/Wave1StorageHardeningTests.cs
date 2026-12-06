@@ -89,6 +89,41 @@ public sealed class Wave1StorageHardeningTests : IDisposable
             $"The following test method(s) are missing a valid [Trait(\"{TestLayers.TraitName}\", ...)] attribute:\n  - {string.Join("\n  - ", missing)}");
     }
 
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public void AllElevatedVhdxTestClasses_MustUseSequentialCollection()
+    {
+        var unserialized = new List<string>();
+        var assembly = typeof(Wave1StorageHardeningTests).Assembly;
+
+        foreach (var type in assembly.GetTypes())
+        {
+            var classLayers = ExtractLayerTraits(type.CustomAttributes).ToList();
+            var hasElevatedMethod = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+                .Any(m => m.CustomAttributes.Any(a => typeof(ElevatedFactAttribute).IsAssignableFrom(a.AttributeType))
+                    || ExtractLayerTraits(m.CustomAttributes).Any(l => l is TestLayers.ElevatedE2E or TestLayers.ElevatedDevDrive));
+
+            if (!hasElevatedMethod && !classLayers.Any(l => l is TestLayers.ElevatedE2E or TestLayers.ElevatedDevDrive))
+            {
+                continue;
+            }
+
+            var hasSequentialCollection = type.CustomAttributes.Any(a =>
+                a.AttributeType == typeof(CollectionAttribute)
+                && a.ConstructorArguments.Count == 1
+                && string.Equals(a.ConstructorArguments[0].Value as string, ElevatedVhdxSequentialCollection.Name, StringComparison.Ordinal));
+
+            if (!hasSequentialCollection)
+            {
+                unserialized.Add(type.Name);
+            }
+        }
+
+        Assert.True(
+            unserialized.Count == 0,
+            $"Elevated VHDX test class(es) missing [Collection(ElevatedVhdxSequentialCollection.Name)]: {string.Join(", ", unserialized)}");
+    }
+
     private static IEnumerable<string> ExtractLayerTraits(IEnumerable<CustomAttributeData> attrs)
     {
         foreach (var attr in attrs)
@@ -980,6 +1015,98 @@ public sealed class Wave1StorageHardeningTests : IDisposable
         BinaryPrimitives.WriteUInt16LittleEndian(unknownDesc.AsSpan(0x70, 2), 0x9999);
         Assert.Throws<InvalidDataException>(() =>
             ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(unknownDesc, 0x18000UL, 0x8000UL, 0x1000UL));
+    }
+
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Unit)]
+    public void BuildMediumAllocatorRootDescriptor_PreservesCrossBuildRegionFlagsAndBoundary_AndRejectsInvalidLayouts()
+    {
+        static byte[] MakeDesc(ulong origTotal, ulong s0, ulong l0, ushort t0, ulong s1, ulong l1, ushort t1)
+        {
+            var buf = new byte[0x98];
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0x30, 8), origTotal);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0x60, 8), s0);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0x68, 8), l0);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(0x70, 2), t0);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0x72, 8), s1);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0x7A, 8), l1);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(0x82, 2), t1);
+            buf[0x84] = 0xCA;
+            buf[0x90] = 0xFE;
+            buf[0x97] = 0x42;
+            return buf;
+        }
+
+        // 1. Windows Server 2025 (Build 26100) uses 0x0011 / 0x0111 — must be preserved verbatim (NOT rewritten to 0x0029/0x0129)
+        var win26100 = MakeDesc(0xFC000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0111);
+        var out26100 = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(win26100, 0x7C000UL, 0x40000UL, 0x2000UL);
+        Assert.Equal(0x7C000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26100.AsSpan(0x30, 8)));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(out26100.AsSpan(0x60, 8)));
+        Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26100.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0011, BinaryPrimitives.ReadUInt16LittleEndian(out26100.AsSpan(0x70, 2)));
+        Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26100.AsSpan(0x72, 8)));
+        Assert.Equal(0x74000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26100.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0x0111, BinaryPrimitives.ReadUInt16LittleEndian(out26100.AsSpan(0x82, 2)));
+        Assert.Equal(0xCA, out26100[0x84]);
+        Assert.Equal(0xFE, out26100[0x90]);
+        Assert.Equal(0x42, out26100[0x97]);
+
+        // 2. Windows 11 (Build 26300) uses 0x0029 / 0x0129, and non-default origLen0 boundary must also be preserved verbatim
+        var win26300CustomBoundary = MakeDesc(0x50000UL, 0UL, 0xC000UL, 0x0029, 0xC000UL, 0x44000UL, 0x0129);
+        var out26300 = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(win26300CustomBoundary, 0x28000UL, 0x10000UL, 0x1000UL);
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(out26300.AsSpan(0x60, 8)));
+        Assert.Equal(0xC000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26300.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0029, BinaryPrimitives.ReadUInt16LittleEndian(out26300.AsSpan(0x70, 2)));
+        Assert.Equal(0xC000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26300.AsSpan(0x72, 8)));
+        Assert.Equal(0x1C000UL, BinaryPrimitives.ReadUInt64LittleEndian(out26300.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0x0129, BinaryPrimitives.ReadUInt16LittleEndian(out26300.AsSpan(0x82, 2)));
+        Assert.Equal(0xCA, out26300[0x84]);
+        Assert.Equal(0x42, out26300[0x97]);
+
+        // 3. Single-entry source (origLen1 == 0) preserves origType0 and derives origType0 | 0x0100 if second region is needed
+        var singleEntry = MakeDesc(0x6000UL, 0UL, 0x6000UL, 0x0011, 0UL, 0UL, 0);
+        var outSingleShrunk = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(singleEntry, 0x4000UL, 0x2000UL, 0x100UL);
+        Assert.Equal(0x4000UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleShrunk.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0011, BinaryPrimitives.ReadUInt16LittleEndian(outSingleShrunk.AsSpan(0x70, 2)));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleShrunk.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16LittleEndian(outSingleShrunk.AsSpan(0x82, 2)));
+
+        var outSingleTwoRegion = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(singleEntry, 0xA000UL, 0x4000UL, 0x100UL);
+        Assert.Equal(0x6000UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleTwoRegion.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0011, BinaryPrimitives.ReadUInt16LittleEndian(outSingleTwoRegion.AsSpan(0x70, 2)));
+        Assert.Equal(0x6000UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleTwoRegion.AsSpan(0x72, 8)));
+        Assert.Equal(0x4000UL, BinaryPrimitives.ReadUInt64LittleEndian(outSingleTwoRegion.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0x0111, BinaryPrimitives.ReadUInt16LittleEndian(outSingleTwoRegion.AsSpan(0x82, 2)));
+
+        // 4. Empty template falls back to default 0x8000 / 0x0029 / 0x0129 while preserving trailing bytes
+        var emptyTemplate = MakeDesc(0UL, 0UL, 0UL, 0, 0UL, 0UL, 0);
+        var outEmpty = ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(emptyTemplate, 0x18000UL, 0x8000UL, 0x1000UL);
+        Assert.Equal(0x8000UL, BinaryPrimitives.ReadUInt64LittleEndian(outEmpty.AsSpan(0x68, 8)));
+        Assert.Equal((ushort)0x0029, BinaryPrimitives.ReadUInt16LittleEndian(outEmpty.AsSpan(0x70, 2)));
+        Assert.Equal(0x10000UL, BinaryPrimitives.ReadUInt64LittleEndian(outEmpty.AsSpan(0x7A, 8)));
+        Assert.Equal((ushort)0x0129, BinaryPrimitives.ReadUInt16LittleEndian(outEmpty.AsSpan(0x82, 2)));
+        Assert.Equal(0xCA, outEmpty[0x84]);
+
+        // 5. Malformed / mismatched layouts MUST still throw InvalidDataException
+        var mismatchedFlags = MakeDesc(0xFC000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0129);
+        Assert.Throws<InvalidDataException>(() =>
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(mismatchedFlags, 0x7C000UL, 0x40000UL, 0x1000UL));
+
+        var wrongHighByteType0 = MakeDesc(0xFC000UL, 0UL, 0x8000UL, 0x0111, 0x8000UL, 0xF4000UL, 0x0111);
+        Assert.Throws<InvalidDataException>(() =>
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(wrongHighByteType0, 0x7C000UL, 0x40000UL, 0x1000UL));
+
+        var nonContiguousStart1 = MakeDesc(0xFC000UL, 0UL, 0x8000UL, 0x0011, 0x9000UL, 0xF4000UL, 0x0111);
+        Assert.Throws<InvalidDataException>(() =>
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(nonContiguousStart1, 0x7C000UL, 0x40000UL, 0x1000UL));
+
+        var nonZeroStart0 = MakeDesc(0xFC000UL, 0x1000UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0111);
+        Assert.Throws<InvalidDataException>(() =>
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(nonZeroStart0, 0x7C000UL, 0x40000UL, 0x1000UL));
+
+        var totalMismatchExtraRegion = MakeDesc(0x180000UL, 0UL, 0x8000UL, 0x0011, 0x8000UL, 0xF4000UL, 0x0111);
+        Assert.Throws<InvalidDataException>(() =>
+            ReFsInPlaceShrinker.BuildMediumAllocatorRootDescriptor(totalMismatchExtraRegion, 0x7C000UL, 0x40000UL, 0x1000UL));
     }
 
     // -------------------------------------------------------------------------

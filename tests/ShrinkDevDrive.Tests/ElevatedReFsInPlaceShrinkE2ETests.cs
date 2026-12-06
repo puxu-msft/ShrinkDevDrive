@@ -18,6 +18,7 @@ using Xunit.Abstractions;
 
 namespace ShrinkDevDrive.Tests;
 
+[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
 {
@@ -919,6 +920,7 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
     }
 }
 
+[Collection(ElevatedVhdxSequentialCollection.Name)]
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
 public sealed class ElevatedReFsInPlaceResilienceE2ETests
 {

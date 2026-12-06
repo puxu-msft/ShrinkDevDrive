@@ -221,6 +221,7 @@ public sealed partial class ReFsInPlaceShrinker
         // SR-12: Verify existing Allocation Region Table shape before updating and preserve trailing bytes beyond 0x84!
         if (desc.Length >= 0x84)
         {
+            var origTotalClusters = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x30, 8));
             var origStart0 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x60, 8));
             var origLen0 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x68, 8));
             var origType0 = BinaryPrimitives.ReadUInt16LittleEndian(origTemplate.AsSpan(0x70, 2));
@@ -228,29 +229,44 @@ public sealed partial class ReFsInPlaceShrinker
             var origLen1 = BinaryPrimitives.ReadUInt64LittleEndian(origTemplate.AsSpan(0x7A, 8));
             var origType1 = BinaryPrimitives.ReadUInt16LittleEndian(origTemplate.AsSpan(0x82, 2));
 
-            var isEmptyTemplate = origLen0 == 0 && origType0 == 0 && origLen1 == 0 && origType1 == 0;
-            var isKnownTwoEntryLayout = origStart0 == 0 && origType0 == 0x0029
-                && (origLen1 == 0 || (origStart1 == origLen0 && origType1 == 0x0129));
+            var isEmptyTemplate = origStart0 == 0 && origLen0 == 0 && origType0 == 0
+                && origStart1 == 0 && origLen1 == 0 && origType1 == 0;
+            var regionSpanMatchesTotal = origTotalClusters == 0
+                || (origLen0 <= ulong.MaxValue - origLen1 && origLen0 + origLen1 == origTotalClusters);
+            var isKnownTwoEntryLayout = origStart0 == 0
+                && origLen0 > 0
+                && origType0 != 0
+                && (origType0 & 0xFF00) == 0
+                && (origLen1 == 0 || (origStart1 == origLen0 && origType1 == (ushort)(origType0 | 0x0100)))
+                && regionSpanMatchesTotal;
 
             if (!isEmptyTemplate && !isKnownTwoEntryLayout)
             {
                 throw new InvalidDataException(
                     $"Unrecognized MediumAlloc Root Descriptor Allocation Region Table at +0x60 " +
-                    $"(E0=[0x{origStart0:X}, len=0x{origLen0:X}, type=0x{origType0:X4}], E1=[0x{origStart1:X}, len=0x{origLen1:X}, type=0x{origType1:X4}]); refusing to overwrite unknown region layout.");
+                    $"(total=0x{origTotalClusters:X}, E0=[0x{origStart0:X}, len=0x{origLen0:X}, type=0x{origType0:X4}], E1=[0x{origStart1:X}, len=0x{origLen1:X}, type=0x{origType1:X4}]); refusing to overwrite unknown region layout.");
             }
+
+            // Preserve source volume region boundary and OS region type flags across Windows builds
+            // (e.g. Win11 Build 26300 uses 0x0029/0x0129, Windows Server 2025 Build 26100 uses 0x0011/0x0111).
+            var region0Boundary = isEmptyTemplate ? 0x8000UL : origLen0;
+            var region0Type = isEmptyTemplate ? (ushort)0x0029 : origType0;
+            var region1Type = isEmptyTemplate
+                ? (ushort)0x0129
+                : (origLen1 > 0 ? origType1 : (ushort)(origType0 | 0x0100));
 
             // Update ONLY the verified 36-byte Allocation Region Table [0x60..0x83], preserving any trailing bytes at >= 0x84 verbatim!
             desc.AsSpan(0x60, 0x24).Clear();
-            var region0Len = Math.Min(0x8000UL, newTotalClusters);
+            var region0Len = Math.Min(region0Boundary, newTotalClusters);
             BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x60, 8), 0UL);
             BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x68, 8), region0Len);
-            BinaryPrimitives.WriteUInt16LittleEndian(desc.AsSpan(0x70, 2), 0x0029);
+            BinaryPrimitives.WriteUInt16LittleEndian(desc.AsSpan(0x70, 2), region0Type);
 
             if (newTotalClusters > region0Len)
             {
                 BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x72, 8), region0Len);
                 BinaryPrimitives.WriteUInt64LittleEndian(desc.AsSpan(0x7A, 8), newTotalClusters - region0Len);
-                BinaryPrimitives.WriteUInt16LittleEndian(desc.AsSpan(0x82, 2), 0x0129);
+                BinaryPrimitives.WriteUInt16LittleEndian(desc.AsSpan(0x82, 2), region1Type);
             }
         }
 

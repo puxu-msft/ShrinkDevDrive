@@ -678,6 +678,135 @@ public sealed class Wave2SecurityAndHardeningTests : IDisposable
         Assert.Equal(0, doc.RootElement.GetProperty("preambleLength").GetInt32());
     }
 
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public void VolumeService_StaticInitializeAndFormatScript_RetriesTransientStorageWmiErrorsAndFailsFastOnNonTransient()
+    {
+        // Execute the REAL StaticInitializeAndFormatScript inside Windows PowerShell 5.1 with in-memory cmdlet mocks
+        // (zero disk I/O, zero real sleeps) to verify:
+        // 1. Transient StorageWMI 2 / Unspecified Error / CmdletizationQuery_NotFound (No matching MSFT_Partition)
+        //    are polled and retried up to 6 attempts with Update-HostStorageCache;
+        // 2. Non-transient errors fail immediately on the first attempt without retrying.
+        const string transientHarness = """
+            $ErrorActionPreference = 'Stop'
+            $script:formatCalls = 0
+            $script:getPartCalls = 0
+            $script:cacheUpdates = 0
+            function Start-Sleep { param([int]$Milliseconds) }
+            function Update-HostStorageCache { $script:cacheUpdates++ }
+            function Get-Disk { param([uint32]$Number, $ErrorAction) [PSCustomObject]@{ Number = $Number; IsOffline = $false; IsReadOnly = $false; PartitionStyle = 'GPT' } }
+            function Initialize-Disk { param([uint32]$Number, [string]$PartitionStyle) }
+            function New-Partition { param([uint32]$DiskNumber, [switch]$UseMaximumSize, [switch]$AssignDriveLetter) [PSCustomObject]@{ DiskNumber = $DiskNumber; PartitionNumber = 2 } }
+            function Get-Partition {
+                param([uint32]$DiskNumber, [uint32]$PartitionNumber, $ErrorAction)
+                $script:getPartCalls++
+                # Attempt 1: disappear for 3 polls then reappear after Update-HostStorageCache
+                if ($script:formatCalls -eq 1 -and $script:getPartCalls -le 3) { return $null }
+                # Attempt 2: stay invisible across all 20 silent polls so -ErrorAction Stop throws CmdletizationQuery_NotFound
+                if ($script:formatCalls -eq 2 -and $script:getPartCalls -le 25) {
+                    if ($ErrorAction -eq 'Stop') {
+                        Write-Error -Message 'No matching MSFT_Partition objects found by CIM query' -ErrorId 'CmdletizationQuery_NotFound,Get-Partition' -ErrorAction Stop
+                    }
+                    return $null
+                }
+                return [PSCustomObject]@{ DiskNumber = $DiskNumber; PartitionNumber = $PartitionNumber }
+            }
+            function Format-Volume {
+                param($Partition, [string]$FileSystem, [bool]$Confirm, [switch]$Force, [switch]$DevDrive, [string]$NewFileSystemLabel, [uint32]$AllocationUnitSize)
+                $script:formatCalls++
+                if ($script:formatCalls -eq 1) {
+                    Write-Error -Message "Unspecified Error`r`nElement not found." -ErrorId 'StorageWMI 2,Format-Volume' -ErrorAction Stop
+                }
+                if ($script:formatCalls -eq 2) {
+                    Write-Error -Message 'Unspecified Error' -ErrorId 'StorageWMI 2,Format-Volume' -ErrorAction Stop
+                }
+                if ($script:formatCalls -eq 3) {
+                    Write-Error -Message 'Volume not found' -ErrorId 'StorageWMI 2,Format-Volume' -ErrorAction Stop
+                }
+                return [PSCustomObject]@{ UniqueId = '\\?\Volume{11111111-2222-3333-4444-555555555555}\'; Path = '\\?\Volume{11111111-2222-3333-4444-555555555555}\'; DriveLetter = $null; FileSystem = $FileSystem }
+            }
+            $volJson = & ([scriptblock]::Create($env:SHRINKDEVDRIVE_TEST_TARGET_SCRIPT))
+            [PSCustomObject]@{
+                vol = ($volJson | ConvertFrom-Json)
+                formatCalls = $script:formatCalls
+                getPartCalls = $script:getPartCalls
+                cacheUpdates = $script:cacheUpdates
+            } | ConvertTo-Json -Compress
+            """;
+
+        var paramJson = JsonSerializer.Serialize(new
+        {
+            diskNumber = 9u,
+            fileSystem = "ReFS",
+            devDrive = false,
+            label = "RetryTest",
+            allocationUnitSize = 4096u,
+            assignDriveLetter = false
+        });
+
+        var encodedTransient = VolumeService.EncodeUtf8PowerShellScript(transientHarness);
+        var transientRun = VolumeService.RunProcess(
+            VolumeService.GetTrustedPowerShellPath(),
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedTransient],
+            throwOnError: true,
+            environmentOverrides: new Dictionary<string, string>
+            {
+                ["SHRINKDEVDRIVE_PS_PARAMS"] = paramJson,
+                ["SHRINKDEVDRIVE_TEST_TARGET_SCRIPT"] = VolumeService.StaticInitializeAndFormatScript
+            });
+
+        using (var doc = JsonDocument.Parse(transientRun.StdOut.Trim()))
+        {
+            Assert.Equal("ReFS", doc.RootElement.GetProperty("vol").GetProperty("FileSystem").GetString());
+            Assert.Equal(4, doc.RootElement.GetProperty("formatCalls").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("cacheUpdates").GetInt32() >= 2,
+                "Expected Update-HostStorageCache to be triggered during partition polling/retries.");
+        }
+
+        const string nonTransientHarness = """
+            $ErrorActionPreference = 'Stop'
+            $script:formatCalls = 0
+            function Start-Sleep { param([int]$Milliseconds) }
+            function Update-HostStorageCache { }
+            function Get-Disk { param([uint32]$Number, $ErrorAction) [PSCustomObject]@{ Number = $Number; IsOffline = $false; IsReadOnly = $false; PartitionStyle = 'GPT' } }
+            function Initialize-Disk { param([uint32]$Number, [string]$PartitionStyle) }
+            function New-Partition { param([uint32]$DiskNumber, [switch]$UseMaximumSize, [switch]$AssignDriveLetter) [PSCustomObject]@{ DiskNumber = $DiskNumber; PartitionNumber = 2 } }
+            function Get-Partition { param([uint32]$DiskNumber, [uint32]$PartitionNumber, $ErrorAction) [PSCustomObject]@{ DiskNumber = $DiskNumber; PartitionNumber = $PartitionNumber } }
+            function Format-Volume {
+                param($Partition, [string]$FileSystem, [bool]$Confirm, [switch]$Force, [switch]$DevDrive, [string]$NewFileSystemLabel, [uint32]$AllocationUnitSize)
+                $script:formatCalls++
+                Write-Error -Message 'Access is denied' -ErrorId 'PermissionDenied,Format-Volume' -ErrorAction Stop
+            }
+            $errMsg = $null
+            try {
+                & ([scriptblock]::Create($env:SHRINKDEVDRIVE_TEST_TARGET_SCRIPT)) | Out-Null
+            } catch {
+                $errMsg = $_.Exception.Message
+            }
+            [PSCustomObject]@{
+                formatCalls = $script:formatCalls
+                errMsg = $errMsg
+            } | ConvertTo-Json -Compress
+            """;
+
+        var encodedNonTransient = VolumeService.EncodeUtf8PowerShellScript(nonTransientHarness);
+        var nonTransientRun = VolumeService.RunProcess(
+            VolumeService.GetTrustedPowerShellPath(),
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedNonTransient],
+            throwOnError: true,
+            environmentOverrides: new Dictionary<string, string>
+            {
+                ["SHRINKDEVDRIVE_PS_PARAMS"] = paramJson,
+                ["SHRINKDEVDRIVE_TEST_TARGET_SCRIPT"] = VolumeService.StaticInitializeAndFormatScript
+            });
+
+        using (var doc = JsonDocument.Parse(nonTransientRun.StdOut.Trim()))
+        {
+            Assert.Equal(1, doc.RootElement.GetProperty("formatCalls").GetInt32());
+            Assert.Contains("Access is denied", doc.RootElement.GetProperty("errMsg").GetString(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // SR-25: NTFS In-Place Post-ResizePartition No-Fallback & Cancellation Propagation
     // -------------------------------------------------------------------------
