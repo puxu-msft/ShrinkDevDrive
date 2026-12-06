@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ShrinkDevDrive.Core.InPlace.Vhdx;
@@ -8,7 +10,7 @@ namespace ShrinkDevDrive.Core.InPlace.Vhdx;
 /// Supports strict read-only open with FileShare.ReadWrite | FileShare.Delete so live mounted VHDX files
 /// can be inspected safely without writing a single byte or disturbing mount state.
 /// </summary>
-public sealed class VhdxRawDisk : IVirtualBlockDevice
+public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevice
 {
     public const ulong OneMiB = 1024UL * 1024UL;
     public const ulong Header1Offset = 0x10000;
@@ -40,6 +42,21 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
 
     private const int LogSectorSize = 4096;
     private const ulong MaxVhdxVirtualDiskSizeBytes = 64UL * 1024 * 1024 * 1024 * 1024; // 64 TiB [MS-VHDX] limit
+    private const int ReadCacheBlockSize = 2 * 1024 * 1024; // 2 MiB sequential read-ahead cache window
+    private const ulong ReadCacheBlockMask = ~((ulong)ReadCacheBlockSize - 1UL);
+    private const int ReadCacheSlotCount = 16; // Up to 32 MiB pooled LRU cache
+
+    private static readonly ArrayPool<byte> ReadCachePool = ArrayPool<byte>.Create(
+        maxArrayLength: ReadCacheBlockSize,
+        maxArraysPerBucket: 64);
+
+    private struct ReadCacheSlot
+    {
+        public ulong SlotOffset;
+        public int ValidLength;
+        public ulong LastUsedTick;
+        public byte[]? Buffer;
+    }
 
     private static ReadOnlySpan<byte> FileTypeSignature => "vhdxfile"u8;
     private static ReadOnlySpan<byte> HeaderSignature => "head"u8;
@@ -53,6 +70,11 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
     private readonly ulong[] _bat;
     private readonly HashSet<int> _dirtyBatSectors = [];
     private readonly List<VhdxMetadataEntry> _metadataEntries;
+    private readonly ReadCacheSlot[] _cacheSlots = new ReadCacheSlot[ReadCacheSlotCount];
+    private ulong _cacheTick;
+    private long _hostFileReadCount;
+    private long _readCacheHitCount;
+    private long _readCacheMissCount;
 
     private ulong _virtualDiskSizeBytes;
     private ulong _batRegionOffset;
@@ -89,6 +111,9 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
     public VhdxHeaderInfo ActiveHeader => _activeHeader;
     public bool HasPendingLog => _activeHeader.LogGuid != Guid.Empty;
     public ulong HostFileSizeBytes => (ulong)_stream.Length;
+    internal long HostFileReadCount => _hostFileReadCount;
+    internal long ReadCacheHitCount => _readCacheHitCount;
+    internal long ReadCacheMissCount => _readCacheMissCount;
 
     /// <summary>
     /// Returns all [Start, End) host-file intervals occupied by [MS-VHDX] system regions
@@ -158,105 +183,113 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         FilePath = filePath;
         _stream = stream;
         IsReadOnly = isReadOnly;
+        for (var i = 0; i < _cacheSlots.Length; i++)
+        {
+            _cacheSlots[i].SlotOffset = ulong.MaxValue;
+            _cacheSlots[i].ValidLength = 0;
+        }
         FileIdentity = FileIdentityHelper.GetFromHandle(stream.SafeFileHandle);
 
-        Span<byte> idBlock = stackalloc byte[520];
-        ReadExactFile(0, idBlock);
-        if (!idBlock.Slice(0, 8).SequenceEqual(FileTypeSignature))
+        try
         {
-            throw new InvalidDataException($"File '{filePath}' does not start with [MS-VHDX] 'vhdxfile' signature.");
+            Span<byte> idBlock = stackalloc byte[520];
+            ReadExactFile(0, idBlock);
+            if (!idBlock.Slice(0, 8).SequenceEqual(FileTypeSignature))
+            {
+                throw new InvalidDataException($"File '{filePath}' does not start with [MS-VHDX] 'vhdxfile' signature.");
+            }
+            Creator = Encoding.Unicode.GetString(idBlock.Slice(8, 512)).TrimEnd('\0');
+
+            _header1 = ParseHeader(1, Header1Offset);
+            _header2 = ParseHeader(2, Header2Offset);
+            _activeHeader = SelectActiveHeader(_header1, _header2);
+
+            _regionTable1 = ParseRegionTable(1, RegionTable1Offset);
+            _regionTable2 = ParseRegionTable(2, RegionTable2Offset);
+            var activeRegion = _regionTable1.IsChecksumValid && _regionTable1.IsValidSignature
+                ? _regionTable1
+                : _regionTable2.IsChecksumValid && _regionTable2.IsValidSignature
+                    ? _regionTable2
+                    : throw new InvalidDataException("Neither VHDX Region Table 1 nor Region Table 2 has a valid checksum.");
+
+            var batEntry = activeRegion.Entries.FirstOrDefault(e => e.Guid == BatRegionGuid)
+                ?? throw new InvalidDataException("VHDX Region Table is missing BAT region.");
+            var metaEntry = activeRegion.Entries.FirstOrDefault(e => e.Guid == MetadataRegionGuid)
+                ?? throw new InvalidDataException("VHDX Region Table is missing Metadata region.");
+
+            _batRegionOffset = batEntry.FileOffset;
+            _batRegionLength = batEntry.Length;
+            _metadataRegionOffset = metaEntry.FileOffset;
+            _metadataRegionLength = metaEntry.Length;
+
+            _metadataEntries = ParseMetadataTable(_metadataRegionOffset);
+
+            var fileParamsEntry = FindRequiredMetadata(FileParametersGuid);
+            Span<byte> fileParams = stackalloc byte[8];
+            ReadExactFile(_metadataRegionOffset + fileParamsEntry.RelativeOffset, fileParams);
+            BlockSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(fileParams.Slice(0, 4));
+            var fileParamFlags = BinaryPrimitives.ReadUInt32LittleEndian(fileParams.Slice(4, 4));
+            LeaveBlocksAllocated = (fileParamFlags & 0x1u) != 0;
+            HasParent = (fileParamFlags & 0x2u) != 0;
+
+            if (BlockSizeBytes < OneMiB || (BlockSizeBytes & (BlockSizeBytes - 1)) != 0)
+            {
+                throw new InvalidDataException($"Invalid VHDX BlockSize: {BlockSizeBytes}.");
+            }
+
+            var vdsEntry = FindRequiredMetadata(VirtualDiskSizeGuid);
+            _virtualDiskSizeMetadataFileOffset = _metadataRegionOffset + vdsEntry.RelativeOffset;
+            Span<byte> vdsBuf = stackalloc byte[8];
+            ReadExactFile(_virtualDiskSizeMetadataFileOffset, vdsBuf);
+            _virtualDiskSizeBytes = BinaryPrimitives.ReadUInt64LittleEndian(vdsBuf);
+
+            var logicalSectorEntry = FindRequiredMetadata(LogicalSectorSizeGuid);
+            Span<byte> secBuf = stackalloc byte[4];
+            ReadExactFile(_metadataRegionOffset + logicalSectorEntry.RelativeOffset, secBuf);
+            LogicalSectorSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(secBuf);
+
+            var physSectorEntry = _metadataEntries.FirstOrDefault(e => e.ItemId == PhysicalSectorSizeGuid);
+            if (physSectorEntry is not null)
+            {
+                ReadExactFile(_metadataRegionOffset + physSectorEntry.RelativeOffset, secBuf);
+                PhysicalSectorSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(secBuf);
+            }
+            else
+            {
+                PhysicalSectorSizeBytes = LogicalSectorSizeBytes;
+            }
+
+            var page83Entry = _metadataEntries.FirstOrDefault(e => e.ItemId == Page83DataGuid);
+            if (page83Entry is not null && page83Entry.Length >= 16)
+            {
+                Span<byte> guidBuf = stackalloc byte[16];
+                ReadExactFile(_metadataRegionOffset + page83Entry.RelativeOffset, guidBuf);
+                Page83Data = new Guid(guidBuf);
+            }
+            else
+            {
+                Page83Data = Guid.Empty;
+            }
+
+            ChunkRatio = ((1UL << 23) * LogicalSectorSizeBytes) / BlockSizeBytes;
+            if (ChunkRatio == 0)
+            {
+                throw new InvalidDataException("Computed VHDX ChunkRatio is zero.");
+            }
+
+            if (_batRegionLength % 8 != 0)
+            {
+                throw new InvalidDataException($"Invalid VHDX BAT region length: {_batRegionLength}.");
+            }
+
+            var batCount = (int)(_batRegionLength / 8);
+            _bat = new ulong[batCount];
+            ReadBatFromDisk(_bat);
         }
-        Creator = Encoding.Unicode.GetString(idBlock.Slice(8, 512)).TrimEnd('\0');
-
-        _header1 = ParseHeader(1, Header1Offset);
-        _header2 = ParseHeader(2, Header2Offset);
-        _activeHeader = SelectActiveHeader(_header1, _header2);
-
-        _regionTable1 = ParseRegionTable(1, RegionTable1Offset);
-        _regionTable2 = ParseRegionTable(2, RegionTable2Offset);
-        var activeRegion = _regionTable1.IsChecksumValid && _regionTable1.IsValidSignature
-            ? _regionTable1
-            : _regionTable2.IsChecksumValid && _regionTable2.IsValidSignature
-                ? _regionTable2
-                : throw new InvalidDataException("Neither VHDX Region Table 1 nor Region Table 2 has a valid checksum.");
-
-        var batEntry = activeRegion.Entries.FirstOrDefault(e => e.Guid == BatRegionGuid)
-            ?? throw new InvalidDataException("VHDX Region Table is missing BAT region.");
-        var metaEntry = activeRegion.Entries.FirstOrDefault(e => e.Guid == MetadataRegionGuid)
-            ?? throw new InvalidDataException("VHDX Region Table is missing Metadata region.");
-
-        _batRegionOffset = batEntry.FileOffset;
-        _batRegionLength = batEntry.Length;
-        _metadataRegionOffset = metaEntry.FileOffset;
-        _metadataRegionLength = metaEntry.Length;
-
-        _metadataEntries = ParseMetadataTable(_metadataRegionOffset);
-
-        var fileParamsEntry = FindRequiredMetadata(FileParametersGuid);
-        Span<byte> fileParams = stackalloc byte[8];
-        ReadExactFile(_metadataRegionOffset + fileParamsEntry.RelativeOffset, fileParams);
-        BlockSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(fileParams.Slice(0, 4));
-        var fileParamFlags = BinaryPrimitives.ReadUInt32LittleEndian(fileParams.Slice(4, 4));
-        LeaveBlocksAllocated = (fileParamFlags & 0x1u) != 0;
-        HasParent = (fileParamFlags & 0x2u) != 0;
-
-        if (BlockSizeBytes < OneMiB || (BlockSizeBytes & (BlockSizeBytes - 1)) != 0)
+        catch
         {
-            throw new InvalidDataException($"Invalid VHDX BlockSize: {BlockSizeBytes}.");
-        }
-
-        var vdsEntry = FindRequiredMetadata(VirtualDiskSizeGuid);
-        _virtualDiskSizeMetadataFileOffset = _metadataRegionOffset + vdsEntry.RelativeOffset;
-        Span<byte> vdsBuf = stackalloc byte[8];
-        ReadExactFile(_virtualDiskSizeMetadataFileOffset, vdsBuf);
-        _virtualDiskSizeBytes = BinaryPrimitives.ReadUInt64LittleEndian(vdsBuf);
-
-        var logicalSectorEntry = FindRequiredMetadata(LogicalSectorSizeGuid);
-        Span<byte> secBuf = stackalloc byte[4];
-        ReadExactFile(_metadataRegionOffset + logicalSectorEntry.RelativeOffset, secBuf);
-        LogicalSectorSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(secBuf);
-
-        var physSectorEntry = _metadataEntries.FirstOrDefault(e => e.ItemId == PhysicalSectorSizeGuid);
-        if (physSectorEntry is not null)
-        {
-            ReadExactFile(_metadataRegionOffset + physSectorEntry.RelativeOffset, secBuf);
-            PhysicalSectorSizeBytes = BinaryPrimitives.ReadUInt32LittleEndian(secBuf);
-        }
-        else
-        {
-            PhysicalSectorSizeBytes = LogicalSectorSizeBytes;
-        }
-
-        var page83Entry = _metadataEntries.FirstOrDefault(e => e.ItemId == Page83DataGuid);
-        if (page83Entry is not null && page83Entry.Length >= 16)
-        {
-            Span<byte> guidBuf = stackalloc byte[16];
-            ReadExactFile(_metadataRegionOffset + page83Entry.RelativeOffset, guidBuf);
-            Page83Data = new Guid(guidBuf);
-        }
-        else
-        {
-            Page83Data = Guid.Empty;
-        }
-
-        ChunkRatio = ((1UL << 23) * LogicalSectorSizeBytes) / BlockSizeBytes;
-        if (ChunkRatio == 0)
-        {
-            throw new InvalidDataException("Computed VHDX ChunkRatio is zero.");
-        }
-
-        if (_batRegionLength % 8 != 0)
-        {
-            throw new InvalidDataException($"Invalid VHDX BAT region length: {_batRegionLength}.");
-        }
-
-        var batBytes = new byte[_batRegionLength];
-        ReadExactFile(_batRegionOffset, batBytes);
-        var batCount = batBytes.Length / 8;
-        _bat = new ulong[batCount];
-        for (var i = 0; i < batCount; i++)
-        {
-            _bat[i] = BinaryPrimitives.ReadUInt64LittleEndian(batBytes.AsSpan(i * 8, 8));
+            ReleaseReadCacheBuffers();
+            throw;
         }
     }
 
@@ -269,7 +302,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 1024 * 1024,
+            bufferSize: 4096,
             FileOptions.RandomAccess);
         try
         {
@@ -291,7 +324,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             FileMode.Open,
             FileAccess.ReadWrite,
             FileShare.None,
-            bufferSize: 1024 * 1024,
+            bufferSize: 4096,
             FileOptions.RandomAccess);
         try
         {
@@ -616,6 +649,37 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var state = (VhdxBatPayloadState)(raw & 0x7UL);
         var hostOffset = raw & 0xFFFF_FFFF_FFF0_0000UL;
         return new VhdxBatBlockMapping(payloadBlockIndex, batIndex, state, hostOffset);
+    }
+
+    bool IHostOffsetResolvableDevice.TryGetHostFileOffset(ulong virtualOffset, out ulong hostFileOffset)
+        => TryGetHostFileOffset(virtualOffset, out hostFileOffset);
+
+    /// <summary>
+    /// Resolves a virtual disk byte offset to its physical host VHDX file offset when the backing
+    /// payload block is FullyPresent. Used by B+ tree readers to sort sibling page I/O by host offset.
+    /// </summary>
+    internal bool TryGetHostFileOffset(ulong virtualOffset, out ulong hostFileOffset)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (virtualOffset >= _virtualDiskSizeBytes)
+        {
+            hostFileOffset = 0;
+            return false;
+        }
+
+        var blockIndex = virtualOffset / BlockSizeBytes;
+        var offsetInBlock = virtualOffset % BlockSizeBytes;
+        var batIndex = PayloadBlockToBatIndex(blockIndex);
+        var raw = _bat[batIndex];
+        var state = (VhdxBatPayloadState)(raw & 0x7UL);
+        if (state != VhdxBatPayloadState.FullyPresent)
+        {
+            hostFileOffset = 0;
+            return false;
+        }
+
+        hostFileOffset = (raw & 0xFFFF_FFFF_FFF0_0000UL) + offsetInBlock;
+        return true;
     }
 
     public IEnumerable<VhdxBatBlockMapping> EnumeratePresentBlocks()
@@ -1089,6 +1153,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
         _stream.Flush(flushToDisk: true);
+        InvalidateAllReadCache();
     }
 
     /// <summary>
@@ -1142,6 +1207,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
 
         if (alignedEnd < (ulong)_stream.Length)
         {
+            InvalidateAllReadCache();
             _stream.SetLength((long)alignedEnd);
             _stream.Flush(flushToDisk: true);
         }
@@ -1433,17 +1499,12 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
 
     private void ReloadBatAndHeadersFromStream()
     {
+        InvalidateAllReadCache();
         _header1 = ParseHeader(1, Header1Offset);
         _header2 = ParseHeader(2, Header2Offset);
         _activeHeader = SelectActiveHeader(_header1, _header2);
 
-        var batBytes = new byte[_batRegionLength];
-        ReadExactFile(_batRegionOffset, batBytes);
-        var batCount = batBytes.Length / 8;
-        for (var i = 0; i < batCount; i++)
-        {
-            _bat[i] = BinaryPrimitives.ReadUInt64LittleEndian(batBytes.AsSpan(i * 8, 8));
-        }
+        ReadBatFromDisk(_bat);
         _batDirty = false;
         _dirtyBatSectors.Clear();
         _preWriteGuidBarrierApplied = false;
@@ -1565,6 +1626,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
                     }
                     onWalBarrier?.Invoke();
                 }
+                InvalidateAllReadCache();
                 _stream.SetLength((long)compPlan.ProjectedHostFileSizeBytes);
                 _stream.Flush(flushToDisk: true);
             }
@@ -1574,6 +1636,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             CommitMetadataBatAndHeaders(newVirtualDiskSizeBytes, onBeforeRawFileOverwrite, onWalBarrier);
         }
 
+        InvalidateAllReadCache();
         return new VhdxTruncateResult(
             OldVirtualDiskSizeBytes: oldVirtualSize,
             NewVirtualDiskSizeBytes: _virtualDiskSizeBytes,
@@ -1591,6 +1654,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
             return;
         }
         FlushBatAndHeaders(onBeforeRawFileOverwrite: null, onWalBarrier: null);
+        InvalidateAllReadCache();
     }
 
     public void FlushWithJournal(Action<ulong, byte[]>? onBeforeRawFileOverwrite, Action? onWalBarrier = null)
@@ -1598,6 +1662,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
         FlushBatAndHeaders(onBeforeRawFileOverwrite, onWalBarrier);
+        InvalidateAllReadCache();
     }
 
     public void ReadRawHostFile(ulong hostOffset, Span<byte> destination)
@@ -1690,6 +1755,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
                 faultInjectionHook);
             _batDirty = false;
             _dirtyBatSectors.Clear();
+            InvalidateAllReadCache();
             return;
         }
 
@@ -1711,6 +1777,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var newDataWriteGuid = rotateDataWriteGuid ? Guid.NewGuid() : _activeHeader.DataWriteGuid;
         WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty);
         _stream.Flush(flushToDisk: true);
+        InvalidateAllReadCache();
     }
 
     internal IReadOnlyList<int> GetDirtyBatSectorIndicesForTest() => _dirtyBatSectors.OrderBy(i => i).ToList();
@@ -2096,6 +2163,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         var alignedStart = AlignUp(currentEnd, OneMiB);
         var newEnd = alignedStart + BlockSizeBytes;
 
+        InvalidateReadCacheRange(currentEnd & ReadCacheBlockMask, newEnd - (currentEnd & ReadCacheBlockMask));
         _stream.SetLength((long)newEnd);
         var zeros = new byte[Math.Min(BlockSizeBytes, 4 * 1024 * 1024)];
         ulong written = 0;
@@ -2254,13 +2322,103 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         }
     }
 
+    private void ReadBatFromDisk(ulong[] target)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            ReadExactFileUncached(_batRegionOffset, MemoryMarshal.AsBytes(target.AsSpan()));
+            return;
+        }
+
+        var batBytes = new byte[_batRegionLength];
+        ReadExactFileUncached(_batRegionOffset, batBytes);
+        for (var i = 0; i < target.Length; i++)
+        {
+            target[i] = BinaryPrimitives.ReadUInt64LittleEndian(batBytes.AsSpan(i * 8, 8));
+        }
+    }
+
     private void ReadExactFile(ulong fileOffset, Span<byte> buffer)
+    {
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
+        // Large sequential reads (e.g. 16 MiB container relocation / BAT / log scans) bypass the 2 MiB metadata read cache
+        // so they do not evict hot B+ tree slots; writes always invalidate cache slots immediately so direct reads are coherent.
+        if (buffer.Length >= ReadCacheBlockSize / 2)
+        {
+            ReadExactFileUncached(fileOffset, buffer);
+            return;
+        }
+
+        var remaining = buffer.Length;
+        var dstPos = 0;
+        var curOffset = fileOffset;
+
+        while (remaining > 0)
+        {
+            var slotOffset = curOffset & ReadCacheBlockMask;
+            var inSlot = (int)(curOffset - slotOffset);
+            var chunk = Math.Min(remaining, ReadCacheBlockSize - inSlot);
+
+            var hitIdx = -1;
+            for (var i = 0; i < _cacheSlots.Length; i++)
+            {
+                if (_cacheSlots[i].ValidLength > 0 && _cacheSlots[i].SlotOffset == slotOffset)
+                {
+                    hitIdx = i;
+                    break;
+                }
+            }
+
+            if (hitIdx >= 0 && inSlot + chunk <= _cacheSlots[hitIdx].ValidLength)
+            {
+                ref var hit = ref _cacheSlots[hitIdx];
+                hit.LastUsedTick = ++_cacheTick;
+                _readCacheHitCount++;
+                hit.Buffer.AsSpan(inSlot, chunk).CopyTo(buffer.Slice(dstPos, chunk));
+            }
+            else
+            {
+                var victimIdx = hitIdx >= 0 ? hitIdx : SelectLruCacheVictim();
+                ref var slot = ref _cacheSlots[victimIdx];
+                slot.Buffer ??= ReadCachePool.Rent(ReadCacheBlockSize);
+
+                var hostLen = (ulong)_stream.Length;
+                if (curOffset > hostLen || (ulong)chunk > hostLen - curOffset)
+                {
+                    throw new EndOfStreamException(
+                        $"Unexpected EOF reading VHDX '{FilePath}' at offset 0x{curOffset:X} (needed {chunk} bytes, host length 0x{hostLen:X}).");
+                }
+
+                var toRead = (int)Math.Min((ulong)ReadCacheBlockSize, hostLen - slotOffset);
+                slot.SlotOffset = ulong.MaxValue;
+                slot.ValidLength = 0;
+                ReadExactFileUncached(slotOffset, slot.Buffer.AsSpan(0, toRead));
+                slot.SlotOffset = slotOffset;
+                slot.ValidLength = toRead;
+                slot.LastUsedTick = ++_cacheTick;
+                _readCacheMissCount++;
+
+                slot.Buffer.AsSpan(inSlot, chunk).CopyTo(buffer.Slice(dstPos, chunk));
+            }
+
+            curOffset += (ulong)chunk;
+            dstPos += chunk;
+            remaining -= chunk;
+        }
+    }
+
+    private void ReadExactFileUncached(ulong fileOffset, Span<byte> buffer)
     {
         _stream.Seek((long)fileOffset, SeekOrigin.Begin);
         var total = 0;
         while (total < buffer.Length)
         {
             var n = _stream.Read(buffer.Slice(total));
+            _hostFileReadCount++;
             if (n == 0)
             {
                 throw new EndOfStreamException(
@@ -2270,9 +2428,79 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         }
     }
 
+    private int SelectLruCacheVictim()
+    {
+        var victimIdx = 0;
+        var minTick = ulong.MaxValue;
+        for (var i = 0; i < _cacheSlots.Length; i++)
+        {
+            if (_cacheSlots[i].ValidLength == 0)
+            {
+                return i;
+            }
+            if (_cacheSlots[i].LastUsedTick < minTick)
+            {
+                minTick = _cacheSlots[i].LastUsedTick;
+                victimIdx = i;
+            }
+        }
+        return victimIdx;
+    }
+
+    private void InvalidateReadCacheRange(ulong offset, ulong length)
+    {
+        if (length == 0)
+        {
+            return;
+        }
+
+        var end = offset <= ulong.MaxValue - length ? offset + length : ulong.MaxValue;
+        for (var i = 0; i < _cacheSlots.Length; i++)
+        {
+            ref var slot = ref _cacheSlots[i];
+            if (slot.ValidLength > 0)
+            {
+                var slotStart = slot.SlotOffset;
+                var slotCapEnd = slotStart <= ulong.MaxValue - (ulong)ReadCacheBlockSize
+                    ? slotStart + (ulong)ReadCacheBlockSize
+                    : ulong.MaxValue;
+                if (slotStart < end && offset < slotCapEnd)
+                {
+                    slot.SlotOffset = ulong.MaxValue;
+                    slot.ValidLength = 0;
+                }
+            }
+        }
+    }
+
+    internal void InvalidateAllReadCache()
+    {
+        for (var i = 0; i < _cacheSlots.Length; i++)
+        {
+            _cacheSlots[i].SlotOffset = ulong.MaxValue;
+            _cacheSlots[i].ValidLength = 0;
+        }
+    }
+
+    private void ReleaseReadCacheBuffers()
+    {
+        for (var i = 0; i < _cacheSlots.Length; i++)
+        {
+            ref var slot = ref _cacheSlots[i];
+            slot.SlotOffset = ulong.MaxValue;
+            slot.ValidLength = 0;
+            if (slot.Buffer is not null)
+            {
+                ReadCachePool.Return(slot.Buffer);
+                slot.Buffer = null;
+            }
+        }
+    }
+
     private void WriteExactFile(ulong fileOffset, ReadOnlySpan<byte> buffer)
     {
         EnsureWritable();
+        InvalidateReadCacheRange(fileOffset, (ulong)buffer.Length);
         _stream.Seek((long)fileOffset, SeekOrigin.Begin);
         _stream.Write(buffer);
     }
@@ -2288,6 +2516,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice
         if (!_disposed)
         {
             _disposed = true;
+            ReleaseReadCacheBuffers();
             _stream.Dispose();
         }
     }

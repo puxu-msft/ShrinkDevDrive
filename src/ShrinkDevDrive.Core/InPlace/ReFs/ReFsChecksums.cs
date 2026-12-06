@@ -1,4 +1,8 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
 
 namespace ShrinkDevDrive.Core.InPlace.ReFs;
@@ -24,9 +28,9 @@ public sealed record ChecksumProbeMatch(
 /// <summary>
 /// Checksum primitives for ReFS 3.14:
 /// - VBR 16-bit rotate-right-1-then-add checksum
-/// - CRC-32C (Castagnoli)
-/// - CRC-64/NVME (Rocksoft polynomial 0xAD93D23594C93659 / reflected 0x9A6C9329AC4BC9B5)
-/// - CRC-64/ECMA-182 (reflected 0xC96C5795D7870F42)
+/// - CRC-32C (Castagnoli) — hardware SSE4.2 / ARM64 CRC32C with Slicing-by-8 fallback
+/// - CRC-64/NVME (Rocksoft polynomial 0xAD93D23594C93659 / reflected 0x9A6C9329AC4BC9B5) — Slicing-by-8
+/// - CRC-64/ECMA-182 (reflected 0xC96C5795D7870F42) — Slicing-by-8
 /// - SHA-256
 /// </summary>
 public static class ReFsChecksums
@@ -40,13 +44,14 @@ public static class ReFsChecksums
     // ECMA-182 (XZ) CRC-64 reflected polynomial (normal: 0x42F0E1EBA9EA3693)
     private const ulong Crc64EcmaReflectedPoly = 0xC96C5795D7870F42UL;
 
-    private static readonly uint[] Crc32CTable = BuildCrc32Table(Crc32CReflectedPoly);
-    private static readonly ulong[] Crc64NvmeTable = BuildCrc64Table(Crc64NvmeReflectedPoly);
-    private static readonly ulong[] Crc64EcmaTable = BuildCrc64Table(Crc64EcmaReflectedPoly);
+    // Flat lookup tables: 8 x 256 Slicing-by-8 for CRC-32C software fallback, 16 x 256 Slicing-by-16 for CRC-64
+    private static readonly uint[] Crc32CTables = BuildCrc32SlicingBy8Tables(Crc32CReflectedPoly);
+    private static readonly ulong[] Crc64NvmeTables = BuildCrc64SlicingBy16Tables(Crc64NvmeReflectedPoly);
+    private static readonly ulong[] Crc64EcmaTables = BuildCrc64SlicingBy16Tables(Crc64EcmaReflectedPoly);
 
-    private static uint[] BuildCrc32Table(uint poly)
+    private static uint[] BuildCrc32SlicingBy8Tables(uint poly)
     {
-        var table = new uint[256];
+        var tables = new uint[8 * 256];
         for (uint i = 0; i < 256; i++)
         {
             var crc = i;
@@ -54,14 +59,24 @@ public static class ReFsChecksums
             {
                 crc = (crc & 1) != 0 ? (crc >> 1) ^ poly : crc >> 1;
             }
-            table[i] = crc;
+            tables[i] = crc;
         }
-        return table;
+        for (var slice = 1; slice < 8; slice++)
+        {
+            var prevOff = (slice - 1) * 256;
+            var curOff = slice * 256;
+            for (var i = 0; i < 256; i++)
+            {
+                var prev = tables[prevOff + i];
+                tables[curOff + i] = (prev >> 8) ^ tables[prev & 0xFF];
+            }
+        }
+        return tables;
     }
 
-    private static ulong[] BuildCrc64Table(ulong poly)
+    private static ulong[] BuildCrc64SlicingBy16Tables(ulong poly)
     {
-        var table = new ulong[256];
+        var tables = new ulong[16 * 256];
         for (ulong i = 0; i < 256; i++)
         {
             var crc = i;
@@ -69,9 +84,19 @@ public static class ReFsChecksums
             {
                 crc = (crc & 1) != 0 ? (crc >> 1) ^ poly : crc >> 1;
             }
-            table[i] = crc;
+            tables[i] = crc;
         }
-        return table;
+        for (var slice = 1; slice < 16; slice++)
+        {
+            var prevOff = (slice - 1) * 256;
+            var curOff = slice * 256;
+            for (var i = 0; i < 256; i++)
+            {
+                var prev = tables[prevOff + i];
+                tables[curOff + i] = (prev >> 8) ^ tables[prev & 0xFF];
+            }
+        }
+        return tables;
     }
 
     /// <summary>
@@ -99,9 +124,95 @@ public static class ReFsChecksums
 
     public static uint UpdateCrc32C(uint crc, ReadOnlySpan<byte> data)
     {
-        for (var i = 0; i < data.Length; i++)
+        var offset = 0;
+        var len = data.Length;
+
+        if (Sse42.X64.IsSupported)
         {
-            crc = Crc32CTable[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+            ulong acc = crc;
+            ref var dataRef = ref MemoryMarshal.GetReference(data);
+            while (offset + 32 <= len)
+            {
+                acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset)));
+                acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 8)));
+                acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 16)));
+                acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 24)));
+                offset += 32;
+            }
+            while (offset + 8 <= len)
+            {
+                acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset)));
+                offset += 8;
+            }
+            crc = (uint)acc;
+        }
+
+        if (Sse42.IsSupported)
+        {
+            while (offset + 4 <= len)
+            {
+                crc = Sse42.Crc32(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)));
+                offset += 4;
+            }
+            while (offset < len)
+            {
+                crc = Sse42.Crc32(crc, data[offset++]);
+            }
+            return crc;
+        }
+
+        if (Crc32.Arm64.IsSupported)
+        {
+            while (offset + 8 <= len)
+            {
+                crc = Crc32.Arm64.ComputeCrc32C(crc, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8)));
+                offset += 8;
+            }
+            while (offset + 4 <= len)
+            {
+                crc = Crc32.ComputeCrc32C(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)));
+                offset += 4;
+            }
+            while (offset < len)
+            {
+                crc = Crc32.ComputeCrc32C(crc, data[offset++]);
+            }
+            return crc;
+        }
+
+        return UpdateCrc32CSoftwareSlicingBy8(crc, data.Slice(offset));
+    }
+
+    internal static uint UpdateCrc32CSoftwareSlicingBy8(uint crc, ReadOnlySpan<byte> data)
+    {
+        var len = data.Length;
+        var offset = 0;
+        ref var t = ref MemoryMarshal.GetArrayDataReference(Crc32CTables);
+        ref var dataRef = ref MemoryMarshal.GetReference(data);
+
+        while (offset + 8 <= len)
+        {
+            uint low = BitConverter.IsLittleEndian
+                ? crc ^ Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dataRef, offset))
+                : crc ^ BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));
+            uint high = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dataRef, offset + 4))
+                : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset + 4, 4));
+
+            crc = Unsafe.Add(ref t, (7 * 256) + (byte)low)
+                ^ Unsafe.Add(ref t, (6 * 256) + (byte)(low >> 8))
+                ^ Unsafe.Add(ref t, (5 * 256) + (byte)(low >> 16))
+                ^ Unsafe.Add(ref t, (4 * 256) + (byte)(low >> 24))
+                ^ Unsafe.Add(ref t, (3 * 256) + (byte)high)
+                ^ Unsafe.Add(ref t, (2 * 256) + (byte)(high >> 8))
+                ^ Unsafe.Add(ref t, (1 * 256) + (byte)(high >> 16))
+                ^ Unsafe.Add(ref t, (byte)(high >> 24));
+            offset += 8;
+        }
+
+        while (offset < len)
+        {
+            crc = Unsafe.Add(ref t, (byte)(crc ^ Unsafe.Add(ref dataRef, offset++))) ^ (crc >> 8);
         }
         return crc;
     }
@@ -114,40 +225,117 @@ public static class ReFsChecksums
     }
 
     public static ulong UpdateCrc64Nvme(ulong crc, ReadOnlySpan<byte> data)
-    {
-        for (var i = 0; i < data.Length; i++)
-        {
-            crc = Crc64NvmeTable[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-        }
-        return crc;
-    }
+        => UpdateCrc64SlicingBy8(crc, data, Crc64NvmeTables);
 
     public static ulong ComputeCrc64Nvme(ReadOnlySpan<byte> data, bool zeroInit)
     {
         var init = zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL;
-        var crc = UpdateCrc64Nvme(init, data);
+        var crc = UpdateCrc64SlicingBy8(init, data, Crc64NvmeTables);
         return zeroInit ? crc : ~crc;
     }
 
     public static ulong UpdateCrc64Ecma182(ulong crc, ReadOnlySpan<byte> data)
-    {
-        for (var i = 0; i < data.Length; i++)
-        {
-            crc = Crc64EcmaTable[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-        }
-        return crc;
-    }
+        => UpdateCrc64SlicingBy8(crc, data, Crc64EcmaTables);
 
     public static ulong ComputeCrc64Ecma182(ReadOnlySpan<byte> data, bool zeroInit)
     {
         var init = zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL;
-        var crc = UpdateCrc64Ecma182(init, data);
+        var crc = UpdateCrc64SlicingBy8(init, data, Crc64EcmaTables);
         return zeroInit ? crc : ~crc;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong UpdateCrc64SlicingBy8(ulong crc, ReadOnlySpan<byte> data, ulong[] tables)
+    {
+        var len = data.Length;
+        var offset = 0;
+        ref var t = ref MemoryMarshal.GetArrayDataReference(tables);
+        ref var dataRef = ref MemoryMarshal.GetReference(data);
+
+        if (BitConverter.IsLittleEndian)
+        {
+            while (offset + 16 <= len)
+            {
+                var low = crc ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset));
+                var high = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 8));
+
+                var r0 = Unsafe.Add(ref t, (15 * 256) + (int)(byte)low)
+                       ^ Unsafe.Add(ref t, (14 * 256) + (int)(byte)(low >> 8));
+                var r1 = Unsafe.Add(ref t, (13 * 256) + (int)(byte)(low >> 16))
+                       ^ Unsafe.Add(ref t, (12 * 256) + (int)(byte)(low >> 24));
+                var r2 = Unsafe.Add(ref t, (11 * 256) + (int)(byte)(low >> 32))
+                       ^ Unsafe.Add(ref t, (10 * 256) + (int)(byte)(low >> 40));
+                var r3 = Unsafe.Add(ref t, (9 * 256) + (int)(byte)(low >> 48))
+                       ^ Unsafe.Add(ref t, (8 * 256) + (int)(byte)(low >> 56));
+                var r4 = Unsafe.Add(ref t, (7 * 256) + (int)(byte)high)
+                       ^ Unsafe.Add(ref t, (6 * 256) + (int)(byte)(high >> 8));
+                var r5 = Unsafe.Add(ref t, (5 * 256) + (int)(byte)(high >> 16))
+                       ^ Unsafe.Add(ref t, (4 * 256) + (int)(byte)(high >> 24));
+                var r6 = Unsafe.Add(ref t, (3 * 256) + (int)(byte)(high >> 32))
+                       ^ Unsafe.Add(ref t, (2 * 256) + (int)(byte)(high >> 40));
+                var r7 = Unsafe.Add(ref t, (1 * 256) + (int)(byte)(high >> 48))
+                       ^ Unsafe.Add(ref t, (int)(byte)(high >> 56));
+
+                crc = ((r0 ^ r1) ^ (r2 ^ r3)) ^ ((r4 ^ r5) ^ (r6 ^ r7));
+                offset += 16;
+            }
+
+            while (offset + 8 <= len)
+            {
+                var x = crc ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset));
+                var a = Unsafe.Add(ref t, (7 * 256) + (int)(byte)x)
+                      ^ Unsafe.Add(ref t, (6 * 256) + (int)(byte)(x >> 8));
+                var b = Unsafe.Add(ref t, (5 * 256) + (int)(byte)(x >> 16))
+                      ^ Unsafe.Add(ref t, (4 * 256) + (int)(byte)(x >> 24));
+                var c = Unsafe.Add(ref t, (3 * 256) + (int)(byte)(x >> 32))
+                      ^ Unsafe.Add(ref t, (2 * 256) + (int)(byte)(x >> 40));
+                var d = Unsafe.Add(ref t, (1 * 256) + (int)(byte)(x >> 48))
+                      ^ Unsafe.Add(ref t, (int)(byte)(x >> 56));
+                crc = (a ^ b) ^ (c ^ d);
+                offset += 8;
+            }
+        }
+        else
+        {
+            while (offset + 8 <= len)
+            {
+                var x = crc ^ BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8));
+                crc = ((Unsafe.Add(ref t, (7 * 256) + (int)(byte)x) ^ Unsafe.Add(ref t, (6 * 256) + (int)(byte)(x >> 8)))
+                    ^ (Unsafe.Add(ref t, (5 * 256) + (int)(byte)(x >> 16)) ^ Unsafe.Add(ref t, (4 * 256) + (int)(byte)(x >> 24))))
+                    ^ ((Unsafe.Add(ref t, (3 * 256) + (int)(byte)(x >> 32)) ^ Unsafe.Add(ref t, (2 * 256) + (int)(byte)(x >> 40)))
+                    ^ (Unsafe.Add(ref t, (1 * 256) + (int)(byte)(x >> 48)) ^ Unsafe.Add(ref t, (int)(byte)(x >> 56))));
+                offset += 8;
+            }
+        }
+
+        while (offset < len)
+        {
+            crc = Unsafe.Add(ref t, (int)(byte)(crc ^ Unsafe.Add(ref dataRef, offset++))) ^ (crc >> 8);
+        }
+
+        return crc;
     }
 
     public static byte[] ComputePageChecksum(
         ReFsChecksumAlgorithm algorithm,
         ReadOnlySpan<byte> page,
+        int? excludeOffset = null,
+        int excludeLength = 0,
+        bool skipRangeInsteadOfZeroFill = true)
+    {
+        Span<byte> tmp = stackalloc byte[32];
+        var written = ComputePageChecksum(algorithm, page, tmp, excludeOffset, excludeLength, skipRangeInsteadOfZeroFill);
+        return tmp.Slice(0, written).ToArray();
+    }
+
+    /// <summary>
+    /// Allocation-free page checksum computation into a caller-provided span (at least 4/8/32 bytes depending on algorithm).
+    /// Returns the number of checksum bytes written.
+    /// </summary>
+    public static int ComputePageChecksum(
+        ReFsChecksumAlgorithm algorithm,
+        ReadOnlySpan<byte> page,
+        Span<byte> destination,
         int? excludeOffset = null,
         int excludeLength = 0,
         bool skipRangeInsteadOfZeroFill = true)
@@ -159,47 +347,136 @@ public static class ReFsChecksums
             throw new ArgumentOutOfRangeException(nameof(excludeOffset), "Exclude range outside page bounds.");
         }
 
-        if (algorithm == ReFsChecksumAlgorithm.Sha256)
+        if (algorithm is ReFsChecksumAlgorithm.Crc64NvmeZeroInit or ReFsChecksumAlgorithm.Crc64NvmeStandard)
         {
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            FeedSegments(page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, span => sha.AppendData(span));
-            return sha.GetHashAndReset();
+            if (destination.Length < 8)
+            {
+                throw new ArgumentException("Destination span must be at least 8 bytes for CRC-64.", nameof(destination));
+            }
+            var zeroInit = algorithm == ReFsChecksumAlgorithm.Crc64NvmeZeroInit;
+            var crc = ComputeSegmentedCrc64(zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL, page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, Crc64NvmeTables);
+            if (!zeroInit) crc = ~crc;
+            BinaryPrimitives.WriteUInt64LittleEndian(destination, crc);
+            return 8;
         }
 
         if (algorithm is ReFsChecksumAlgorithm.Crc32CZeroInit or ReFsChecksumAlgorithm.Crc32CStandard)
         {
+            if (destination.Length < 4)
+            {
+                throw new ArgumentException("Destination span must be at least 4 bytes for CRC-32C.", nameof(destination));
+            }
             var zeroInit = algorithm == ReFsChecksumAlgorithm.Crc32CZeroInit;
-            var crc = zeroInit ? 0u : 0xFFFF_FFFFu;
-            FeedSegments(page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, span => crc = UpdateCrc32C(crc, span));
+            var crc = ComputeSegmentedCrc32C(zeroInit ? 0u : 0xFFFF_FFFFu, page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill);
             if (!zeroInit) crc = ~crc;
-            var outBytes = new byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(outBytes, crc);
-            return outBytes;
-        }
-
-        if (algorithm is ReFsChecksumAlgorithm.Crc64NvmeZeroInit or ReFsChecksumAlgorithm.Crc64NvmeStandard)
-        {
-            var zeroInit = algorithm == ReFsChecksumAlgorithm.Crc64NvmeZeroInit;
-            var crc = zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL;
-            FeedSegments(page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, span => crc = UpdateCrc64Nvme(crc, span));
-            if (!zeroInit) crc = ~crc;
-            var outBytes = new byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(outBytes, crc);
-            return outBytes;
+            BinaryPrimitives.WriteUInt32LittleEndian(destination, crc);
+            return 4;
         }
 
         if (algorithm is ReFsChecksumAlgorithm.Crc64Ecma182ZeroInit or ReFsChecksumAlgorithm.Crc64Ecma182Standard)
         {
+            if (destination.Length < 8)
+            {
+                throw new ArgumentException("Destination span must be at least 8 bytes for CRC-64.", nameof(destination));
+            }
             var zeroInit = algorithm == ReFsChecksumAlgorithm.Crc64Ecma182ZeroInit;
-            var crc = zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL;
-            FeedSegments(page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, span => crc = UpdateCrc64Ecma182(crc, span));
+            var crc = ComputeSegmentedCrc64(zeroInit ? 0UL : 0xFFFF_FFFF_FFFF_FFFFUL, page, hasExclude, exOff, excludeLength, skipRangeInsteadOfZeroFill, Crc64EcmaTables);
             if (!zeroInit) crc = ~crc;
-            var outBytes = new byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(outBytes, crc);
-            return outBytes;
+            BinaryPrimitives.WriteUInt64LittleEndian(destination, crc);
+            return 8;
+        }
+
+        if (algorithm == ReFsChecksumAlgorithm.Sha256)
+        {
+            if (destination.Length < 32)
+            {
+                throw new ArgumentException("Destination span must be at least 32 bytes for SHA-256.", nameof(destination));
+            }
+            if (!hasExclude)
+            {
+                return SHA256.HashData(page, destination);
+            }
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            if (exOff > 0)
+            {
+                sha.AppendData(page.Slice(0, exOff));
+            }
+            if (!skipRangeInsteadOfZeroFill)
+            {
+                Span<byte> zeros = excludeLength <= 128 ? stackalloc byte[excludeLength] : new byte[excludeLength];
+                zeros.Clear();
+                sha.AppendData(zeros);
+            }
+            var tailStart = exOff + excludeLength;
+            if (tailStart < page.Length)
+            {
+                sha.AppendData(page.Slice(tailStart));
+            }
+            return sha.GetHashAndReset(destination);
         }
 
         throw new NotSupportedException($"Unsupported ReFS checksum algorithm: {algorithm}.");
+    }
+
+    private static uint ComputeSegmentedCrc32C(
+        uint crc,
+        ReadOnlySpan<byte> page,
+        bool hasExclude,
+        int exOff,
+        int exLen,
+        bool skipRangeInsteadOfZeroFill)
+    {
+        if (!hasExclude)
+        {
+            return UpdateCrc32C(crc, page);
+        }
+        if (exOff > 0)
+        {
+            crc = UpdateCrc32C(crc, page.Slice(0, exOff));
+        }
+        if (!skipRangeInsteadOfZeroFill)
+        {
+            Span<byte> zeros = exLen <= 128 ? stackalloc byte[exLen] : new byte[exLen];
+            zeros.Clear();
+            crc = UpdateCrc32C(crc, zeros);
+        }
+        var tailStart = exOff + exLen;
+        if (tailStart < page.Length)
+        {
+            crc = UpdateCrc32C(crc, page.Slice(tailStart));
+        }
+        return crc;
+    }
+
+    private static ulong ComputeSegmentedCrc64(
+        ulong crc,
+        ReadOnlySpan<byte> page,
+        bool hasExclude,
+        int exOff,
+        int exLen,
+        bool skipRangeInsteadOfZeroFill,
+        ulong[] tables)
+    {
+        if (!hasExclude)
+        {
+            return UpdateCrc64SlicingBy8(crc, page, tables);
+        }
+        if (exOff > 0)
+        {
+            crc = UpdateCrc64SlicingBy8(crc, page.Slice(0, exOff), tables);
+        }
+        if (!skipRangeInsteadOfZeroFill)
+        {
+            Span<byte> zeros = exLen <= 128 ? stackalloc byte[exLen] : new byte[exLen];
+            zeros.Clear();
+            crc = UpdateCrc64SlicingBy8(crc, zeros, tables);
+        }
+        var tailStart = exOff + exLen;
+        if (tailStart < page.Length)
+        {
+            crc = UpdateCrc64SlicingBy8(crc, page.Slice(tailStart), tables);
+        }
+        return crc;
     }
 
     /// <summary>
@@ -245,52 +522,18 @@ public static class ReFsChecksums
         };
 
         bool[] modes = excludeOffset.HasValue && excludeLength > 0 ? [true, false] : [true];
+        Span<byte> computed = stackalloc byte[32];
         foreach (var algo in candidates)
         {
             foreach (var skip in modes)
             {
-                var computed = ComputePageChecksum(algo, page, excludeOffset, excludeLength, skip);
-                if (computed.AsSpan().SequenceEqual(storedChecksum))
+                var len = ComputePageChecksum(algo, page, computed, excludeOffset, excludeLength, skip);
+                if (computed.Slice(0, len).SequenceEqual(storedChecksum))
                 {
-                    return new ChecksumProbeMatch(algo, skip, computed.Length, Convert.ToHexString(computed));
+                    return new ChecksumProbeMatch(algo, skip, len, Convert.ToHexString(computed.Slice(0, len)));
                 }
             }
         }
         return null;
-    }
-
-    private delegate void SpanConsumer(ReadOnlySpan<byte> span);
-
-    private static void FeedSegments(
-        ReadOnlySpan<byte> page,
-        bool hasExclude,
-        int exOff,
-        int exLen,
-        bool skipRangeInsteadOfZeroFill,
-        SpanConsumer consumer)
-    {
-        if (!hasExclude)
-        {
-            consumer(page);
-            return;
-        }
-
-        if (exOff > 0)
-        {
-            consumer(page.Slice(0, exOff));
-        }
-
-        if (!skipRangeInsteadOfZeroFill)
-        {
-            Span<byte> zeros = exLen <= 64 ? stackalloc byte[exLen] : new byte[exLen];
-            zeros.Clear();
-            consumer(zeros);
-        }
-
-        var tailStart = exOff + exLen;
-        if (tailStart < page.Length)
-        {
-            consumer(page.Slice(tailStart));
-        }
     }
 }

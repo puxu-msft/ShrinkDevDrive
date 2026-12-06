@@ -164,6 +164,39 @@ public sealed record ReFsContainerMapping(
     byte[] RawKey,
     byte[] RawValue);
 
+/// <summary>
+/// Allocation-free 32-byte value-type Container Table row used during high-throughput 64 TiB scanning
+/// (1,048,575 rows fit in 32 MiB with zero GC object references).
+/// </summary>
+internal readonly struct ReFsCompactContainerEntry
+{
+    private const uint HasFlags14Bit = 0x8000_0000u;
+
+    public readonly ulong ContainerId;
+    public readonly ulong PhysicalStartCluster;
+    public readonly ulong PhysicalLengthClusters;
+    private readonly uint _packedRowValueLength;
+    public readonly uint Flags14;
+
+    public uint RowValueLength => _packedRowValueLength & ~HasFlags14Bit;
+    public bool HasFlags14 => (_packedRowValueLength & HasFlags14Bit) != 0;
+
+    public ReFsCompactContainerEntry(
+        ulong containerId,
+        ulong physicalStartCluster,
+        ulong physicalLengthClusters,
+        uint rowValueLength,
+        uint flags14,
+        bool hasFlags14)
+    {
+        ContainerId = containerId;
+        PhysicalStartCluster = physicalStartCluster;
+        PhysicalLengthClusters = physicalLengthClusters;
+        _packedRowValueLength = (rowValueLength & ~HasFlags14Bit) | (hasFlags14 ? HasFlags14Bit : 0u);
+        Flags14 = flags14;
+    }
+}
+
 public sealed record ReFsTreeAudit(
     int RootIndex,
     ulong TableIdLow,
@@ -224,4 +257,10 @@ public sealed record ReFsVolumeSnapshot(
         && TotalChecksumsFailed == 0
         && ContainerTablesMatch
         && AllSuperblocksConsistent;
+
+    internal List<ReFsCompactContainerEntry>? CompactContainerTable7 { get; init; }
+    internal bool CompactContainerTable7SortedByCid { get; init; }
+    internal Dictionary<ulong, (byte[] RawKey, byte[] RawValue)>? RetainedRawContainerRows { get; init; }
+    internal IReadOnlyDictionary<int, List<ReFsBPlusPage>>? CollectedTreePages { get; init; }
+    internal IReadOnlyDictionary<int, List<ulong>>? TreeVisitedPhysicalLcns { get; init; }
 }

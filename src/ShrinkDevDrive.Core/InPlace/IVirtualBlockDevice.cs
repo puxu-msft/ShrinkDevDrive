@@ -14,3 +14,12 @@ public interface IVirtualBlockDevice : IDisposable
     void Write(ulong virtualOffset, ReadOnlySpan<byte> source);
     void Flush();
 }
+
+/// <summary>
+/// Internal capability implemented by VHDX-backed block devices so B+ tree scanners can sort
+/// sibling page reads by true physical host-file offset instead of virtual/logical order.
+/// </summary>
+internal interface IHostOffsetResolvableDevice
+{
+    bool TryGetHostFileOffset(ulong virtualOffset, out ulong hostFileOffset);
+}

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using ShrinkDevDrive.Core.InPlace.Gpt;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
 
@@ -20,8 +21,19 @@ public sealed class ReFsInPlaceShrinker
     private const int PageSize = 16384;
     private const int ClusterSize4K = 4096;
 
+    private long _readSnapshotInvocations;
+    private long _vhdxOpenCount;
+    private long _preWriteAuditReuseCount;
+
+    internal long ReadSnapshotInvocations => Volatile.Read(ref _readSnapshotInvocations);
+    internal long VhdxOpenCount => Volatile.Read(ref _vhdxOpenCount);
+    internal long PreWriteAuditReuseCount => Volatile.Read(ref _preWriteAuditReuseCount);
+
     // Roots required for strictly read-only planning & probing (skips large ObjectTable/ParentChild trees for speed)
     private static readonly IReadOnlySet<int> PlanningRootIndices = new HashSet<int> { 1, 2, 7, 8, 10, 11, 12 };
+    private static readonly IReadOnlySet<int> ProbeCollectedPageRoots = new HashSet<int> { 1, 2, 12 };
+    private static readonly IReadOnlySet<int> PlanCollectedPageRoots = new HashSet<int> { 1, 2, 11, 12 };
+    private static readonly IReadOnlySet<int> RebuiltPhysicalLcnRoots = new HashSet<int> { 1, 2, 7, 8, 11, 12 };
 
     // Container Table f14 flag classification (empirically verified on Windows 11 Build 26300 ReFS 3.14)
     private const uint FlagSystemFixed = 0x0001;
@@ -33,7 +45,42 @@ public sealed class ReFsInPlaceShrinker
     private const uint FlagMlogPrimary = 0x2040;
     private const uint FlagMlogSecondary = 0x2440;
 
-    private sealed class JournaledVhdxDevice : IVirtualBlockDevice
+    /// <summary>
+    /// Strict 13-tree offline pre-write audit and plan captured on a detached VHDX so ShrinkVhdx can
+    /// reuse it after re-verifying FileIdentity, ActiveHeader, and HostFileSizeBytes under an exclusive lock.
+    /// </summary>
+    internal sealed class PreparedOfflineShrinkAudit
+    {
+        public required ReFsInPlaceShrinkPlan Plan { get; init; }
+        public required GptDiskLayout Gpt { get; init; }
+        public required ReFsVolumeSnapshot Snapshot { get; init; }
+        public required ComputedRelocationModel? Computed { get; init; }
+        public required ulong TargetVirtualDiskSizeBytes { get; init; }
+        public required bool ReclaimExcessMetadataPools { get; init; }
+        public required FileIdentityInfo CapturedFileIdentity { get; init; }
+        public required VhdxHeaderInfo CapturedHeader { get; init; }
+        public required ulong CapturedHostFileSizeBytes { get; init; }
+
+        public bool MatchesExclusiveHandle(
+            VhdxRawDisk vhdx,
+            ulong targetVirtualDiskSizeBytes,
+            bool reclaimExcessMetadataPools)
+        {
+            return Snapshot.IsValidAndComplete
+                && Plan.CanProceed
+                && Computed is not null
+                && TargetVirtualDiskSizeBytes == targetVirtualDiskSizeBytes
+                && ReclaimExcessMetadataPools == reclaimExcessMetadataPools
+                && CapturedFileIdentity.IsValid
+                && vhdx.FileIdentity.IsValid
+                && CapturedFileIdentity.Matches(vhdx.FileIdentity)
+                && CapturedHostFileSizeBytes == vhdx.HostFileSizeBytes
+                && CapturedHeader == vhdx.ActiveHeader
+                && !vhdx.HasPendingLog;
+        }
+    }
+
+    private sealed class JournaledVhdxDevice : IVirtualBlockDevice, IHostOffsetResolvableDevice
     {
         private readonly VhdxRawDisk _vhdx;
         private readonly UndoJournal _journal;
@@ -52,6 +99,9 @@ public sealed class ReFsInPlaceShrinker
         public uint LogicalSectorSizeBytes => _vhdx.LogicalSectorSizeBytes;
         public uint PhysicalSectorSizeBytes => _vhdx.PhysicalSectorSizeBytes;
         public bool IsReadOnly => _vhdx.IsReadOnly;
+
+        bool IHostOffsetResolvableDevice.TryGetHostFileOffset(ulong virtualOffset, out ulong hostFileOffset)
+            => _vhdx.TryGetHostFileOffset(virtualOffset, out hostFileOffset);
 
         public void Read(ulong virtualOffset, Span<byte> destination) => _vhdx.Read(virtualOffset, destination);
 
@@ -275,17 +325,71 @@ public sealed class ReFsInPlaceShrinker
     /// </summary>
     public ReFsOfflineProbeSummary? TryProbeReadOnly(string vhdxPath)
     {
+        var (probe, _) = TryProbeAndPlanReadOnly(
+            vhdxPath,
+            targetVirtualDiskSizeBytes: null,
+            reclaimExcessMetadataPools: true,
+            allowLiveMountedSampling: true,
+            reclaimFreeLowRegionVhdxBlocks: true);
+        return probe;
+    }
+
+    /// <summary>
+    /// Opens a VHDX strictly read-only ONCE, scans the required ReFS B+ trees ONCE, and produces both
+    /// the ReFS offline probe summary and (when <paramref name="targetVirtualDiskSizeBytes"/> is specified)
+    /// the complete in-place shrink plan from that single snapshot.
+    /// </summary>
+    public (ReFsOfflineProbeSummary? Probe, ReFsInPlaceShrinkPlan? Plan) TryProbeAndPlanReadOnly(
+        string vhdxPath,
+        ulong? targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools = true,
+        bool allowLiveMountedSampling = false,
+        bool reclaimFreeLowRegionVhdxBlocks = true)
+    {
+        var (probe, plan) = TryProbeAndPlanReadOnlyInternal(
+            vhdxPath,
+            targetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools,
+            allowLiveMountedSampling,
+            reclaimFreeLowRegionVhdxBlocks,
+            prepareOfflineWriteAudit: false,
+            out _,
+            out _,
+            out var planEx);
+        if (planEx is not null)
+        {
+            throw planEx;
+        }
+        return (probe, plan);
+    }
+
+    internal (ReFsOfflineProbeSummary? Probe, ReFsInPlaceShrinkPlan? Plan) TryProbeAndPlanReadOnlyInternal(
+        string vhdxPath,
+        ulong? targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        bool allowLiveMountedSampling,
+        bool reclaimFreeLowRegionVhdxBlocks,
+        bool prepareOfflineWriteAudit,
+        out GptDiskLayout? parsedGpt,
+        out PreparedOfflineShrinkAudit? preparedAudit,
+        out Exception? planException)
+    {
+        parsedGpt = null;
+        preparedAudit = null;
+        planException = null;
+
         if (string.IsNullOrWhiteSpace(vhdxPath) || !File.Exists(vhdxPath))
         {
-            return null;
+            return (null, null);
         }
 
         try
         {
             using var vhdx = VhdxRawDisk.OpenReadOnly(vhdxPath);
+            Interlocked.Increment(ref _vhdxOpenCount);
             if (vhdx.HasParent)
             {
-                return new ReFsOfflineProbeSummary(
+                return (new ReFsOfflineProbeSummary(
                     IsReFs: false,
                     Version: null,
                     ClusterSizeBytes: 0,
@@ -304,17 +408,14 @@ public sealed class ReFsInPlaceShrinker
                     EmptyContainerAllocPoolBands: 0,
                     EmptySmallAllocPoolBands: 0,
                     ReclaimableMetadataPoolBytes: 0,
-                    RedoLogBands: 0);
+                    RedoLogBands: 0), null);
             }
 
             var gpt = GptDiskParser.Parse(vhdx);
+            parsedGpt = gpt;
             if (!gpt.PrimaryHeader.IsValid)
             {
-                if (vhdx.HasPendingLog)
-                {
-                    return MakeLivePendingLogProbe();
-                }
-                return null;
+                return (vhdx.HasPendingLog ? MakeLivePendingLogProbe() : null, null);
             }
 
             var dataParts = gpt.Partitions
@@ -322,11 +423,7 @@ public sealed class ReFsInPlaceShrinker
                 .ToList();
             if (dataParts.Count == 0)
             {
-                if (vhdx.HasPendingLog)
-                {
-                    return MakeLivePendingLogProbe();
-                }
-                return null;
+                return (vhdx.HasPendingLog ? MakeLivePendingLogProbe() : null, null);
             }
 
             var dataPart = dataParts[0];
@@ -340,9 +437,9 @@ public sealed class ReFsInPlaceShrinker
             {
                 if (vhdx.HasPendingLog)
                 {
-                    return MakeLivePendingLogProbe();
+                    return (MakeLivePendingLogProbe(), null);
                 }
-                return new ReFsOfflineProbeSummary(
+                return (new ReFsOfflineProbeSummary(
                     IsReFs: false,
                     Version: null,
                     ClusterSizeBytes: 0,
@@ -361,41 +458,58 @@ public sealed class ReFsInPlaceShrinker
                     EmptyContainerAllocPoolBands: 0,
                     EmptySmallAllocPoolBands: 0,
                     ReclaimableMetadataPoolBytes: 0,
-                    RedoLogBands: 0);
+                    RedoLogBands: 0), null);
             }
 
             var versionStr = $"{vbr.MajorVersion}.{vbr.MinorVersion}";
             if (dataParts.Count > 1)
             {
-                return MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
-                    $"Multiple GPT Basic Data Partitions ({dataParts.Count}) found; in-place ReFS shrink supports single-volume VHDX layouts.");
+                return (MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
+                    $"Multiple GPT Basic Data Partitions ({dataParts.Count}) found; in-place ReFS shrink supports single-volume VHDX layouts."), null);
             }
             if (vbr.MajorVersion != 3 || vbr.MinorVersion != 14)
             {
-                return MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
-                    $"ReFS version {versionStr} is outside the verified ReFS 3.14 in-place shrink engine scope.");
+                return (MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
+                    $"ReFS version {versionStr} is outside the verified ReFS 3.14 in-place shrink engine scope."), null);
             }
             if (vbr.BytesPerCluster != ClusterSize4K)
             {
-                return MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
-                    $"ReFS cluster size {vbr.BytesPerCluster} B is unsupported by in-place shrink (currently verified for 4 KiB clusters only).");
+                return (MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
+                    $"ReFS cluster size {vbr.BytesPerCluster} B is unsupported by in-place shrink (currently verified for 4 KiB clusters only)."), null);
             }
             if (vbr.BytesPerContainer != 64UL * OneMiB)
             {
-                return MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
-                    $"ReFS container size {vbr.BytesPerContainer:N0} B is unsupported (expected 64 MiB).");
+                return (MakeUnsupportedProbe(vbr, partOff, partLen, vhdx.HasPendingLog,
+                    $"ReFS container size {vbr.BytesPerContainer:N0} B is unsupported (expected 64 MiB)."), null);
+            }
+
+            var shouldPlan = targetVirtualDiskSizeBytes.HasValue
+                && targetVirtualDiskSizeBytes.Value < vhdx.VirtualDiskSizeBytes;
+            var fullStrictAudit = shouldPlan && !allowLiveMountedSampling;
+
+            ulong? retainRawTargetContainers = null;
+            if (prepareOfflineWriteAudit && fullStrictAudit)
+            {
+                retainRawTargetContainers = ComputeTargetTotalContainersEstimate(gpt, dataPart, vbr, targetVirtualDiskSizeBytes!.Value);
             }
 
             ReFsVolumeSnapshot? snap = null;
             try
             {
-                snap = reader.ReadSnapshot(traverseAllTrees: true, onlyRootIndices: PlanningRootIndices);
+                Interlocked.Increment(ref _readSnapshotInvocations);
+                snap = reader.ReadSnapshotInternal(
+                    traverseAllTrees: true,
+                    onlyRootIndices: fullStrictAudit ? null : PlanningRootIndices,
+                    strictChecksumMode: fullStrictAudit,
+                    compactContainerTables: true,
+                    retainRawForTargetContainers: retainRawTargetContainers,
+                    collectPagesForRoots: shouldPlan ? PlanCollectedPageRoots : ProbeCollectedPageRoots,
+                    collectVisitedPhysicalLcnsForRoots: shouldPlan ? RebuiltPhysicalLcnRoots : null,
+                    preReadPrimaryVbr: vbr);
             }
             catch when (vhdx.HasPendingLog)
             {
-                // Live mounted VHDX has unflushed writes in vhdmp.sys log; VBR/GPT already verified ReFS 3.14 + 4 KiB cluster.
-                // Full strict 0-mismatch audit will execute immediately after clean FlushAndDismount + Detach.
-                return new ReFsOfflineProbeSummary(
+                return (new ReFsOfflineProbeSummary(
                     IsReFs: true,
                     Version: versionStr,
                     ClusterSizeBytes: vbr.BytesPerCluster,
@@ -414,36 +528,72 @@ public sealed class ReFsInPlaceShrinker
                     EmptyContainerAllocPoolBands: 0,
                     EmptySmallAllocPoolBands: 0,
                     ReclaimableMetadataPoolBytes: 0,
-                    RedoLogBands: 0);
+                    RedoLogBands: 0), null);
             }
 
-            if (snap.TotalChecksumsFailed > 0 || !snap.ContainerTablesMatch)
+            var probe = BuildProbeSummaryFromSnapshot(reader, vbr, partOff, partLen, vhdx.HasPendingLog, snap);
+            if (!shouldPlan || !probe.SupportsInPlaceShrink)
             {
-                if (vhdx.HasPendingLog)
+                return (probe, null);
+            }
+
+            try
+            {
+                var plan = PlanOnDeviceCore(
+                    vhdx,
+                    gpt,
+                    reader,
+                    snap,
+                    targetVirtualDiskSizeBytes!.Value,
+                    reclaimExcessMetadataPools,
+                    allowLiveMountedSampling,
+                    reclaimFreeLowRegionVhdxBlocks,
+                    needRawContainerRows: retainRawTargetContainers.HasValue,
+                    out var computed);
+
+                if (retainRawTargetContainers.HasValue && plan.CanProceed && snap.IsValidAndComplete && computed is not null)
                 {
-                    // Transient torn read from a live mounted VHDX with active vhdmp log; still eligible once dismounted.
-                    return new ReFsOfflineProbeSummary(
-                        IsReFs: true,
-                        Version: versionStr,
-                        ClusterSizeBytes: vbr.BytesPerCluster,
-                        TotalContainers: vbr.TotalContainers,
-                        TotalClusters: vbr.TotalClusters,
-                        PartitionOffsetBytes: partOff,
-                        PartitionLengthBytes: partLen,
-                        SupportsInPlaceShrink: true,
-                        UnsupportedReason: null,
-                        IsCleanlyDismounted: false,
-                        HasPendingVhdxLog: true,
-                        ChecksumsVerified: snap.TotalChecksumsVerified,
-                        ChecksumsFailed: snap.TotalChecksumsFailed,
-                        ActiveDataContainers: 0,
-                        AllocatedDataBytes: 0,
-                        EmptyContainerAllocPoolBands: 0,
-                        EmptySmallAllocPoolBands: 0,
-                        ReclaimableMetadataPoolBytes: 0,
-                        RedoLogBands: 0);
+                    preparedAudit = new PreparedOfflineShrinkAudit
+                    {
+                        Plan = plan,
+                        Gpt = gpt,
+                        Snapshot = snap,
+                        Computed = computed,
+                        TargetVirtualDiskSizeBytes = targetVirtualDiskSizeBytes.Value,
+                        ReclaimExcessMetadataPools = reclaimExcessMetadataPools,
+                        CapturedFileIdentity = vhdx.FileIdentity,
+                        CapturedHeader = vhdx.ActiveHeader,
+                        CapturedHostFileSizeBytes = vhdx.HostFileSizeBytes
+                    };
                 }
 
+                return (probe, plan);
+            }
+            catch (Exception ex)
+            {
+                planException = ex;
+                return (probe, null);
+            }
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    private static ReFsOfflineProbeSummary BuildProbeSummaryFromSnapshot(
+        ReFsVolumeReader reader,
+        ReFsVbr vbr,
+        ulong partOff,
+        ulong partLen,
+        bool hasPendingVhdxLog,
+        ReFsVolumeSnapshot snap)
+    {
+        var versionStr = $"{vbr.MajorVersion}.{vbr.MinorVersion}";
+        if (snap.TotalChecksumsFailed > 0 || !snap.ContainerTablesMatch)
+        {
+            if (hasPendingVhdxLog)
+            {
                 return new ReFsOfflineProbeSummary(
                     IsReFs: true,
                     Version: versionStr,
@@ -452,12 +602,10 @@ public sealed class ReFsInPlaceShrinker
                     TotalClusters: vbr.TotalClusters,
                     PartitionOffsetBytes: partOff,
                     PartitionLengthBytes: partLen,
-                    SupportsInPlaceShrink: false,
-                    UnsupportedReason: snap.TotalChecksumsFailed > 0
-                        ? $"ReFS metadata checksum audit failed ({snap.TotalChecksumsFailed} mismatch(es))."
-                        : "Container Table #7 and #8 do not match.",
+                    SupportsInPlaceShrink: true,
+                    UnsupportedReason: null,
                     IsCleanlyDismounted: false,
-                    HasPendingVhdxLog: vhdx.HasPendingLog,
+                    HasPendingVhdxLog: true,
                     ChecksumsVerified: snap.TotalChecksumsVerified,
                     ChecksumsFailed: snap.TotalChecksumsFailed,
                     ActiveDataContainers: 0,
@@ -468,39 +616,92 @@ public sealed class ReFsInPlaceShrinker
                     RedoLogBands: 0);
             }
 
-            var ciTree = snap.Trees.FirstOrDefault(t => t.RootIndex == 10);
-            var isCleanDismount = !vhdx.HasPendingLog && (ciTree is null || ciTree.LiveRows == 0);
+            return new ReFsOfflineProbeSummary(
+                IsReFs: true,
+                Version: versionStr,
+                ClusterSizeBytes: vbr.BytesPerCluster,
+                TotalContainers: vbr.TotalContainers,
+                TotalClusters: vbr.TotalClusters,
+                PartitionOffsetBytes: partOff,
+                PartitionLengthBytes: partLen,
+                SupportsInPlaceShrink: false,
+                UnsupportedReason: snap.TotalChecksumsFailed > 0
+                    ? $"ReFS metadata checksum audit failed ({snap.TotalChecksumsFailed} mismatch(es))."
+                    : "Container Table #7 and #8 do not match.",
+                IsCleanlyDismounted: false,
+                HasPendingVhdxLog: hasPendingVhdxLog,
+                ChecksumsVerified: snap.TotalChecksumsVerified,
+                ChecksumsFailed: snap.TotalChecksumsFailed,
+                ActiveDataContainers: 0,
+                AllocatedDataBytes: 0,
+                EmptyContainerAllocPoolBands: 0,
+                EmptySmallAllocPoolBands: 0,
+                ReclaimableMetadataPoolBytes: 0,
+                RedoLogBands: 0);
+        }
 
-            // Gather lightweight active data & metadata pool stats
-            var cpc = vbr.ClustersPerContainer;
-            var ctMap = snap.ContainerTable7.ToDictionary(c => c.ContainerId);
-            var medPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[1].PageRef, false, vbr, ctMap);
-            var caPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[2].PageRef, false, vbr, ctMap);
-            var saPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[12].PageRef, true, vbr, ctMap);
+        var ciTree = snap.Trees.FirstOrDefault(t => t.RootIndex == 10);
+        var isCleanDismount = !hasPendingVhdxLog && (ciTree is null || ciTree.LiveRows == 0);
 
-            var activeDataContainers = 0;
-            ulong allocatedDataClusters = 0;
-            var bandFlags = new Dictionary<ulong, uint>(snap.ContainerTable7.Count);
+        var cpc = vbr.ClustersPerContainer;
+        var medPages = GetOrCollectTreePages(reader, snap, 1, isPhysical: false, vbr);
+        var caPages = GetOrCollectTreePages(reader, snap, 2, isPhysical: false, vbr);
+        var saPages = GetOrCollectTreePages(reader, snap, 12, isPhysical: true, vbr);
+
+        var totalContainers = vbr.TotalContainers;
+        var bandFlags = new uint[totalContainers];
+        var bandPresent = new bool[totalContainers];
+        var activeDataContainers = 0;
+
+        if (snap.CompactContainerTable7 is { } compactCt7List)
+        {
+            var compactCt7 = CollectionsMarshal.AsSpan(compactCt7List);
+            for (var i = 0; i < compactCt7.Length; i++)
+            {
+                ref readonly var c = ref compactCt7[i];
+                var band = c.PhysicalStartCluster / cpc;
+                if (band < totalContainers)
+                {
+                    bandFlags[band] = c.Flags14;
+                    bandPresent[band] = true;
+                }
+                if (c.Flags14 is FlagPartialData or FlagFullData)
+                {
+                    activeDataContainers++;
+                }
+            }
+        }
+        else
+        {
             foreach (var c in snap.ContainerTable7)
             {
                 var band = c.PhysicalStartCluster / cpc;
                 var f14 = BinaryPrimitives.ReadUInt32LittleEndian(c.RawValue.AsSpan(0x14, 4));
-                bandFlags[band] = f14;
+                if (band < totalContainers)
+                {
+                    bandFlags[band] = f14;
+                    bandPresent[band] = true;
+                }
                 if (f14 is FlagPartialData or FlagFullData)
                 {
                     activeDataContainers++;
                 }
             }
+        }
 
-            foreach (var row in medPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        ulong allocatedDataClusters = 0;
+        foreach (var page in medPages)
+        {
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                if (row.Key.Length < 16 || row.Value.Length < 24) continue;
+                if (row.IsDeleted || row.Key.Length < 16 || row.Value.Length < 24) continue;
                 var startCl = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
                 var lenCl = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(8, 8));
                 if (row.Value.Length >= 24 + 2048 && lenCl == cpc)
                 {
                     var band = startCl / cpc;
-                    if (bandFlags.TryGetValue(band, out var f14) && f14 == FlagPartialData)
+                    if (band < totalContainers && bandPresent[band] && bandFlags[band] == FlagPartialData)
                     {
                         allocatedDataClusters += CountSetBits(row.Value.AsSpan(24, 2048));
                     }
@@ -518,21 +719,29 @@ public sealed class ReFsInPlaceShrinker
                     }
                 }
             }
+        }
 
-            var emptyCa = 0;
-            foreach (var row in caPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        var emptyCa = 0;
+        foreach (var page in caPages)
+        {
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                if (row.Value.Length >= 24 + 2048 && CountSetBits(row.Value.AsSpan(24, 2048)) == 0)
+                if (!row.IsDeleted && row.Value.Length >= 24 + 2048 && CountSetBits(row.Value.AsSpan(24, 2048)) == 0)
                 {
                     emptyCa++;
                 }
             }
+        }
 
-            var saTrackedBands = new HashSet<ulong>();
-            var emptySa = 0;
-            foreach (var row in saPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        var saTrackedBands = new HashSet<ulong>();
+        var emptySa = 0;
+        foreach (var page in saPages)
+        {
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                if (row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
+                if (!row.IsDeleted && row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
                 {
                     var st = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
                     saTrackedBands.Add(st / cpc);
@@ -542,35 +751,71 @@ public sealed class ReFsInPlaceShrinker
                     }
                 }
             }
-
-            var redoLogBands = bandFlags.Count(kv => kv.Value == FlagSmallAllocPool && !saTrackedBands.Contains(kv.Key));
-            var reclaimablePoolBytes = (ulong)(emptyCa + emptySa) * cpc * ClusterSize4K;
-
-            return new ReFsOfflineProbeSummary(
-                IsReFs: true,
-                Version: versionStr,
-                ClusterSizeBytes: vbr.BytesPerCluster,
-                TotalContainers: vbr.TotalContainers,
-                TotalClusters: vbr.TotalClusters,
-                PartitionOffsetBytes: partOff,
-                PartitionLengthBytes: partLen,
-                SupportsInPlaceShrink: true,
-                UnsupportedReason: null,
-                IsCleanlyDismounted: isCleanDismount,
-                HasPendingVhdxLog: vhdx.HasPendingLog,
-                ChecksumsVerified: snap.TotalChecksumsVerified,
-                ChecksumsFailed: snap.TotalChecksumsFailed,
-                ActiveDataContainers: activeDataContainers,
-                AllocatedDataBytes: allocatedDataClusters * ClusterSize4K,
-                EmptyContainerAllocPoolBands: emptyCa,
-                EmptySmallAllocPoolBands: emptySa,
-                ReclaimableMetadataPoolBytes: reclaimablePoolBytes,
-                RedoLogBands: redoLogBands);
         }
-        catch
+
+        var redoLogBands = 0;
+        for (ulong b = 0; b < totalContainers; b++)
         {
-            return null;
+            if (bandPresent[b] && bandFlags[b] == FlagSmallAllocPool && !saTrackedBands.Contains(b))
+            {
+                redoLogBands++;
+            }
         }
+        var reclaimablePoolBytes = (ulong)(emptyCa + emptySa) * cpc * ClusterSize4K;
+
+        return new ReFsOfflineProbeSummary(
+            IsReFs: true,
+            Version: versionStr,
+            ClusterSizeBytes: vbr.BytesPerCluster,
+            TotalContainers: vbr.TotalContainers,
+            TotalClusters: vbr.TotalClusters,
+            PartitionOffsetBytes: partOff,
+            PartitionLengthBytes: partLen,
+            SupportsInPlaceShrink: true,
+            UnsupportedReason: null,
+            IsCleanlyDismounted: isCleanDismount,
+            HasPendingVhdxLog: hasPendingVhdxLog,
+            ChecksumsVerified: snap.TotalChecksumsVerified,
+            ChecksumsFailed: snap.TotalChecksumsFailed,
+            ActiveDataContainers: activeDataContainers,
+            AllocatedDataBytes: allocatedDataClusters * ClusterSize4K,
+            EmptyContainerAllocPoolBands: emptyCa,
+            EmptySmallAllocPoolBands: emptySa,
+            ReclaimableMetadataPoolBytes: reclaimablePoolBytes,
+            RedoLogBands: redoLogBands);
+    }
+
+    private static ulong ComputeTargetTotalContainersEstimate(
+        GptDiskLayout gpt,
+        GptPartitionEntry dataPart,
+        ReFsVbr vbr,
+        ulong targetVirtualDiskSizeBytes)
+    {
+        var sectorSize = gpt.LogicalSectorSizeBytes;
+        var arrayBytes = checked((ulong)gpt.PrimaryHeader.NumberOfPartitionEntries * gpt.PrimaryHeader.SizeOfPartitionEntry);
+        var arraySectors = checked((arrayBytes + sectorSize - 1) / sectorSize);
+        var newTotalDiskSectors = targetVirtualDiskSizeBytes / sectorSize;
+        var newLastUsableLba = newTotalDiskSectors > arraySectors + 2 ? newTotalDiskSectors - arraySectors - 2 : 0;
+        var newPartSectors = newLastUsableLba >= dataPart.StartingLba ? newLastUsableLba - dataPart.StartingLba + 1 : 0;
+        return vbr.SectorsPerCluster > 0 && vbr.ClustersPerContainer > 0
+            ? (newPartSectors / vbr.SectorsPerCluster) / vbr.ClustersPerContainer
+            : 0;
+    }
+
+    private static List<ReFsBPlusPage> GetOrCollectTreePages(
+        ReFsVolumeReader reader,
+        ReFsVolumeSnapshot snap,
+        int rootIndex,
+        bool isPhysical,
+        ReFsVbr vbr,
+        Dictionary<ulong, ReFsContainerMapping>? fallbackCtMap = null)
+    {
+        if (snap.CollectedTreePages is not null && snap.CollectedTreePages.TryGetValue(rootIndex, out var cached))
+        {
+            return cached;
+        }
+        var ctMap = fallbackCtMap ?? snap.ContainerTable7.ToDictionary(c => c.ContainerId);
+        return CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[rootIndex].PageRef, isPhysical, vbr, ctMap);
     }
 
     private static ReFsOfflineProbeSummary MakeLivePendingLogProbe() =>
@@ -634,9 +879,121 @@ public sealed class ReFsInPlaceShrinker
         bool reclaimFreeLowRegionVhdxBlocks = true)
     {
         ArgumentNullException.ThrowIfNull(device);
+        var gpt = GptDiskParser.Parse(device);
+        var dataPart = gpt.Partitions.FirstOrDefault(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+        if (dataPart is null)
+        {
+            var earlyBlockers = new List<string>(GptDiskParser.ValidateForWrite(gpt));
+            if (device is VhdxRawDisk rawVhdx && !allowLiveMountedSampling)
+            {
+                earlyBlockers.AddRange(rawVhdx.ValidateGeometryForWrite());
+            }
+            return EmptyBlockedPlan(device.VirtualDiskSizeBytes, targetVirtualDiskSizeBytes, earlyBlockers.Count > 0 ? earlyBlockers : ["No GPT Basic Data Partition found."]);
+        }
+
+        var sectorSize = gpt.LogicalSectorSizeBytes;
+        var partOffset = dataPart.StartingOffsetBytes(sectorSize);
+        var partLen = dataPart.LengthBytes(sectorSize);
+        var reader = new ReFsVolumeReader(device, partOffset, partLen);
+        // SR-04, SR-07, SR-12: Offline planning traverses ALL 13 trees with strict canonical checksum verification!
+        Interlocked.Increment(ref _readSnapshotInvocations);
+        var snap = reader.ReadSnapshotInternal(
+            traverseAllTrees: true,
+            onlyRootIndices: allowLiveMountedSampling ? PlanningRootIndices : null,
+            strictChecksumMode: !allowLiveMountedSampling,
+            compactContainerTables: true,
+            collectPagesForRoots: PlanCollectedPageRoots,
+            collectVisitedPhysicalLcnsForRoots: RebuiltPhysicalLcnRoots);
+
+        return PlanOnDeviceCore(
+            device,
+            gpt,
+            reader,
+            snap,
+            targetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools,
+            allowLiveMountedSampling,
+            reclaimFreeLowRegionVhdxBlocks,
+            needRawContainerRows: false,
+            out _);
+    }
+
+    internal PreparedOfflineShrinkAudit PrepareOfflineShrinkAudit(
+        VhdxRawDisk vhdx,
+        ulong targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        bool reclaimFreeLowRegionVhdxBlocks)
+    {
+        ArgumentNullException.ThrowIfNull(vhdx);
+        var gpt = GptDiskParser.Parse(vhdx);
+        var dataPart = gpt.Partitions.FirstOrDefault(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+        if (dataPart is null)
+        {
+            var earlyBlockers = new List<string>(GptDiskParser.ValidateForWrite(gpt));
+            earlyBlockers.AddRange(vhdx.ValidateGeometryForWrite());
+            var blocked = EmptyBlockedPlan(vhdx.VirtualDiskSizeBytes, targetVirtualDiskSizeBytes, earlyBlockers.Count > 0 ? earlyBlockers : ["No GPT Basic Data Partition found."]);
+            throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", blocked.Blockers)}");
+        }
+
+        var sectorSize = gpt.LogicalSectorSizeBytes;
+        var partOffset = dataPart.StartingOffsetBytes(sectorSize);
+        var partLen = dataPart.LengthBytes(sectorSize);
+        var reader = new ReFsVolumeReader(vhdx, partOffset, partLen);
+        var vbr = reader.ReadPrimaryVbr();
+        var estTargetContainers = ComputeTargetTotalContainersEstimate(gpt, dataPart, vbr, targetVirtualDiskSizeBytes);
+
+        Interlocked.Increment(ref _readSnapshotInvocations);
+        var snap = reader.ReadSnapshotInternal(
+            traverseAllTrees: true,
+            onlyRootIndices: null,
+            strictChecksumMode: true,
+            compactContainerTables: true,
+            retainRawForTargetContainers: estTargetContainers,
+            collectPagesForRoots: PlanCollectedPageRoots,
+            collectVisitedPhysicalLcnsForRoots: RebuiltPhysicalLcnRoots,
+            preReadPrimaryVbr: vbr);
+
+        var plan = PlanOnDeviceCore(
+            vhdx,
+            gpt,
+            reader,
+            snap,
+            targetVirtualDiskSizeBytes,
+            reclaimExcessMetadataPools,
+            allowLiveMountedSampling: false,
+            reclaimFreeLowRegionVhdxBlocks,
+            needRawContainerRows: true,
+            out var computed);
+
+        return new PreparedOfflineShrinkAudit
+        {
+            Plan = plan,
+            Gpt = gpt,
+            Snapshot = snap,
+            Computed = computed,
+            TargetVirtualDiskSizeBytes = targetVirtualDiskSizeBytes,
+            ReclaimExcessMetadataPools = reclaimExcessMetadataPools,
+            CapturedFileIdentity = vhdx.FileIdentity,
+            CapturedHeader = vhdx.ActiveHeader,
+            CapturedHostFileSizeBytes = vhdx.HostFileSizeBytes
+        };
+    }
+
+    private ReFsInPlaceShrinkPlan PlanOnDeviceCore(
+        IVirtualBlockDevice device,
+        GptDiskLayout gpt,
+        ReFsVolumeReader reader,
+        ReFsVolumeSnapshot snap,
+        ulong targetVirtualDiskSizeBytes,
+        bool reclaimExcessMetadataPools,
+        bool allowLiveMountedSampling,
+        bool reclaimFreeLowRegionVhdxBlocks,
+        bool needRawContainerRows,
+        out ComputedRelocationModel? computedModel)
+    {
+        computedModel = null;
         var blockers = new List<string>();
 
-        var gpt = GptDiskParser.Parse(device);
         var gptErrors = GptDiskParser.ValidateForWrite(gpt);
         if (gptErrors.Count > 0)
         {
@@ -688,12 +1045,6 @@ public sealed class ReFsInPlaceShrinker
 
         var partOffset = dataPart.StartingOffsetBytes(sectorSize);
         var partLen = dataPart.LengthBytes(sectorSize);
-        var reader = new ReFsVolumeReader(device, partOffset, partLen);
-        // SR-04, SR-07, SR-12: Offline planning traverses ALL 13 trees with strict canonical checksum verification!
-        var snap = reader.ReadSnapshot(
-            traverseAllTrees: true,
-            onlyRootIndices: allowLiveMountedSampling ? PlanningRootIndices : null,
-            strictChecksumMode: !allowLiveMountedSampling);
         var vbr = snap.PrimaryVbr;
 
         if (vbr.MajorVersion != 3 || vbr.MinorVersion != 14)
@@ -777,13 +1128,15 @@ public sealed class ReFsInPlaceShrinker
                 IsLiveMountedSampling: isLiveSample);
         }
 
-        var buildPlan = ComputeRelocationPlan(
+        var buildPlan = ComputeRelocationPlanCore(
             reader,
             snap,
             vbr,
             targetTotalContainers,
             reclaimExcessMetadataPools,
+            needRawContainerRows,
             out var planBlockers);
+        computedModel = buildPlan;
 
         if (planBlockers.Count > 0)
         {
@@ -1029,6 +1382,9 @@ public sealed class ReFsInPlaceShrinker
     /// tiny per-batch BAT+Header mini-journal (.shrink-compact-undo), durable checkpoint updates, and safe host tail truncation.
     /// </summary>
     public ReFsInPlaceShrinkResult ShrinkVhdx(ReFsInPlaceShrinkOptions options)
+        => ShrinkVhdx(options, preparedAudit: null);
+
+    internal ReFsInPlaceShrinkResult ShrinkVhdx(ReFsInPlaceShrinkOptions options, PreparedOfflineShrinkAudit? preparedAudit)
     {
         ArgumentNullException.ThrowIfNull(options);
         var fullVhdxPath = Path.GetFullPath(options.VhdxPath);
@@ -1062,7 +1418,8 @@ public sealed class ReFsInPlaceShrinker
             preserveCheckpointOnCancel: options.PreserveCheckpointOnCancel,
             stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
             stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks,
-            usePersistentStage1Isolation: options.UsePersistentStage1Isolation);
+            usePersistentStage1Isolation: options.UsePersistentStage1Isolation,
+            preparedAudit: preparedAudit);
     }
 
     /// <summary>
@@ -1148,7 +1505,8 @@ public sealed class ReFsInPlaceShrinker
         bool preserveCheckpointOnCancel,
         int stage1CheckpointIntervalContainers,
         int stage2CompactionBatchSizeBlocks,
-        bool usePersistentStage1Isolation = true)
+        bool usePersistentStage1Isolation = true,
+        PreparedOfflineShrinkAudit? preparedAudit = null)
     {
         var ct = cancellationToken;
         if (!preserveCheckpointOnCancel)
@@ -1467,6 +1825,14 @@ public sealed class ReFsInPlaceShrinker
                         cancellationToken: ct,
                         preserveCheckpointOnCancel: preserveCheckpointOnCancel);
 
+                    // Reuse verified pre-write 13-tree audit ONLY when file identity + VHDX header + host size match
+                    // verbatim under this exclusive FileShare.None lock (eliminates duplicate pre-write full-tree scan!).
+                    var verifiedPreparedAudit = resumeCheckpoint is null
+                        && preparedAudit is not null
+                        && preparedAudit.MatchesExclusiveHandle(vhdx, targetVirtualDiskSizeBytes, reclaimExcessMetadataPools)
+                            ? preparedAudit
+                            : null;
+
                     // 1. Shrink ReFS 3.14 volume metadata + checkpointed container relocation + self-audit 0-mismatch + GPT shrink
                     var (innerResult, provablyFreeBands, partOff, bytesPerContainer) = ShrinkReFsAndGptOnDeviceInternal(
                         journaled,
@@ -1477,7 +1843,8 @@ public sealed class ReFsInPlaceShrinker
                         progress,
                         progressScaleMaxForReloc: compactHostVhdxFile ? 52.0 : 70.0,
                         ct,
-                        stage1Coordinator);
+                        stage1Coordinator,
+                        verifiedPreparedAudit);
 
                     activeCheckpoint = stage1Coordinator.CurrentCheckpoint;
 
@@ -1564,7 +1931,7 @@ public sealed class ReFsInPlaceShrinker
                         verifyVhdx,
                         verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
                         verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
-                    var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+                    var verifySnap = verifyReader.ReadSnapshotInternal(traverseAllTrees: true, strictChecksumMode: true, compactContainerTables: true);
                     if (!verifySnap.IsValidAndComplete)
                     {
                         var errDetail = string.Join("; ", verifySnap.Trees.SelectMany(t => t.Errors).Take(5));
@@ -1959,7 +2326,7 @@ public sealed class ReFsInPlaceShrinker
                     postStage2Vhdx,
                     verifyPart.StartingOffsetBytes(verifyGpt.LogicalSectorSizeBytes),
                     verifyPart.LengthBytes(verifyGpt.LogicalSectorSizeBytes));
-                var verifySnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+                var verifySnap = verifyReader.ReadSnapshotInternal(traverseAllTrees: true, strictChecksumMode: true, compactContainerTables: true);
                 if (!verifySnap.IsValidAndComplete)
                 {
                     throw new InvalidDataException(
@@ -2356,7 +2723,8 @@ public sealed class ReFsInPlaceShrinker
         IProgress<ReFsInPlaceShrinkProgress>? progress,
         double progressScaleMaxForReloc,
         CancellationToken cancellationToken,
-        Stage1CheckpointCoordinator? checkpointCoordinator = null)
+        Stage1CheckpointCoordinator? checkpointCoordinator = null,
+        PreparedOfflineShrinkAudit? preparedAudit = null)
     {
         var notes = externalNotes ?? [];
         if (checkpointCoordinator is null)
@@ -2364,37 +2732,84 @@ public sealed class ReFsInPlaceShrinker
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        var plan = PlanOnDevice(device, targetVirtualDiskSizeBytes, reclaimExcessMetadataPools, allowLiveMountedSampling: false);
-        if (!plan.CanProceed)
+        GptDiskLayout gpt;
+        ReFsVolumeReader reader;
+        ReFsVolumeSnapshot snap;
+        ReFsInPlaceShrinkPlan plan;
+        ComputedRelocationModel computed;
+
+        if (preparedAudit is not null && preparedAudit.Computed is not null)
         {
-            throw new InvalidOperationException($"In-place shrink plan blocked: {string.Join(" | ", plan.Blockers)}");
+            Interlocked.Increment(ref _preWriteAuditReuseCount);
+            gpt = preparedAudit.Gpt;
+            plan = preparedAudit.Plan;
+            snap = preparedAudit.Snapshot;
+            computed = preparedAudit.Computed;
+            reader = new ReFsVolumeReader(device, plan.OldPartitionOffsetBytes, plan.OldPartitionLengthBytes);
+        }
+        else
+        {
+            gpt = GptDiskParser.Parse(device);
+            var dataPart = gpt.Partitions.FirstOrDefault(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+            if (dataPart is null)
+            {
+                var earlyBlockers = new List<string>(GptDiskParser.ValidateForWrite(gpt));
+                if (device is VhdxRawDisk rawVhdx) earlyBlockers.AddRange(rawVhdx.ValidateGeometryForWrite());
+                throw new InvalidOperationException($"In-place shrink plan blocked: {string.Join(" | ", earlyBlockers.Count > 0 ? earlyBlockers : ["No GPT Basic Data Partition found."])}");
+            }
+
+            var partOff0 = dataPart.StartingOffsetBytes(gpt.LogicalSectorSizeBytes);
+            var partLen0 = dataPart.LengthBytes(gpt.LogicalSectorSizeBytes);
+            reader = new ReFsVolumeReader(device, partOff0, partLen0);
+            var primaryVbr = reader.ReadPrimaryVbr();
+            var estTargetContainers = ComputeTargetTotalContainersEstimate(gpt, dataPart, primaryVbr, targetVirtualDiskSizeBytes);
+
+            // Single strict 13-tree baseline audit: captures compact CT7/CT8 + raw rows for surviving/relocated bands
+            // + planning tree pages + physical LCNs in ONE pass (eliminates 3-4 redundant full-tree scans!).
+            Interlocked.Increment(ref _readSnapshotInvocations);
+            snap = reader.ReadSnapshotInternal(
+                traverseAllTrees: true,
+                strictChecksumMode: true,
+                compactContainerTables: true,
+                retainRawForTargetContainers: estTargetContainers,
+                collectPagesForRoots: PlanCollectedPageRoots,
+                collectVisitedPhysicalLcnsForRoots: RebuiltPhysicalLcnRoots,
+                preReadPrimaryVbr: primaryVbr);
+
+            plan = PlanOnDeviceCore(
+                device,
+                gpt,
+                reader,
+                snap,
+                targetVirtualDiskSizeBytes,
+                reclaimExcessMetadataPools,
+                allowLiveMountedSampling: false,
+                reclaimFreeLowRegionVhdxBlocks: true,
+                needRawContainerRows: true,
+                out var computedOut);
+
+            if (!plan.CanProceed)
+            {
+                throw new InvalidOperationException($"In-place shrink plan blocked: {string.Join(" | ", plan.Blockers)}");
+            }
+            if (!snap.IsValidAndComplete)
+            {
+                var errDetail = string.Join("; ", snap.Trees.SelectMany(t => t.Errors).Take(5));
+                throw new InvalidDataException(
+                    $"Full 13-tree baseline audit failed (completeness={snap.Completeness}, checksumFailures={snap.TotalChecksumsFailed}, ctMatch={snap.ContainerTablesMatch}, supbConsistent={snap.AllSuperblocksConsistent}): {errDetail}");
+            }
+            computed = computedOut ?? throw new InvalidOperationException("Internal error: relocation model was not produced for a valid shrink plan.");
         }
 
-        var gpt = GptDiskParser.Parse(device);
         var sectorSize = gpt.LogicalSectorSizeBytes;
         var partOff = plan.OldPartitionOffsetBytes;
-        var reader = new ReFsVolumeReader(device, partOff, plan.OldPartitionLengthBytes);
-        var snap = reader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
-        if (!snap.IsValidAndComplete)
-        {
-            var errDetail = string.Join("; ", snap.Trees.SelectMany(t => t.Errors).Take(5));
-            throw new InvalidDataException(
-                $"Full 13-tree baseline audit failed (completeness={snap.Completeness}, checksumFailures={snap.TotalChecksumsFailed}, ctMatch={snap.ContainerTablesMatch}, supbConsistent={snap.AllSuperblocksConsistent}): {errDetail}");
-        }
         var vbr = snap.PrimaryVbr;
         var cpc = vbr.ClustersPerContainer; // 16,384
         var targetContainers = plan.TargetVolumeTotalContainers;
         var targetClusters = plan.TargetVolumeTotalClusters;
 
-        var computed = ComputeRelocationPlan(reader, snap, vbr, targetContainers, reclaimExcessMetadataPools, out var planErrors);
-        if (planErrors.Count > 0)
-        {
-            throw new InvalidOperationException(string.Join(" | ", planErrors));
-        }
-
         checkpointCoordinator?.InitializeOrValidatePlan(computed.Relocations);
 
-        var ctMapBefore = snap.ContainerTable7.ToDictionary(c => c.ContainerId);
         var volumeSig = BinaryPrimitives.ReadUInt32LittleEndian(snap.PrimarySuperblock.RawBytes.AsSpan(0x0C, 4));
         var newVClock = snap.ActiveCheckpoint.VirtualClock + 2;
         var newAClock = snap.ActiveCheckpoint.AllocatorClock + 2;
@@ -2579,9 +2994,9 @@ public sealed class ReFsInPlaceShrinker
         }
 
         // Free old pages of Root#1 (MedAlloc), Root#2 (ContainerAlloc), Root#11 (IntegrityState) from ContainerAlloc bitmaps
-        var oldMedPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[1].PageRef, false, vbr, ctMapBefore);
-        var oldCaPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[2].PageRef, false, vbr, ctMapBefore);
-        var oldR11Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[11].PageRef, false, vbr, ctMapBefore);
+        var oldMedPages = GetOrCollectTreePages(reader, snap, 1, isPhysical: false, vbr);
+        var oldCaPages = GetOrCollectTreePages(reader, snap, 2, isPhysical: false, vbr);
+        var oldR11Pages = GetOrCollectTreePages(reader, snap, 11, isPhysical: false, vbr);
 
         // Map old PLCNs through any ContainerAlloc band relocation before clearing their 4-cluster bits
         var caRelocOldBandToNewBand = computed.Relocations
@@ -2712,32 +3127,57 @@ public sealed class ReFsInPlaceShrinker
         // ------------------------------------------------------------------
         // STEP 4: Rebuild SmallAlloc pool + Container Table #7/#8 + SmallAlloc #12 (Physical-addressed)
         // ------------------------------------------------------------------
-        var oldCt7Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[7].PageRef, true, vbr, ctMapBefore);
-        var oldCt8Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[8].PageRef, true, vbr, ctMapBefore);
-        var oldSaPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[12].PageRef, true, vbr, ctMapBefore);
+        var oldSaPages = GetOrCollectTreePages(reader, snap, 12, isPhysical: true, vbr);
+        var ct7TreeAudit = snap.Trees.First(t => t.RootIndex == 7);
+        var ct8TreeAudit = snap.Trees.First(t => t.RootIndex == 8);
 
         var smallAllocBitmaps = computed.FinalSmallAllocBitmaps; // PLCN-start -> 2048B bitmap (only retained low 0x4001 bands)
 
         // SR-06: Clear old CT7 / CT8 / SmallAlloc pages by EVERY resolved physical LCN individually with unique ownership check!
         var clearedSaClusters = new HashSet<ulong>();
-        foreach (var oldPage in oldCt7Pages.Concat(oldCt8Pages).Concat(oldSaPages))
+        void ClearOldSaCluster(ulong plcn)
+        {
+            if (!clearedSaClusters.Add(plcn))
+            {
+                throw new InvalidDataException($"Duplicate cluster 0x{plcn:X} claimed by multiple rebuilt SmallAlloc metadata pages.");
+            }
+            var bandStart = (plcn / cpc) * cpc;
+            var offsetInBand = (int)(plcn % cpc);
+            if (offsetInBand < 0 || offsetInBand >= (int)cpc)
+            {
+                throw new InvalidDataException($"SmallAlloc cluster offset {offsetInBand} out of bounds for cluster 0x{plcn:X}.");
+            }
+            if (smallAllocBitmaps.TryGetValue(bandStart, out var bm))
+            {
+                ClearBits(bm, offsetInBand, 1);
+            }
+        }
+
+        if (snap.TreeVisitedPhysicalLcns is not null
+            && snap.TreeVisitedPhysicalLcns.TryGetValue(7, out var ct7Plcns)
+            && snap.TreeVisitedPhysicalLcns.TryGetValue(8, out var ct8Plcns))
+        {
+            foreach (var plcn in ct7Plcns) ClearOldSaCluster(plcn);
+            foreach (var plcn in ct8Plcns) ClearOldSaCluster(plcn);
+        }
+        else
+        {
+            var oldCt7Pages = GetOrCollectTreePages(reader, snap, 7, isPhysical: true, vbr);
+            var oldCt8Pages = GetOrCollectTreePages(reader, snap, 8, isPhysical: true, vbr);
+            foreach (var oldPage in oldCt7Pages.Concat(oldCt8Pages))
+            {
+                foreach (var plcn in oldPage.AllResolvedPhysicalLcns)
+                {
+                    ClearOldSaCluster(plcn);
+                }
+            }
+        }
+
+        foreach (var oldPage in oldSaPages)
         {
             foreach (var plcn in oldPage.AllResolvedPhysicalLcns)
             {
-                if (!clearedSaClusters.Add(plcn))
-                {
-                    throw new InvalidDataException($"Duplicate cluster 0x{plcn:X} claimed by multiple rebuilt SmallAlloc metadata pages.");
-                }
-                var bandStart = (plcn / cpc) * cpc;
-                var offsetInBand = (int)(plcn % cpc);
-                if (offsetInBand < 0 || offsetInBand >= (int)cpc)
-                {
-                    throw new InvalidDataException($"SmallAlloc cluster offset {offsetInBand} out of bounds for cluster 0x{plcn:X}.");
-                }
-                if (smallAllocBitmaps.TryGetValue(bandStart, out var bm))
-                {
-                    ClearBits(bm, offsetInBand, 1);
-                }
+                ClearOldSaCluster(plcn);
             }
         }
 
@@ -2757,11 +3197,11 @@ public sealed class ReFsInPlaceShrinker
         }
 
         // 4A. Build Root #7 (CT1) and Root #8 (CT2)
-        var ct7Desc = (byte[])oldCt7Pages[0].TableDescriptorBytes.Clone();
+        var ct7Desc = (byte[])ct7TreeAudit.RootTableDescriptorBytes.Clone();
         BinaryPrimitives.WriteUInt64LittleEndian(ct7Desc.AsSpan(0x20, 8), targetContainers);
         BinaryPrimitives.WriteUInt64LittleEndian(ct7Desc.AsSpan(0x28, 8), maxCid);
 
-        var ct8Desc = (byte[])oldCt8Pages[0].TableDescriptorBytes.Clone();
+        var ct8Desc = (byte[])ct8TreeAudit.RootTableDescriptorBytes.Clone();
         BinaryPrimitives.WriteUInt64LittleEndian(ct8Desc.AsSpan(0x20, 8), targetContainers);
         BinaryPrimitives.WriteUInt64LittleEndian(ct8Desc.AsSpan(0x28, 8), maxCid);
 
@@ -2890,7 +3330,7 @@ public sealed class ReFsInPlaceShrinker
         // STEP 6: Full Read-Back Self-Verification (including all 3 SUPBs & 13 trees) BEFORE updating GPT!
         // ------------------------------------------------------------------
         var verifyReader = new ReFsVolumeReader(device, partOff, plan.NewPartitionLengthBytes);
-        var postSnap = verifyReader.ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+        var postSnap = verifyReader.ReadSnapshotInternal(traverseAllTrees: true, strictChecksumMode: true, compactContainerTables: true);
         if (!postSnap.IsValidAndComplete)
         {
             var detail = string.Join("; ", postSnap.ChecksumFailures.Take(5).Select(f => $"{f.Context}@0x{f.Lcn:X}")
@@ -2898,13 +3338,17 @@ public sealed class ReFsInPlaceShrinker
             throw new InvalidDataException(
                 $"Post-shrink ReFS self-audit failed (completeness={postSnap.Completeness}, checksumFailures={postSnap.TotalChecksumsFailed}, ctMatch={postSnap.ContainerTablesMatch}, supbConsistent={postSnap.AllSuperblocksConsistent}): {detail}");
         }
-        if ((ulong)postSnap.ContainerTable7.Count != targetContainers)
+        var postCompactCt7 = postSnap.CompactContainerTable7 is { } postCt7List
+            ? CollectionsMarshal.AsSpan(postCt7List)
+            : ReadOnlySpan<ReFsCompactContainerEntry>.Empty;
+        if ((ulong)postCompactCt7.Length != targetContainers)
         {
             throw new InvalidDataException(
-                $"Post-shrink Container Table invariant failed: match={postSnap.ContainerTablesMatch}, count={postSnap.ContainerTable7.Count}, expected={targetContainers}.");
+                $"Post-shrink Container Table invariant failed: match={postSnap.ContainerTablesMatch}, count={postCompactCt7.Length}, expected={targetContainers}.");
         }
-        foreach (var c in postSnap.ContainerTable7)
+        for (var i = 0; i < postCompactCt7.Length; i++)
         {
+            ref readonly var c = ref postCompactCt7[i];
             if (c.PhysicalStartCluster + c.PhysicalLengthClusters > targetClusters)
             {
                 throw new InvalidDataException($"Post-shrink container 0x{c.ContainerId:X} still maps beyond targetClusters (physStart=0x{c.PhysicalStartCluster:X}).");
@@ -2978,6 +3422,32 @@ public sealed class ReFsInPlaceShrinker
         SortedDictionary<ulong, byte[]> FinalSmallAllocBitmaps,
         ReFsBuiltLeafRow? SmallAllocBootShortRow);
 
+    private struct OldBandState
+    {
+        public bool Present;
+        public ulong ContainerId;
+        public uint Flags14;
+        public bool HasBitmap;
+        public byte[]? BitmapBytes;
+        public ulong CachedBitmapAllocatedClusters;
+        public ushort MedRowType12;
+        public ushort MedField14;
+        public ushort MedPinned16;
+        public MediumShortRunKind ShortRunKind;
+
+        public readonly ulong AllocatedClusters => HasBitmap && BitmapBytes is not null
+            ? CachedBitmapAllocatedClusters
+            : ShortRunKind switch
+            {
+                MediumShortRunKind.AllFree or MediumShortRunKind.FlaggedFree => 0UL,
+                MediumShortRunKind.Delegated
+                    or MediumShortRunKind.FullData
+                    or MediumShortRunKind.FullPinned
+                    or MediumShortRunKind.FlaggedFull => 16384UL,
+                _ => 16384UL
+            };
+    }
+
     internal static ComputedRelocationModel ComputeRelocationPlan(
         ReFsVolumeReader reader,
         ReFsVolumeSnapshot snap,
@@ -2985,48 +3455,129 @@ public sealed class ReFsInPlaceShrinker
         ulong targetContainers,
         bool reclaimExcessMetadataPools,
         out List<string> blockers)
+        => ComputeRelocationPlanCore(
+            reader,
+            snap,
+            vbr,
+            targetContainers,
+            reclaimExcessMetadataPools,
+            needRawContainerRows: true,
+            out blockers);
+
+    private static ComputedRelocationModel ComputeRelocationPlanCore(
+        ReFsVolumeReader reader,
+        ReFsVolumeSnapshot snap,
+        ReFsVbr vbr,
+        ulong targetContainers,
+        bool reclaimExcessMetadataPools,
+        bool needRawContainerRows,
+        out List<string> blockers)
     {
         blockers = [];
         var cpc = vbr.ClustersPerContainer;
         var oldContainers = vbr.TotalContainers;
         var newLastBand = targetContainers - 1;
         var oldLastBand = oldContainers - 1;
-        var ctMap = snap.ContainerTable7.ToDictionary(c => c.ContainerId);
 
-        // 1. Load complete band map from Container Table #7 + Medium Allocator (SR-07 & SR-12)
-        var oldBands = new MutableBandState[oldContainers];
-        foreach (var c in snap.ContainerTable7)
+        Dictionary<ulong, ReFsContainerMapping>? fallbackCtMap = null;
+        Dictionary<ulong, ReFsContainerMapping> GetFallbackCtMap()
+            => fallbackCtMap ??= snap.ContainerTable7.ToDictionary(c => c.ContainerId);
+
+        (byte[] RawKey, byte[] RawValue) GetRawContainerRow(ulong cid)
         {
-            if (c.PhysicalStartCluster % cpc != 0 || c.PhysicalLengthClusters != cpc)
+            if (!needRawContainerRows)
             {
-                blockers.Add($"Container 0x{c.ContainerId:X} has unaligned extent (start=0x{c.PhysicalStartCluster:X}, len=0x{c.PhysicalLengthClusters:X}, cpc={cpc}).");
-                continue;
+                return ([], []);
             }
-            var band = c.PhysicalStartCluster / cpc;
-            if (band >= oldContainers)
+            if (snap.RetainedRawContainerRows is not null && snap.RetainedRawContainerRows.TryGetValue(cid, out var retained))
             {
-                blockers.Add($"Container 0x{c.ContainerId:X} points outside volume (band {band} >= {oldContainers}).");
-                continue;
+                return retained;
             }
-            if (oldBands[band] is not null)
+            if (snap.ContainerTable7.Count > 0 && GetFallbackCtMap().TryGetValue(cid, out var full))
             {
-                blockers.Add($"Container Table collision: both CID 0x{oldBands[band].ContainerId:X} and CID 0x{c.ContainerId:X} map to physical band {band}.");
-                continue;
+                return (full.RawKey, full.RawValue);
             }
-            var f14 = BinaryPrimitives.ReadUInt32LittleEndian(c.RawValue.AsSpan(0x14, 4));
-            oldBands[band] = new MutableBandState
+            return ([], []);
+        }
+
+        MutableBandState MaterializeMutableBand(ulong targetBand, in OldBandState src)
+        {
+            var (rk, rv) = GetRawContainerRow(src.ContainerId);
+            return new MutableBandState
             {
-                Band = band,
-                ContainerId = c.ContainerId,
-                Flags14 = f14,
-                RawContainerKey = (byte[])c.RawKey.Clone(),
-                RawContainerValue = (byte[])c.RawValue.Clone()
+                Band = targetBand,
+                ContainerId = src.ContainerId,
+                Flags14 = src.Flags14,
+                RawContainerKey = rk.Length > 0 ? (byte[])rk.Clone() : [],
+                RawContainerValue = rv.Length > 0 ? (byte[])rv.Clone() : [],
+                HasBitmap = src.HasBitmap,
+                BitmapBytes = src.BitmapBytes is not null ? (byte[])src.BitmapBytes.Clone() : null,
+                MedRowType12 = src.MedRowType12,
+                MedField14 = src.MedField14,
+                MedPinned16 = src.MedPinned16,
+                ShortRunKind = src.ShortRunKind
             };
+        }
+
+        // 1. Load complete band map into compact struct array (zero per-band heap objects for 1M+ containers!) (SR-07 & SR-12)
+        var oldBands = new OldBandState[oldContainers];
+        if (snap.CompactContainerTable7 is { } compactCt7List)
+        {
+            var compactCt7 = CollectionsMarshal.AsSpan(compactCt7List);
+            for (var i = 0; i < compactCt7.Length; i++)
+            {
+                ref readonly var c = ref compactCt7[i];
+                if (c.PhysicalStartCluster % cpc != 0 || c.PhysicalLengthClusters != cpc)
+                {
+                    blockers.Add($"Container 0x{c.ContainerId:X} has unaligned extent (start=0x{c.PhysicalStartCluster:X}, len=0x{c.PhysicalLengthClusters:X}, cpc={cpc}).");
+                    continue;
+                }
+                var band = c.PhysicalStartCluster / cpc;
+                if (band >= oldContainers)
+                {
+                    blockers.Add($"Container 0x{c.ContainerId:X} points outside volume (band {band} >= {oldContainers}).");
+                    continue;
+                }
+                if (oldBands[band].Present)
+                {
+                    blockers.Add($"Container Table collision: both CID 0x{oldBands[band].ContainerId:X} and CID 0x{c.ContainerId:X} map to physical band {band}.");
+                    continue;
+                }
+                oldBands[band].Present = true;
+                oldBands[band].ContainerId = c.ContainerId;
+                oldBands[band].Flags14 = c.Flags14;
+            }
+        }
+        else
+        {
+            foreach (var c in snap.ContainerTable7)
+            {
+                if (c.PhysicalStartCluster % cpc != 0 || c.PhysicalLengthClusters != cpc)
+                {
+                    blockers.Add($"Container 0x{c.ContainerId:X} has unaligned extent (start=0x{c.PhysicalStartCluster:X}, len=0x{c.PhysicalLengthClusters:X}, cpc={cpc}).");
+                    continue;
+                }
+                var band = c.PhysicalStartCluster / cpc;
+                if (band >= oldContainers)
+                {
+                    blockers.Add($"Container 0x{c.ContainerId:X} points outside volume (band {band} >= {oldContainers}).");
+                    continue;
+                }
+                if (oldBands[band].Present)
+                {
+                    blockers.Add($"Container Table collision: both CID 0x{oldBands[band].ContainerId:X} and CID 0x{c.ContainerId:X} map to physical band {band}.");
+                    continue;
+                }
+                var f14 = BinaryPrimitives.ReadUInt32LittleEndian(c.RawValue.AsSpan(0x14, 4));
+                oldBands[band].Present = true;
+                oldBands[band].ContainerId = c.ContainerId;
+                oldBands[band].Flags14 = f14;
+            }
         }
 
         for (ulong b = 0; b < oldContainers; b++)
         {
-            if (oldBands[b] is null)
+            if (!oldBands[b].Present)
             {
                 blockers.Add($"Container Table is missing physical band {b}.");
                 if (blockers.Count >= 16) break;
@@ -3034,72 +3585,81 @@ public sealed class ReFsInPlaceShrinker
         }
 
         // Populate MediumAlloc per-band state with strict alignment, overlap, and full-coverage checks (SR-12)
-        var medPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[1].PageRef, false, vbr, ctMap);
+        var medPages = GetOrCollectTreePages(reader, snap, 1, isPhysical: false, vbr, fallbackCtMap);
         var medCovered = new bool[oldContainers];
-        foreach (var row in medPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        foreach (var page in medPages)
         {
-            if (row.Key.Length < 16 || row.Value.Length < 24)
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                blockers.Add($"Malformed MediumAlloc leaf row (keyLen={row.Key.Length}, valLen={row.Value.Length}).");
-                continue;
-            }
-            var startCluster = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
-            var lenClusters = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(8, 8));
-            var m10 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x10, 2));
-            var m12 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x12, 2));
-            var m14 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x14, 2));
-            var m16 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x16, 2));
-
-            if (lenClusters == 0 || startCluster % cpc != 0 || lenClusters % cpc != 0
-                || startCluster > vbr.TotalClusters || lenClusters > vbr.TotalClusters - startCluster)
-            {
-                blockers.Add($"Unaligned or out-of-range MediumAlloc row [start=0x{startCluster:X}, len=0x{lenClusters:X}] (cpc={cpc}, total=0x{vbr.TotalClusters:X}).");
-                continue;
-            }
-
-            if (row.Value.Length >= 24 + 2048 && lenClusters == cpc)
-            {
-                var band = startCluster / cpc;
-                if (band < oldContainers)
+                if (row.IsDeleted) continue;
+                if (row.Key.Length < 16 || row.Value.Length < 24)
                 {
-                    if (medCovered[band])
+                    blockers.Add($"Malformed MediumAlloc leaf row (keyLen={row.Key.Length}, valLen={row.Value.Length}).");
+                    continue;
+                }
+                var startCluster = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
+                var lenClusters = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(8, 8));
+                var m10 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x10, 2));
+                var m12 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x12, 2));
+                var m14 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x14, 2));
+                var m16 = BinaryPrimitives.ReadUInt16LittleEndian(row.Value.AsSpan(0x16, 2));
+
+                if (lenClusters == 0 || startCluster % cpc != 0 || lenClusters % cpc != 0
+                    || startCluster > vbr.TotalClusters || lenClusters > vbr.TotalClusters - startCluster)
+                {
+                    blockers.Add($"Unaligned or out-of-range MediumAlloc row [start=0x{startCluster:X}, len=0x{lenClusters:X}] (cpc={cpc}, total=0x{vbr.TotalClusters:X}).");
+                    continue;
+                }
+
+                if (row.Value.Length >= 24 + 2048 && lenClusters == cpc)
+                {
+                    var band = startCluster / cpc;
+                    if (band < oldContainers)
                     {
-                        blockers.Add($"Overlapping MediumAlloc coverage detected at band {band}.");
-                    }
-                    medCovered[band] = true;
-                    if (oldBands[band] is not null)
-                    {
-                        oldBands[band].HasBitmap = true;
-                        oldBands[band].BitmapBytes = row.Value.AsSpan(24, 2048).ToArray();
-                        oldBands[band].MedRowType12 = m12;
-                        oldBands[band].MedField14 = m14;
-                        oldBands[band].MedPinned16 = m16;
-                        oldBands[band].ShortRunKind = MediumShortRunKind.None;
+                        if (medCovered[band])
+                        {
+                            blockers.Add($"Overlapping MediumAlloc coverage detected at band {band}.");
+                        }
+                        medCovered[band] = true;
+                        ref var bandSt = ref oldBands[band];
+                        if (bandSt.Present)
+                        {
+                            var bm = row.Value.AsSpan(24, 2048).ToArray();
+                            bandSt.HasBitmap = true;
+                            bandSt.BitmapBytes = bm;
+                            bandSt.CachedBitmapAllocatedClusters = CountSetBits(bm);
+                            bandSt.MedRowType12 = m12;
+                            bandSt.MedField14 = m14;
+                            bandSt.MedPinned16 = m16;
+                            bandSt.ShortRunKind = MediumShortRunKind.None;
+                        }
                     }
                 }
-            }
-            else
-            {
-                var startBand = startCluster / cpc;
-                var bandCount = lenClusters / cpc;
-                var shortKind = ClassifyMediumShortRun(m10, m12, m14, m16, bandCount);
-                for (ulong k = 0; k < bandCount; k++)
+                else
                 {
-                    var b = startBand + k;
-                    if (b < oldContainers)
+                    var startBand = startCluster / cpc;
+                    var bandCount = lenClusters / cpc;
+                    var shortKind = ClassifyMediumShortRun(m10, m12, m14, m16, bandCount);
+                    for (ulong k = 0; k < bandCount; k++)
                     {
-                        if (medCovered[b])
+                        var b = startBand + k;
+                        if (b < oldContainers)
                         {
-                            blockers.Add($"Overlapping MediumAlloc coverage detected at band {b}.");
-                        }
-                        medCovered[b] = true;
-                        if (oldBands[b] is not null)
-                        {
-                            oldBands[b].HasBitmap = false;
-                            oldBands[b].MedRowType12 = m12;
-                            oldBands[b].MedField14 = m14;
-                            oldBands[b].MedPinned16 = m16;
-                            oldBands[b].ShortRunKind = shortKind;
+                            if (medCovered[b])
+                            {
+                                blockers.Add($"Overlapping MediumAlloc coverage detected at band {b}.");
+                            }
+                            medCovered[b] = true;
+                            ref var bandSt = ref oldBands[b];
+                            if (bandSt.Present)
+                            {
+                                bandSt.HasBitmap = false;
+                                bandSt.MedRowType12 = m12;
+                                bandSt.MedField14 = m14;
+                                bandSt.MedPinned16 = m16;
+                                bandSt.ShortRunKind = shortKind;
+                            }
                         }
                     }
                 }
@@ -3115,8 +3675,8 @@ public sealed class ReFsInPlaceShrinker
                 if (blockers.Count >= 16) break;
                 continue;
             }
-            var st = oldBands[b];
-            if (st is null) continue;
+            ref readonly var st = ref oldBands[b];
+            if (!st.Present) continue;
             if (!st.HasBitmap && (st.ShortRunKind == MediumShortRunKind.Unknown || st.ShortRunKind == MediumShortRunKind.None))
             {
                 blockers.Add(
@@ -3125,19 +3685,23 @@ public sealed class ReFsInPlaceShrinker
         }
 
         // 2. Load ContainerAlloc (Root #2) & SmallAlloc (Root #12) bitmaps, and find which pool bands have LIVE non-rebuilt pages
-        var caPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[2].PageRef, false, vbr, ctMap);
+        var caPages = GetOrCollectTreePages(reader, snap, 2, isPhysical: false, vbr, fallbackCtMap);
         var caBitmaps = new SortedDictionary<ulong, byte[]>();
-        foreach (var row in caPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        foreach (var page in caPages)
         {
-            if (row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                var st = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
-                caBitmaps[st] = row.Value.AsSpan(24, 2048).ToArray();
+                if (!row.IsDeleted && row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
+                {
+                    var st = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
+                    caBitmaps[st] = row.Value.AsSpan(24, 2048).ToArray();
+                }
             }
         }
 
         // SR-06: Track exact per-cluster physical LCNs (all 4 individual clusters per page!) for rebuilt trees
-        var oldR11Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[11].PageRef, false, vbr, ctMap);
+        var oldR11Pages = GetOrCollectTreePages(reader, snap, 11, isPhysical: false, vbr, fallbackCtMap);
         var rebuiltCaClusterSet = new HashSet<ulong>();
         foreach (var p in medPages.Concat(caPages).Concat(oldR11Pages))
         {
@@ -3175,12 +3739,29 @@ public sealed class ReFsInPlaceShrinker
             else caEmptyBands.Add(band);
         }
 
-        // Load SmallAlloc (Root #12) bitmaps & boot short row [0x24..0x30)
-        var saPages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[12].PageRef, true, vbr, ctMap);
-        var ct7Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[7].PageRef, true, vbr, ctMap);
-        var ct8Pages = CollectAllTreePages(reader, snap.ActiveCheckpoint.Roots[8].PageRef, true, vbr, ctMap);
+        // Load SmallAlloc (Root #12) bitmaps & boot short row [0x24..0x30); reuse captured CT7/CT8 physical LCNs without re-reading 24K pages!
+        var saPages = GetOrCollectTreePages(reader, snap, 12, isPhysical: true, vbr, fallbackCtMap);
         var rebuiltSaClusterSet = new HashSet<ulong>();
-        foreach (var p in ct7Pages.Concat(ct8Pages).Concat(saPages))
+        if (snap.TreeVisitedPhysicalLcns is not null
+            && snap.TreeVisitedPhysicalLcns.TryGetValue(7, out var ct7Plcns)
+            && snap.TreeVisitedPhysicalLcns.TryGetValue(8, out var ct8Plcns))
+        {
+            foreach (var plcn in ct7Plcns) rebuiltSaClusterSet.Add(plcn);
+            foreach (var plcn in ct8Plcns) rebuiltSaClusterSet.Add(plcn);
+        }
+        else
+        {
+            var ct7Pages = GetOrCollectTreePages(reader, snap, 7, isPhysical: true, vbr, fallbackCtMap);
+            var ct8Pages = GetOrCollectTreePages(reader, snap, 8, isPhysical: true, vbr, fallbackCtMap);
+            foreach (var p in ct7Pages.Concat(ct8Pages))
+            {
+                foreach (var plcn in p.AllResolvedPhysicalLcns)
+                {
+                    rebuiltSaClusterSet.Add(plcn);
+                }
+            }
+        }
+        foreach (var p in saPages)
         {
             foreach (var plcn in p.AllResolvedPhysicalLcns)
             {
@@ -3190,27 +3771,32 @@ public sealed class ReFsInPlaceShrinker
 
         var saBitmaps = new SortedDictionary<ulong, byte[]>();
         ReFsBuiltLeafRow? saBootRow = null;
-        foreach (var row in saPages.Where(p => p.TreeLevel == 0).SelectMany(p => p.Rows).Where(r => !r.IsDeleted))
+        foreach (var page in saPages)
         {
-            if (row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
+            if (page.TreeLevel != 0) continue;
+            foreach (var row in page.Rows)
             {
-                var st = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
-                saBitmaps[st] = row.Value.AsSpan(24, 2048).ToArray();
-            }
-            else if (row.Key.Length == 16 && BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8)) == 0x24)
-            {
-                // Preserve boot [0x24..0x30) 12-cluster entry, marking it clean/free since CT7/CT8/SmallAlloc will live in Band 1+
-                var cleanVal = (byte[])row.Value.Clone();
-                BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x10, 2), 0x000C);
-                BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x12, 2), 0x0001);
-                BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x14, 2), 0x0118);
-                BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x16, 2), 0x0000);
-                if (cleanVal.Length >= 26)
+                if (row.IsDeleted) continue;
+                if (row.Key.Length == 16 && row.Value.Length >= 24 + 2048)
                 {
-                    cleanVal[24] = 0x00;
-                    cleanVal[25] = 0xF0;
+                    var st = BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8));
+                    saBitmaps[st] = row.Value.AsSpan(24, 2048).ToArray();
                 }
-                saBootRow = new ReFsBuiltLeafRow((byte[])row.Key.Clone(), cleanVal);
+                else if (row.Key.Length == 16 && BinaryPrimitives.ReadUInt64LittleEndian(row.Key.AsSpan(0, 8)) == 0x24)
+                {
+                    // Preserve boot [0x24..0x30) 12-cluster entry, marking it clean/free since CT7/CT8/SmallAlloc will live in Band 1+
+                    var cleanVal = (byte[])row.Value.Clone();
+                    BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x10, 2), 0x000C);
+                    BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x12, 2), 0x0001);
+                    BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x14, 2), 0x0118);
+                    BinaryPrimitives.WriteUInt16LittleEndian(cleanVal.AsSpan(0x16, 2), 0x0000);
+                    if (cleanVal.Length >= 26)
+                    {
+                        cleanVal[24] = 0x00;
+                        cleanVal[25] = 0xF0;
+                    }
+                    saBootRow = new ReFsBuiltLeafRow((byte[])row.Key.Clone(), cleanVal);
+                }
             }
         }
 
@@ -3244,8 +3830,8 @@ public sealed class ReFsInPlaceShrinker
         // and the full 13-tree reachability graph BEFORE choosing any destination, discard, or unmap band!
         for (ulong b = 0; b < oldContainers; b++)
         {
-            var st = oldBands[b];
-            if (st is null) continue;
+            ref readonly var st = ref oldBands[b];
+            if (!st.Present) continue;
             if (st.Flags14 == FlagFreeContainer)
             {
                 var medNonEmpty = st.AllocatedClusters != 0
@@ -3329,10 +3915,10 @@ public sealed class ReFsInPlaceShrinker
 
         // SR-07: Triple-agreement empty container check:
         // CT (f14=0x2000 or 0-alloc f14=0x0000) + MediumAlloc (0 allocated clusters) + 13-tree reachability graph (0 non-rebuilt refs)
-        bool IsProvenEmptyContainer(MutableBandState st) =>
-            !nonRebuiltVisitedBands.Contains(st.Band)
-            && !caLiveNonRebuiltBands.Contains(st.Band)
-            && !saPinnedNonRebuiltBands.Contains(st.Band)
+        bool IsProvenEmptyContainer(ulong bandIdx, in OldBandState st) =>
+            !nonRebuiltVisitedBands.Contains(bandIdx)
+            && !caLiveNonRebuiltBands.Contains(bandIdx)
+            && !saPinnedNonRebuiltBands.Contains(bandIdx)
             && st.AllocatedClusters == 0
             && ((st.Flags14 == FlagFreeContainer && (st.HasBitmap || st.ShortRunKind == MediumShortRunKind.AllFree))
                 || (st.Flags14 == FlagPartialData && st.HasBitmap));
@@ -3341,9 +3927,9 @@ public sealed class ReFsInPlaceShrinker
         var rawFreeLowBands = new List<ulong>();
         for (ulong b = 1; b < newLastBand; b++)
         {
-            var st = oldBands[b];
-            if (st is null) continue;
-            if (IsProvenEmptyContainer(st) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b)))
+            ref readonly var st = ref oldBands[b];
+            if (!st.Present) continue;
+            if (IsProvenEmptyContainer(b, in st) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b)))
             {
                 rawFreeLowBands.Add(b);
             }
@@ -3361,9 +3947,9 @@ public sealed class ReFsInPlaceShrinker
         for (ulong b = newLastBand; b < oldContainers; b++)
         {
             if (b == oldLastBand) continue;
-            var src = oldBands[b];
-            if (src is null) continue;
-            if (IsProvenEmptyContainer(src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
+            ref readonly var src = ref oldBands[b];
+            if (!src.Present) continue;
+            if (IsProvenEmptyContainer(b, in src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
             if (b != origChkp0Band && b != origChkp1Band && saPinnedNonRebuiltBands.Contains(b)) continue;
             neededRelocSlots++;
             if (b == origChkp0Band && b == origChkp1Band)
@@ -3383,25 +3969,26 @@ public sealed class ReFsInPlaceShrinker
 
         // 6. Initialize finalBands[0 .. targetContainers - 1] starting with low bands that stay in place
         var finalBands = new MutableBandState[targetContainers];
-        finalBands[0] = oldBands[0] is not null ? CloneBandState(oldBands[0]) : MakeFreeBandState(0, 0, [], []); // Band 0 fixed
+        finalBands[0] = oldBands[0].Present ? MaterializeMutableBand(0, in oldBands[0]) : MakeFreeBandState(0, 0, [], []); // Band 0 fixed
 
         for (ulong b = 1; b < newLastBand; b++)
         {
-            var st = oldBands[b];
-            if (st is null) continue;
+            ref readonly var st = ref oldBands[b];
+            if (!st.Present) continue;
             if (reclaimedSet.Contains(b) || (st.Flags14 == FlagPartialData && st.HasBitmap && st.AllocatedClusters == 0 && !nonRebuiltVisitedBands.Contains(b)))
             {
-                finalBands[b] = MakeFreeBandState(b, st.ContainerId, st.RawContainerKey, st.RawContainerValue);
+                var (rk, rv) = GetRawContainerRow(st.ContainerId);
+                finalBands[b] = MakeFreeBandState(b, st.ContainerId, rk, rv);
             }
             else
             {
-                finalBands[b] = CloneBandState(st);
+                finalBands[b] = MaterializeMutableBand(b, in st);
             }
         }
 
         // Reserve newLastBand for the tail Backup SUPB/VBR container (reusing oldLastBand's CID!)
-        var oldLastState = oldBands[oldLastBand];
-        if (oldLastState is not null)
+        ref readonly var oldLastState = ref oldBands[oldLastBand];
+        if (oldLastState.Present)
         {
             // SR-05: If oldLastBand contains any active clusters beyond the 4 tail SUPB/VBR clusters (excluding CHKP handled below),
             // refuse to blindly discard co-resident data!
@@ -3424,7 +4011,8 @@ public sealed class ReFsInPlaceShrinker
                     blockers.Add($"Old tail band {oldLastBand} contains {nonTailBits} active non-SUPB/non-CHKP cluster(s); cannot safely collapse to Backup SUPB/VBR-only tail band.");
                 }
             }
-            finalBands[newLastBand] = MakeTailSystemBandState(newLastBand, oldLastState.ContainerId, oldLastState.RawContainerKey, oldLastState.RawContainerValue, cpc);
+            var (lastRk, lastRv) = GetRawContainerRow(oldLastState.ContainerId);
+            finalBands[newLastBand] = MakeTailSystemBandState(newLastBand, oldLastState.ContainerId, lastRk, lastRv, cpc);
         }
 
         // 7. Collect every band at >= newLastBand that MUST be relocated into freeLowBands
@@ -3486,9 +4074,9 @@ public sealed class ReFsInPlaceShrinker
         for (ulong b = newLastBand; b < oldContainers; b++)
         {
             if (b == oldLastBand) continue; // Handled above as newLastBand + oldLastBand CHKP relocation
-            var src = oldBands[b];
-            if (src is null) continue;
-            if (IsProvenEmptyContainer(src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
+            ref readonly var src = ref oldBands[b];
+            if (!src.Present) continue;
+            if (IsProvenEmptyContainer(b, in src) || (reclaimedSet.Contains(b) && !nonRebuiltVisitedBands.Contains(b))) continue;
 
             // SR-05: Checkpoint band relocation with strict non-aliasing and co-resident data preservation!
             var hasChkp0 = b == origChkp0Band;
@@ -3536,9 +4124,7 @@ public sealed class ReFsInPlaceShrinker
                     // Preserve the ENTIRE band (bitmap, CID, flags, and all non-CHKP co-resident active clusters)!
                     // Because origChkp0Lcn != origChkp1Lcn, preserving their in-band offsets keeps them strictly disjoint!
                     var dstBand = freeLowBands.Dequeue();
-                    var moved = CloneBandState(src);
-                    moved.Band = dstBand;
-                    finalBands[dstBand] = moved;
+                    finalBands[dstBand] = MaterializeMutableBand(dstBand, in src);
                     if (hasChkp0) finalChkp0Lcn = dstBand * cpc + (ulong)off0;
                     if (hasChkp1) finalChkp1Lcn = dstBand * cpc + (ulong)off1;
                     totalRelocBytes += cpc * ClusterSize4K;
@@ -3547,6 +4133,7 @@ public sealed class ReFsInPlaceShrinker
                 else if (hasChkp0 && hasChkp1)
                 {
                     // Both CHKP#0 and CHKP#1 live in a dedicated CHKP-only band: allocate TWO strictly disjoint locations!
+                    var (srcRk, srcRv) = GetRawContainerRow(src.ContainerId);
                     var dstBand0 = freeLowBands.Dequeue();
                     if (freeLowBands.Count > 0)
                     {
@@ -3554,7 +4141,7 @@ public sealed class ReFsInPlaceShrinker
                         var prevDst1 = finalBands[dstBand1];
                         finalChkp0Lcn = dstBand0 * cpc + 0x20;
                         finalChkp1Lcn = dstBand1 * cpc + 0x20;
-                        finalBands[dstBand0] = MakeCheckpointBandState(dstBand0, src.ContainerId, src.RawContainerKey, src.RawContainerValue, 0x20);
+                        finalBands[dstBand0] = MakeCheckpointBandState(dstBand0, src.ContainerId, srcRk, srcRv, 0x20);
                         finalBands[dstBand1] = MakeCheckpointBandState(dstBand1, prevDst1.ContainerId, prevDst1.RawContainerKey, prevDst1.RawContainerValue, 0x20);
                         relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand0, 4));
                     }
@@ -3571,8 +4158,8 @@ public sealed class ReFsInPlaceShrinker
                             Band = dstBand0,
                             ContainerId = src.ContainerId,
                             Flags14 = FlagSystemFixed,
-                            RawContainerKey = (byte[])src.RawContainerKey.Clone(),
-                            RawContainerValue = (byte[])src.RawContainerValue.Clone(),
+                            RawContainerKey = srcRk.Length > 0 ? (byte[])srcRk.Clone() : [],
+                            RawContainerValue = srcRv.Length > 0 ? (byte[])srcRv.Clone() : [],
                             HasBitmap = true,
                             BitmapBytes = bm,
                             MedRowType12 = 1,
@@ -3585,12 +4172,13 @@ public sealed class ReFsInPlaceShrinker
                 else
                 {
                     // Single dedicated CHKP-only band (verified zero co-resident data above)
+                    var (srcRk, srcRv) = GetRawContainerRow(src.ContainerId);
                     var dstBand = freeLowBands.Dequeue();
                     var newChkpLcn = dstBand * cpc + 0x20;
                     if (hasChkp0) finalChkp0Lcn = newChkpLcn;
                     if (hasChkp1) finalChkp1Lcn = newChkpLcn;
 
-                    finalBands[dstBand] = MakeCheckpointBandState(dstBand, src.ContainerId, src.RawContainerKey, src.RawContainerValue, 0x20);
+                    finalBands[dstBand] = MakeCheckpointBandState(dstBand, src.ContainerId, srcRk, srcRv, 0x20);
                     relocations.Add(new ReFsContainerRelocationPlan(src.ContainerId, src.Flags14, b, dstBand, 4));
                 }
                 continue;
@@ -3610,9 +4198,7 @@ public sealed class ReFsInPlaceShrinker
             }
 
             var dst = freeLowBands.Dequeue();
-            var movedOther = CloneBandState(src);
-            movedOther.Band = dst;
-            finalBands[dst] = movedOther;
+            finalBands[dst] = MaterializeMutableBand(dst, in src);
 
             if (src.Flags14 == FlagContainerAllocPool && caBitmaps.TryGetValue(b * cpc, out var caBm))
             {

@@ -51,6 +51,37 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
     public VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false)
     {
         var fullPath = Path.GetFullPath(vhdxPath);
+        return InspectCore(
+            fullPath,
+            attachReadOnlyIfDetached,
+            targetSizeForInPlacePlan: null,
+            strategyHint: ShrinkStrategy.Auto,
+            reclaimExcessMetadataPools: true,
+            reclaimFreeLowRegionVhdxBlocks: true,
+            downgradeDevDrive: false,
+            prepareOfflineWriteAudit: false,
+            out _,
+            out _,
+            out _);
+    }
+
+    private VhdxInspectionReport InspectCore(
+        string fullPath,
+        bool attachReadOnlyIfDetached,
+        ulong? targetSizeForInPlacePlan,
+        ShrinkStrategy strategyHint,
+        bool reclaimExcessMetadataPools,
+        bool reclaimFreeLowRegionVhdxBlocks,
+        bool downgradeDevDrive,
+        bool prepareOfflineWriteAudit,
+        out ReFsInPlaceShrinkPlan? combinedInPlacePlan,
+        out ReFsInPlaceShrinker.PreparedOfflineShrinkAudit? preparedOfflineAudit,
+        out Exception? combinedPlanException)
+    {
+        combinedInPlacePlan = null;
+        preparedOfflineAudit = null;
+        combinedPlanException = null;
+
         var diskInfo = _vhdx.GetInfo(fullPath);
         var autoAttach = _volume.FindAutoAttachEntry(fullPath);
 
@@ -58,6 +89,11 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var wasAlreadyAttached = !string.IsNullOrEmpty(existingPhysicalPath);
         var physicalPath = existingPhysicalPath;
         var attachedTemporarily = false;
+
+        DiskLayoutInfo? layout = null;
+        IReadOnlyList<VolumeInfo> volumes = Array.Empty<VolumeInfo>();
+        var needOfflineGptLayoutFallback = false;
+        uint fallbackDiskNum = 0;
 
         try
         {
@@ -71,9 +107,6 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 Thread.Sleep(500);
             }
 
-            DiskLayoutInfo? layout = null;
-            IReadOnlyList<VolumeInfo> volumes = Array.Empty<VolumeInfo>();
-
             if (!string.IsNullOrEmpty(physicalPath))
             {
                 var diskNum = _volume.ParseDiskNumber(physicalPath);
@@ -83,8 +116,10 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 }
                 catch (Exception ex) when (!_isAdministratorProvider() && (ex is UnauthorizedAccessException or System.ComponentModel.Win32Exception))
                 {
-                    // Non-elevated IOCTL_DISK_GET_DRIVE_LAYOUT_EX returns ERROR_ACCESS_DENIED; fall back to read-only GPT parser below.
-                    layout = TryReadDiskLayoutOfflineReadOnly(fullPath, diskNum, physicalPath);
+                    // Non-elevated IOCTL_DISK_GET_DRIVE_LAYOUT_EX returns ERROR_ACCESS_DENIED;
+                    // defer building DiskLayoutInfo to reuse the single GPT parse from TryProbeAndPlanReadOnlyInternal below.
+                    needOfflineGptLayoutFallback = true;
+                    fallbackDiskNum = diskNum;
                 }
 
                 try
@@ -96,18 +131,6 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                     volumes = Array.Empty<VolumeInfo>();
                 }
             }
-
-            // Strictly read-only, non-elevated ReFS 3.14 probe (returns null cleanly on non-VHDX / non-GPT / fake test files).
-            var reFsProbe = _reFsInPlaceShrinker.TryProbeReadOnly(fullPath);
-
-            return new VhdxInspectionReport(
-                DiskInfo: diskInfo,
-                WasAlreadyAttached: wasAlreadyAttached,
-                PhysicalDrivePath: physicalPath,
-                DiskLayout: layout,
-                Volumes: volumes,
-                AutoAttachEntry: autoAttach,
-                ReFsInPlaceSummary: reFsProbe);
         }
         finally
         {
@@ -116,6 +139,85 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 try { _vhdx.Detach(fullPath); } catch { /* best effort */ }
             }
         }
+
+        // Single-open strictly read-only ReFS 3.14 probe (+ combined in-place shrink plan when applicable),
+        // eliminating duplicate VhdxRawDisk.OpenReadOnly and duplicate full B+ tree scans across Inspect -> PlanShrink / Shrink!
+        var primaryVol = volumes.FirstOrDefault();
+        var isNtfsVol = primaryVol?.FileSystem.Equals("NTFS", StringComparison.OrdinalIgnoreCase) == true;
+        var isDevDriveVol = primaryVol?.DevDrive?.IsDevDrive == true;
+        var shouldComputePlan = targetSizeForInPlacePlan.HasValue
+            && targetSizeForInPlacePlan.Value < diskInfo.VirtualSizeBytes
+            && !isNtfsVol
+            && strategyHint is ShrinkStrategy.Auto or ShrinkStrategy.ReFsInPlace
+            && !(strategyHint == ShrinkStrategy.Auto
+                && isDevDriveVol
+                && downgradeDevDrive
+                && targetSizeForInPlacePlan.Value < IVolumeService.DevDriveMinimumBytes);
+
+        var (reFsProbe, inPlacePlan) = _reFsInPlaceShrinker.TryProbeAndPlanReadOnlyInternal(
+            fullPath,
+            shouldComputePlan ? targetSizeForInPlacePlan : null,
+            reclaimExcessMetadataPools,
+            allowLiveMountedSampling: wasAlreadyAttached,
+            reclaimFreeLowRegionVhdxBlocks,
+            prepareOfflineWriteAudit: prepareOfflineWriteAudit && !wasAlreadyAttached && shouldComputePlan,
+            out var parsedGpt,
+            out preparedOfflineAudit,
+            out combinedPlanException);
+        combinedInPlacePlan = inPlacePlan;
+
+        if (needOfflineGptLayoutFallback && layout is null && !string.IsNullOrEmpty(physicalPath))
+        {
+            layout = parsedGpt is not null
+                ? BuildDiskLayoutFromGpt(parsedGpt, fallbackDiskNum, physicalPath)
+                : TryReadDiskLayoutOfflineReadOnly(fullPath, fallbackDiskNum, physicalPath);
+        }
+
+        return new VhdxInspectionReport(
+            DiskInfo: diskInfo,
+            WasAlreadyAttached: wasAlreadyAttached,
+            PhysicalDrivePath: physicalPath,
+            DiskLayout: layout,
+            Volumes: volumes,
+            AutoAttachEntry: autoAttach,
+            ReFsInPlaceSummary: reFsProbe);
+    }
+
+    private static DiskLayoutInfo? BuildDiskLayoutFromGpt(
+        ShrinkDevDrive.Core.InPlace.Gpt.GptDiskLayout gpt,
+        uint diskNum,
+        string physicalPath)
+    {
+        if (!gpt.PrimaryHeader.IsValid)
+        {
+            return null;
+        }
+
+        var secSize = gpt.LogicalSectorSizeBytes;
+        var parts = gpt.Partitions
+            .Select((p, idx) => new PartitionInfo(
+                PartitionNumber: (uint)(idx + 1),
+                Style: PartitionTableStyle.Gpt,
+                StartingOffsetBytes: (long)p.StartingOffsetBytes(secSize),
+                LengthBytes: (long)p.LengthBytes(secSize),
+                PartitionType: p.PartitionTypeGuid,
+                PartitionId: p.UniquePartitionGuid,
+                Name: p.Name))
+            .ToList();
+
+        var usableStart = (long)(gpt.PrimaryHeader.FirstUsableLba * secSize);
+        var usableLen = gpt.PrimaryHeader.LastUsableLba >= gpt.PrimaryHeader.FirstUsableLba
+            ? (long)((gpt.PrimaryHeader.LastUsableLba - gpt.PrimaryHeader.FirstUsableLba + 1) * secSize)
+            : 0L;
+
+        return new DiskLayoutInfo(
+            DiskNumber: diskNum,
+            PhysicalPath: physicalPath,
+            Style: PartitionTableStyle.Gpt,
+            DiskId: gpt.PrimaryHeader.DiskGuid,
+            UsableStartOffsetBytes: usableStart,
+            UsableLengthBytes: usableLen,
+            Partitions: parts);
     }
 
     private static DiskLayoutInfo? TryReadDiskLayoutOfflineReadOnly(string vhdxPath, uint diskNum, string physicalPath)
@@ -124,36 +226,7 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         {
             using var ro = VhdxRawDisk.OpenReadOnly(vhdxPath);
             var gpt = ShrinkDevDrive.Core.InPlace.Gpt.GptDiskParser.Parse(ro);
-            if (!gpt.PrimaryHeader.IsValid)
-            {
-                return null;
-            }
-
-            var secSize = gpt.LogicalSectorSizeBytes;
-            var parts = gpt.Partitions
-                .Select((p, idx) => new PartitionInfo(
-                    PartitionNumber: (uint)(idx + 1),
-                    Style: PartitionTableStyle.Gpt,
-                    StartingOffsetBytes: (long)p.StartingOffsetBytes(secSize),
-                    LengthBytes: (long)p.LengthBytes(secSize),
-                    PartitionType: p.PartitionTypeGuid,
-                    PartitionId: p.UniquePartitionGuid,
-                    Name: p.Name))
-                .ToList();
-
-            var usableStart = (long)(gpt.PrimaryHeader.FirstUsableLba * secSize);
-            var usableLen = gpt.PrimaryHeader.LastUsableLba >= gpt.PrimaryHeader.FirstUsableLba
-                ? (long)((gpt.PrimaryHeader.LastUsableLba - gpt.PrimaryHeader.FirstUsableLba + 1) * secSize)
-                : 0L;
-
-            return new DiskLayoutInfo(
-                DiskNumber: diskNum,
-                PhysicalPath: physicalPath,
-                Style: PartitionTableStyle.Gpt,
-                DiskId: gpt.PrimaryHeader.DiskGuid,
-                UsableStartOffsetBytes: usableStart,
-                UsableLengthBytes: usableLen,
-                Partitions: parts);
+            return BuildDiskLayoutFromGpt(gpt, diskNum, physicalPath);
         }
         catch
         {
@@ -988,7 +1061,18 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var occupying = new List<OccupyingProcessInfo>();
         var steps = new List<string>();
 
-        var inspection = Inspect(fullPath, attachReadOnlyIfDetached: isAdmin);
+        var inspection = InspectCore(
+            fullPath,
+            attachReadOnlyIfDetached: isAdmin,
+            targetSizeForInPlacePlan: options.TargetVirtualSizeBytes,
+            strategyHint: options.Strategy,
+            reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
+            reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks,
+            downgradeDevDrive: options.DowngradeDevDriveToStandardReFs,
+            prepareOfflineWriteAudit: false,
+            out var combinedInPlacePlan,
+            out _,
+            out var combinedPlanException);
         var beforeDisk = inspection.DiskInfo;
         var primaryVolume = inspection.Volumes.FirstOrDefault();
         var reFsProbe = inspection.ReFsInPlaceSummary;
@@ -1188,13 +1272,26 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             {
                 try
                 {
-                    using var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath);
-                    var inPlacePlan = _reFsInPlaceShrinker.PlanOnDevice(
-                        roVhdx,
-                        options.TargetVirtualSizeBytes,
-                        reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
-                        allowLiveMountedSampling: inspection.WasAlreadyAttached,
-                        reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
+                    if (combinedPlanException is not null)
+                    {
+                        throw combinedPlanException;
+                    }
+
+                    ReFsInPlaceShrinkPlan inPlacePlan;
+                    if (combinedInPlacePlan is not null)
+                    {
+                        inPlacePlan = combinedInPlacePlan;
+                    }
+                    else
+                    {
+                        using var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath);
+                        inPlacePlan = _reFsInPlaceShrinker.PlanOnDevice(
+                            roVhdx,
+                            options.TargetVirtualSizeBytes,
+                            reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
+                            allowLiveMountedSampling: inspection.WasAlreadyAttached,
+                            reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
+                    }
 
                     inPlaceSummary = new InPlaceShrinkPlanSummary(
                         OldTotalContainers: inPlacePlan.OldVolumeTotalContainers,
@@ -1594,7 +1691,19 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         var notes = new List<string>();
 
         // First inspect without attaching if non-admin so detached ReFS 3.14 in-place shrink can run completely non-elevated.
-        var inspection = Inspect(fullPath, attachReadOnlyIfDetached: isAdmin);
+        // When the VHDX is already detached, InspectCore also captures the strict 13-tree pre-write audit in the same pass!
+        var inspection = InspectCore(
+            fullPath,
+            attachReadOnlyIfDetached: isAdmin,
+            targetSizeForInPlacePlan: options.TargetVirtualSizeBytes,
+            strategyHint: options.Strategy,
+            reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
+            reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks,
+            downgradeDevDrive: options.DowngradeDevDriveToStandardReFs,
+            prepareOfflineWriteAudit: true,
+            out _,
+            out var preparedOfflineAudit,
+            out _);
         var beforeDisk = inspection.DiskInfo;
 
         if (options.TargetVirtualSizeBytes >= beforeDisk.VirtualSizeBytes)
@@ -1659,7 +1768,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 sw,
                 notes,
                 progress,
-                cancellationToken);
+                cancellationToken,
+                preparedOfflineAudit);
         }
 
         if (!isAdmin)
@@ -1717,7 +1827,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
         Stopwatch sw,
         List<string> notes,
         IProgress<MigrationProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ReFsInPlaceShrinker.PreparedOfflineShrinkAudit? preCapturedDetachedAudit = null)
     {
         var isDevDrive = sourceVolume?.DevDrive?.IsDevDrive == true;
         var wasTrustedDevDrive = sourceVolume?.DevDrive?.IsTrusted == true;
@@ -1785,35 +1896,46 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
             }
 
             // Now that the VHDX is guaranteed cleanly detached (zero unflushed vhdmp log), run strict offline pre-check & Undo Journal space check!
-            using (var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath))
+            // If already detached before Shrink started and InspectCore captured a valid strict 13-tree audit, reuse it directly;
+            // ShrinkVhdx will still re-verify FileIdentity + ActiveHeader + HostFileSizeBytes under its exclusive FileShare.None lock.
+            ReFsInPlaceShrinker.PreparedOfflineShrinkAudit preparedAudit;
+            if (!inspection.WasAlreadyAttached
+                && preCapturedDetachedAudit is not null
+                && preCapturedDetachedAudit.Plan.CanProceed
+                && preCapturedDetachedAudit.Snapshot.IsValidAndComplete)
             {
-                var prePlan = _reFsInPlaceShrinker.PlanOnDevice(
+                preparedAudit = preCapturedDetachedAudit;
+            }
+            else
+            {
+                using var roVhdx = VhdxRawDisk.OpenReadOnly(fullPath);
+                preparedAudit = _reFsInPlaceShrinker.PrepareOfflineShrinkAudit(
                     roVhdx,
                     options.TargetVirtualSizeBytes,
                     reclaimExcessMetadataPools: options.ReclaimExcessMetadataPools,
-                    allowLiveMountedSampling: false,
                     reclaimFreeLowRegionVhdxBlocks: options.ReclaimFreeLowRegionVhdxBlocks);
+            }
 
-                if (!prePlan.CanProceed)
-                {
-                    throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
-                }
+            var prePlan = preparedAudit.Plan;
+            if (!prePlan.CanProceed)
+            {
+                throw new InvalidOperationException($"ReFS in-place shrink pre-check blocked: {string.Join(" | ", prePlan.Blockers)}");
+            }
 
-                var isCrossVol = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
-                var targetFree = _freeSpaceProvider(targetDir);
-                var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
-                var requiredTarget = prePlan.EstimatedRequiredTargetHostBytes;
-                var requiredWal = prePlan.EstimatedUndoJournalBytes;
-                var enoughSpace = isCrossVol
-                    ? (stagingFree >= requiredWal && targetFree >= requiredTarget)
-                    : (targetFree >= checked(requiredWal + requiredTarget));
-                if (!enoughSpace)
-                {
-                    throw new IOException(
-                        isCrossVol
-                            ? $"Insufficient free space: staging '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredWal)} WAL), target '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTarget)} low blocks)."
-                            : $"Insufficient free space on '{stagingDir}' for Undo Journal + low blocks: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredWal + requiredTarget))} required.");
-                }
+            var isCrossVol = !TransactionalSwapManager.AreSameVolume(targetDir, stagingDir);
+            var targetFree = _freeSpaceProvider(targetDir);
+            var stagingFree = isCrossVol ? _freeSpaceProvider(stagingDir) : targetFree;
+            var requiredTarget = prePlan.EstimatedRequiredTargetHostBytes;
+            var requiredWal = prePlan.EstimatedUndoJournalBytes;
+            var enoughSpace = isCrossVol
+                ? (stagingFree >= requiredWal && targetFree >= requiredTarget)
+                : (targetFree >= checked(requiredWal + requiredTarget));
+            if (!enoughSpace)
+            {
+                throw new IOException(
+                    isCrossVol
+                        ? $"Insufficient free space: staging '{stagingDir}' has {FormatBytes(stagingFree)} free (needs ~{FormatBytes(requiredWal)} WAL), target '{targetDir}' has {FormatBytes(targetFree)} free (needs ~{FormatBytes(requiredTarget)} low blocks)."
+                        : $"Insufficient free space on '{stagingDir}' for Undo Journal + low blocks: {FormatBytes(targetFree)} free, ~{FormatBytes(checked(requiredWal + requiredTarget))} required.");
             }
 
             var inPlaceProgress = CreateInPlaceProgressAdapter(progress);
@@ -1850,7 +1972,8 @@ public sealed class ShrinkOrchestrator : IShrinkOrchestrator
                 PauseToken: options.PauseToken,
                 Stage1CheckpointIntervalContainers: options.Stage1CheckpointIntervalContainers,
                 Stage2CompactionBatchSizeBlocks: options.Stage2CompactionBatchSizeBlocks,
-                MountMetadata: mountMetadata));
+                MountMetadata: mountMetadata),
+                preparedAudit);
 
             notes.AddRange(shrinkRes.Notes);
 
