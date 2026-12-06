@@ -81,6 +81,8 @@ export interface VhdxLockInspectionReport {
   anyScanIncomplete?: boolean;
   scanIncompleteReasons?: string[] | null;
   detachConfirmationSnapshot?: ExecutionConfirmationSnapshot | null;
+  forceDetachConfirmationSnapshot?: ExecutionConfirmationSnapshot | null;
+  gentleDetachConfirmationSnapshot?: ExecutionConfirmationSnapshot | null;
   terminateConfirmationSnapshots?: Record<string, ExecutionConfirmationSnapshot> | null;
 }
 
@@ -90,7 +92,8 @@ export type RecoveryApprovedAction =
   | 'cleanupStagingFile'
   | 'cleanupStaleUndoJournal'
   | 'cleanupResumeCheckpoint'
-  | 'restoreIsolatedCheckpoint';
+  | 'restoreIsolatedCheckpoint'
+  | 'cleanupCommittedSwapJournal';
 
 export interface RecoveryApprovedItem {
   path: string;
@@ -543,6 +546,7 @@ export interface DiscoveredJournal {
   artifactFileIdentity?: string | null;
   targetFileIdentity?: string | null;
   transactionId?: string | null;
+  needsCommittedCleanupRetry?: boolean;
 }
 
 export interface OrphanStagingFile {
@@ -552,6 +556,10 @@ export interface OrphanStagingFile {
   isAttached: boolean;
   referencedByActiveJournal: boolean;
   artifactFileIdentity?: string | null;
+  provenanceVerified?: boolean;
+  needsManualReview?: boolean;
+  sourceVhdxPath?: string | null;
+  diagnosticReason?: string | null;
 }
 
 export interface RetainedBackupFile {

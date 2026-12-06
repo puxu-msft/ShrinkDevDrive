@@ -162,6 +162,7 @@ public sealed class CliApplication
     {
         var pipeOpt = new Option<string>("--pipe") { Description = "Host Named Pipe identifier.", Required = true };
         var tokenFileOpt = new Option<string>("--token-file") { Description = "Path to one-time ACL-protected auth token file.", Required = true };
+        var sessionNonceOpt = new Option<string?>("--session-nonce") { Description = "Optional per-launch session nonce binding the worker handshake to this host spawn (SR-26)." };
 
         var cmd = new Command("worker", "Internal short-lived Named Pipe IPC worker endpoint.")
         {
@@ -169,16 +170,18 @@ public sealed class CliApplication
         };
         cmd.Add(pipeOpt);
         cmd.Add(tokenFileOpt);
+        cmd.Add(sessionNonceOpt);
 
         cmd.SetAction(async (parseResult, ct) =>
         {
             var pipeName = parseResult.GetValue(pipeOpt)!;
             var tokenFile = parseResult.GetValue(tokenFileOpt)!;
+            var sessionNonce = parseResult.GetValue(sessionNonceOpt);
 
             try
             {
                 var handler = new WorkerIpcHandler(_orchestrator, _volumeService, _recoveryService, _discoveryService);
-                return await handler.RunAsync(pipeName, tokenFile, outerCancellation: ct).ConfigureAwait(false);
+                return await handler.RunAsync(pipeName, tokenFile, sessionNonce: sessionNonce, outerCancellation: ct).ConfigureAwait(false);
             }
             catch (UnauthorizedAccessException ex)
             {
@@ -219,6 +222,10 @@ public sealed class CliApplication
 
             return ExecuteGuarded(json, () =>
             {
+                if (attachRo)
+                {
+                    _hardenElevatedPrivileges();
+                }
                 var report = _orchestrator.Inspect(vhdxPath, attachReadOnlyIfDetached: attachRo);
                 var (minSafe, basis) = EstimateMinimumSafeForInspect(report);
                 _formatter.WriteInspection(new InspectPayload(report, minSafe, basis), json);
@@ -254,8 +261,12 @@ public sealed class CliApplication
 
             return ExecuteGuarded(json, () =>
             {
-                // SR-27: Temporarily enable SeDebugPrivilege ONLY within a finally-restored scope!
-                using var debugScope = PrivilegeManager.IsAdministrator()
+                // SR-27: Never carry temporary SeDebugPrivilege into active FSCTL_LOCK_VOLUME probing!
+                if (probeLock)
+                {
+                    _hardenElevatedPrivileges();
+                }
+                using var debugScope = !probeLock && PrivilegeManager.IsAdministrator()
                     ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
                     : null;
 
@@ -298,11 +309,16 @@ public sealed class CliApplication
             return ExecuteGuarded(json, () =>
             {
                 VhdxLockInspectionReport preLock;
-                using (PrivilegeManager.IsAdministrator()
+                var willProbeActiveLock = !force;
+                if (willProbeActiveLock)
+                {
+                    _hardenElevatedPrivileges();
+                }
+                using (!willProbeActiveLock && PrivilegeManager.IsAdministrator()
                     ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
                     : null)
                 {
-                    preLock = _orchestrator.InspectLocks(vhdxPath, stagingDirectory: null, probeActiveVolumeLock: !force);
+                    preLock = _orchestrator.InspectLocks(vhdxPath, stagingDirectory: null, probeActiveVolumeLock: willProbeActiveLock);
                 }
                 if (!preLock.IsAttached)
                 {
@@ -447,7 +463,11 @@ public sealed class CliApplication
                     ForceDismount: forceDismount,
                     ProbeActiveVolumeLock: probeLock);
                 CompactPlan plan;
-                using (PrivilegeManager.IsAdministrator()
+                if (probeLock)
+                {
+                    _hardenElevatedPrivileges();
+                }
+                using (!probeLock && PrivilegeManager.IsAdministrator()
                     ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
                     : null)
                 {
@@ -700,7 +720,11 @@ public sealed class CliApplication
                     ProbeActiveVolumeLock: probeLock);
 
                 ShrinkPlan plan;
-                using (PrivilegeManager.IsAdministrator()
+                if (probeLock)
+                {
+                    _hardenElevatedPrivileges();
+                }
+                using (!probeLock && PrivilegeManager.IsAdministrator()
                     ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
                     : null)
                 {
@@ -895,8 +919,11 @@ public sealed class CliApplication
                     ? scan.ResumeCheckpointsOrEmpty.Where(cp => !cp.CanResume && !cp.CanRollback && !cp.NeedsManualReview).ToList()
                     : new List<DiscoveredResumeCheckpoint>();
                 var initialStagingToClean = doCleanup
-                    ? scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || doRollback).ToList()
+                    ? scan.OrphanStagingFiles.Where(s => !s.NeedsManualReview && s.ProvenanceVerified && (!s.ReferencedByActiveJournal || doRollback)).ToList()
                     : new List<OrphanStagingFile>();
+                var committedSwapCleanups = doCleanup
+                    ? scan.Journals.Where(j => j.NeedsCommittedCleanupRetry && !j.IsCorrupted && !j.NeedsManualReview).ToList()
+                    : new List<DiscoveredJournal>();
 
                 var isolatedAnchorsToRestore = doRollback
                     ? scan.ResumeCheckpointsOrEmpty
@@ -909,7 +936,8 @@ public sealed class CliApplication
                     && isolatedAnchorsToRestore.Count == 0
                     && staleUndoToClean.Count == 0
                     && staleCheckpointsToClean.Count == 0
-                    && initialStagingToClean.Count == 0)
+                    && initialStagingToClean.Count == 0
+                    && committedSwapCleanups.Count == 0)
                 {
                     _formatter.WriteRecoveryAction(
                         new RecoveryActionResult(Array.Empty<string>(), Array.Empty<string>(), ["Nothing to roll back or clean up."], Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>()),
@@ -927,7 +955,7 @@ public sealed class CliApplication
                     var stagingPromptHint = doCleanup
                         ? $"{initialStagingToClean.Count} existing (plus any restored during rollback)"
                         : "0";
-                    if (!_confirmPrompt($"Proceed with rolling back {journalsToRollback.Count} swap journal(s), {undoJournalsToRollback.Count} undo journal(s), and deleting {stagingPromptHint} orphan staging file(s) + {staleUndoToClean.Count} stale undo file(s) + {staleCheckpointsToClean.Count} stale checkpoint(s)? [y/N]: "))
+                    if (!_confirmPrompt($"Proceed with rolling back {journalsToRollback.Count} swap journal(s), {undoJournalsToRollback.Count} undo journal(s), and deleting {stagingPromptHint} orphan staging file(s) + {staleUndoToClean.Count} stale undo file(s) + {staleCheckpointsToClean.Count} stale checkpoint(s) + {committedSwapCleanups.Count} committed cleanup journal(s)? [y/N]: "))
                     {
                         _formatter.WriteError(ExitCodes.CancelledByUser, "CANCELLED", "Recovery cancelled by user (pass --yes for non-interactive execution).", json);
                         return ExitCodes.CancelledByUser;
@@ -945,7 +973,9 @@ public sealed class CliApplication
                     var cleaned = new List<string>();
                     var cleanedUndo = new List<string>();
                     var cleanedCheckpoints = new List<string>();
+                    var cleanedCommittedSwaps = new List<string>();
                     var notes = new List<string>();
+                    RecoveryActionResult? rbRes = null;
 
                     // Phase 1: Execute identity-bound rollback items from the previewed manifest (SR-21)
                     if (doRollback)
@@ -953,7 +983,7 @@ public sealed class CliApplication
                         var rollbackManifest = RecoveryService.BuildApprovalManifest(scan, rollback: true, cleanupStaging: false);
                         if (rollbackManifest.HasIdentityBoundItems)
                         {
-                            var rbRes = _recoveryService.ApplyApprovedManifest(rollbackManifest, deleteSwapJournalAfterRollback: deleteJournal, ct);
+                            rbRes = _recoveryService.ApplyApprovedManifest(rollbackManifest, deleteSwapJournalAfterRollback: deleteJournal, ct);
                             rolledBack.AddRange(rbRes.RolledBackJournals);
                             if (rbRes.RolledBackUndoJournals is not null) rolledBackUndo.AddRange(rbRes.RolledBackUndoJournals);
                             if (rbRes.CleanedResumeCheckpoints is not null) cleanedCheckpoints.AddRange(rbRes.CleanedResumeCheckpoints);
@@ -961,8 +991,9 @@ public sealed class CliApplication
                         }
                     }
 
-                    // Phase 2: Execute identity-bound cleanup (initial previewed staging + staging files restored from
-                    //          the exact swap journals just rolled back), ALWAYS protected by live active-transaction rescan (R2-07)!
+                    // Phase 2: Execute identity-bound cleanup STRICTLY from pre-approved items + verified restored
+                    //          outputs of ACTUALLY SUCCEEDED swap rollbacks in rbRes (NEVER preview journalsToRollback
+                    //          and NEVER auto-adopting arbitrary live NewPath identities, SR-21 & R2-07)!
                     if (doCleanup)
                     {
                         var cleanupItems = new List<RecoveryApprovedItem>();
@@ -971,21 +1002,75 @@ public sealed class CliApplication
                             cleanupItems.AddRange(initialManifest.ApprovedItems.Where(i =>
                                 i.ApprovedAction is RecoveryApprovedAction.CleanupStagingFile
                                     or RecoveryApprovedAction.CleanupStaleUndoJournal
-                                    or RecoveryApprovedAction.CleanupResumeCheckpoint));
+                                    or RecoveryApprovedAction.CleanupResumeCheckpoint
+                                    or RecoveryApprovedAction.CleanupCommittedSwapJournal));
                         }
 
-                        // Include replacement files moved back to NewPath by the exact swap journals we just rolled back.
-                        foreach (var j in journalsToRollback)
+                        if (rbRes is not null && rbRes.RolledBackJournals.Count > 0)
                         {
-                            if (!string.IsNullOrWhiteSpace(j.Journal.NewPath) && File.Exists(j.Journal.NewPath))
+                            if (rbRes.RestoredStagingItems is { Count: > 0 })
                             {
-                                var restoredNewFull = Path.GetFullPath(j.Journal.NewPath);
-                                if (!cleanupItems.Any(i => string.Equals(Path.GetFullPath(i.Path), restoredNewFull, StringComparison.OrdinalIgnoreCase)))
+                                foreach (var restored in rbRes.RestoredStagingItems)
                                 {
-                                    cleanupItems.Add(new RecoveryApprovedItem(
-                                        Path: restoredNewFull,
-                                        ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
-                                        ArtifactFileIdentity: RecoveryService.TryGetFileIdentityString(restoredNewFull)));
+                                    if (string.IsNullOrWhiteSpace(restored.Path) || string.IsNullOrWhiteSpace(restored.ArtifactFileIdentity))
+                                    {
+                                        continue;
+                                    }
+                                    var restoredFull = Path.GetFullPath(restored.Path);
+                                    if (!cleanupItems.Any(i =>
+                                        i.ApprovedAction == RecoveryApprovedAction.CleanupStagingFile
+                                        && string.Equals(Path.GetFullPath(i.Path), restoredFull, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        cleanupItems.Add(restored);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // Fallback for custom/stub IRecoveryService implementations: strictly restrict to
+                                // journals that ACTUALLY succeeded in rbRes.RolledBackJournals AND carry a journal-recorded
+                                // replacement FileIdentity matching the file currently at NewPath (NEVER adopt unknown live IDs!).
+                                var succeededSet = rbRes.RolledBackJournals
+                                    .Select(Path.GetFullPath)
+                                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                                foreach (var j in journalsToRollback)
+                                {
+                                    if (!succeededSet.Contains(Path.GetFullPath(j.JournalPath)))
+                                    {
+                                        continue;
+                                    }
+                                    if (string.IsNullOrWhiteSpace(j.Journal.NewPath) || !File.Exists(j.Journal.NewPath))
+                                    {
+                                        continue;
+                                    }
+
+                                    var restoredNewFull = Path.GetFullPath(j.Journal.NewPath);
+                                    var liveNewId = FileIdentityHelper.TryGetFromPath(restoredNewFull);
+                                    var matchesRecordedNew = liveNewId.IsValid
+                                        && ((j.Journal.NewFileIdentity.IsValid && j.Journal.NewFileIdentity.Matches(liveNewId))
+                                            || (j.Journal.SwappedNewFileIdentity.IsValid && j.Journal.SwappedNewFileIdentity.Matches(liveNewId))
+                                            || (j.Journal.RestoredNewFileIdentity.IsValid && j.Journal.RestoredNewFileIdentity.Matches(liveNewId)));
+                                    if (!matchesRecordedNew)
+                                    {
+                                        notes.Add($"SR-21: Skipped post-rollback staging cleanup for '{restoredNewFull}' because its file identity does not match any journal-recorded replacement identity.");
+                                        continue;
+                                    }
+
+                                    var verifiedIdStr = RecoveryService.FormatFileIdentity(liveNewId);
+                                    if (!string.IsNullOrEmpty(verifiedIdStr)
+                                        && !cleanupItems.Any(i =>
+                                            i.ApprovedAction == RecoveryApprovedAction.CleanupStagingFile
+                                            && string.Equals(Path.GetFullPath(i.Path), restoredNewFull, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        cleanupItems.Add(new RecoveryApprovedItem(
+                                            Path: restoredNewFull,
+                                            ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
+                                            ArtifactFileIdentity: verifiedIdStr,
+                                            TransactionId: j.TransactionId,
+                                            TargetPath: j.Journal.OriginalPath,
+                                            TargetFileIdentity: j.TargetFileIdentity));
+                                    }
                                 }
                             }
                         }
@@ -997,11 +1082,22 @@ public sealed class CliApplication
                             cleaned.AddRange(cleanupRes.CleanedStagingFiles);
                             if (cleanupRes.CleanedUndoJournals is not null) cleanedUndo.AddRange(cleanupRes.CleanedUndoJournals);
                             if (cleanupRes.CleanedResumeCheckpoints is not null) cleanedCheckpoints.AddRange(cleanupRes.CleanedResumeCheckpoints);
+                            if (cleanupRes.CleanedCommittedSwapJournals is not null) cleanedCommittedSwaps.AddRange(cleanupRes.CleanedCommittedSwapJournals);
                             notes.AddRange(cleanupRes.Notes);
                         }
                     }
 
-                    _formatter.WriteRecoveryAction(new RecoveryActionResult(rolledBack, cleaned, notes, rolledBackUndo, cleanedUndo, cleanedCheckpoints), scan, json);
+                    _formatter.WriteRecoveryAction(
+                        new RecoveryActionResult(
+                            rolledBack,
+                            cleaned,
+                            notes,
+                            rolledBackUndo,
+                            cleanedUndo,
+                            cleanedCheckpoints,
+                            CleanedCommittedSwapJournals: cleanedCommittedSwaps),
+                        scan,
+                        json);
                     return ExitCodes.Success;
                 });
             });

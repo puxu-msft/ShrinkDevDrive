@@ -108,7 +108,10 @@ public sealed record BridgeResumePayload(
 
 public sealed record BridgeRecoverScanPayload(
     string Path,
-    bool Recursive = false);
+    bool Recursive = false,
+    bool RestoreDriveLetter = true,
+    string? StagingDirectory = null,
+    bool PreserveCheckpointOnCancel = false);
 
 public sealed record BridgeRecoverApplyPayload(
     string Path,

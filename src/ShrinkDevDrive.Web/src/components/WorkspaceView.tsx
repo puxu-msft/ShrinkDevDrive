@@ -207,6 +207,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       const scan = await bridge.invoke<RecoveryScanResult>('recoverScan', {
         path: vhdxPath,
         recursive: false,
+        restoreDriveLetter: restoreMounts,
+        stagingDirectory: stagingDir.trim() || null,
+        preserveCheckpointOnCancel: false,
       });
       if (epoch !== targetEpochRef.current) return;
       setPendingRecoveryScan(scan ?? null);
@@ -298,7 +301,10 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     setLockError(null);
     setLockNotice(null);
     try {
-      const snapshotId = lockReport?.detachConfirmationSnapshot?.snapshotId ?? null;
+      const snapshotId =
+        lockReport?.forceDetachConfirmationSnapshot?.snapshotId ??
+        lockReport?.detachConfirmationSnapshot?.snapshotId ??
+        null;
       const res = await bridge.invoke<DetachWorkflowResult>('detach', {
         vhdxPath,
         forceDismount: true,
@@ -681,45 +687,90 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     }
   };
 
+  const isPendingIsolationAnchorRestore = Boolean(
+    pendingCheckpoint &&
+      pendingCheckpoint.phase === 'stage1IsolatingTarget' &&
+      pendingCheckpoint.canRollback &&
+      !pendingCheckpoint.needsManualReview &&
+      (!pendingCheckpoint.undoJournalPath?.trim() ||
+        !(pendingRecoveryScan?.undoJournals ?? []).some(
+          (u) =>
+            u.journalPath.toLowerCase() === pendingCheckpoint.undoJournalPath!.trim().toLowerCase() && u.needsRollback,
+        )),
+  );
+
+  const canTriggerPendingRollbackOrRestore = Boolean(
+    pendingCheckpoint &&
+      pendingCheckpoint.canRollback &&
+      (isPendingIsolationAnchorRestore || Boolean(pendingCheckpoint.undoJournalPath?.trim())),
+  );
+
   const handleRollbackPendingCheckpoint = async () => {
-    if (!pendingCheckpoint?.undoJournalPath || anyMutatingBusy) return;
+    if (!pendingCheckpoint || anyMutatingBusy) return;
+    const undoPath = pendingCheckpoint.undoJournalPath?.trim() ?? '';
+    if (!isPendingIsolationAnchorRestore && !undoPath) return;
+
     setRollingBackCheckpoint(true);
     setConfirmRollbackBanner(false);
     setExecError(null);
     setPausedSummary(null);
     try {
-      const undoPath = pendingCheckpoint.undoJournalPath;
-      const matchedUndo = pendingRecoveryScan?.undoJournals?.find(
-        (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
-      );
       const recoverySnapshotId = pendingRecoveryScan?.recoveryConfirmationSnapshot?.snapshotId ?? null;
-      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
-        path: undoPath,
-        recursive: false,
-        rollback: true,
-        cleanupStaging: false,
-        deleteJournal: true,
-        confirmationSnapshotId: recoverySnapshotId,
-        approvedManifest: {
-          approvedUndoJournalPaths: [undoPath],
-          approvedItems: [
-            {
-              path: undoPath,
-              approvedAction: 'rollbackUndoJournal',
-              artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
-              transactionId: matchedUndo?.transactionId ?? pendingCheckpoint.transactionId ?? null,
-              targetPath: matchedUndo?.targetVhdxPath ?? pendingCheckpoint.vhdxPath,
-              targetFileIdentity: matchedUndo?.targetFileIdentity ?? pendingCheckpoint.targetFileIdentity ?? null,
-            },
-          ],
-        },
-      });
-      const count = res.rolledBackUndoJournals?.length ?? 0;
-      setRollbackBannerNotice(
-        count > 0
-          ? `已放弃断点并原子回滚原盘（已重放 ${count} 份撤销日志并清理断点文件）。`
-          : '回滚操作已执行。',
-      );
+      if (isPendingIsolationAnchorRestore) {
+        // R2-02 Web isolation anchor seam: invoke dedicated restoreIsolationAnchor with restoreIsolatedCheckpoint manifest!
+        await bridge.invoke<RecoveryActionResult>('restoreIsolationAnchor', {
+          path: pendingCheckpoint.checkpointPath,
+          recursive: false,
+          rollback: true,
+          cleanupStaging: false,
+          deleteJournal: true,
+          confirmationSnapshotId: recoverySnapshotId,
+          approvedManifest: {
+            approvedItems: [
+              {
+                path: pendingCheckpoint.checkpointPath,
+                approvedAction: 'restoreIsolatedCheckpoint',
+                artifactFileIdentity: pendingCheckpoint.artifactFileIdentity ?? null,
+                transactionId: pendingCheckpoint.transactionId ?? null,
+                targetPath: pendingCheckpoint.vhdxPath,
+                targetFileIdentity: pendingCheckpoint.targetFileIdentity ?? null,
+              },
+            ],
+          },
+        });
+        setRollbackBannerNotice(`已恢复隔离锚点原始文件名（${pendingCheckpoint.vhdxPath}）并清理未使用的锚点记录。`);
+      } else {
+        const matchedUndo = pendingRecoveryScan?.undoJournals?.find(
+          (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
+        );
+        const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
+          path: undoPath,
+          recursive: false,
+          rollback: true,
+          cleanupStaging: false,
+          deleteJournal: true,
+          confirmationSnapshotId: recoverySnapshotId,
+          approvedManifest: {
+            approvedUndoJournalPaths: [undoPath],
+            approvedItems: [
+              {
+                path: undoPath,
+                approvedAction: 'rollbackUndoJournal',
+                artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
+                transactionId: matchedUndo?.transactionId ?? pendingCheckpoint.transactionId ?? null,
+                targetPath: matchedUndo?.targetVhdxPath ?? pendingCheckpoint.vhdxPath,
+                targetFileIdentity: matchedUndo?.targetFileIdentity ?? pendingCheckpoint.targetFileIdentity ?? null,
+              },
+            ],
+          },
+        });
+        const count = res.rolledBackUndoJournals?.length ?? 0;
+        setRollbackBannerNotice(
+          count > 0
+            ? `已放弃断点并原子回滚原盘（已重放 ${count} 份撤销日志并清理断点文件）。`
+            : '回滚操作已执行。',
+        );
+      }
       setPendingCheckpoint(null);
       await runInspect(false);
     } catch (err) {
@@ -1083,7 +1134,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               断点续跑 (Resume)
             </button>
 
-            {pendingCheckpoint.canRollback && pendingCheckpoint.undoJournalPath && (
+            {canTriggerPendingRollbackOrRestore && (
               <button
                 type="button"
                 disabled={anyMutatingBusy}
@@ -1095,20 +1146,29 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 ) : (
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
-                放弃并回滚原盘 (Rollback)
+                {isPendingIsolationAnchorRestore ? '恢复隔离锚点原名 (Restore Anchor)' : '放弃并回滚原盘 (Rollback)'}
               </button>
             )}
           </div>
 
-          {confirmRollbackBanner && pendingCheckpoint.undoJournalPath && (
+          {confirmRollbackBanner && canTriggerPendingRollbackOrRestore && (
             <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 space-y-2 text-xs">
               <div className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
                 <ShieldAlert className="h-4 w-4 shrink-0" />
-                二次确认：放弃断点并原子回滚原盘？
+                {isPendingIsolationAnchorRestore
+                  ? '二次确认：撤销隔离锚点并恢复原始文件名？'
+                  : '二次确认：放弃断点并原子回滚原盘？'}
               </div>
               <div className="font-mono-data text-[11px] space-y-0.5 break-all">
                 <div>目标磁盘：{pendingCheckpoint.vhdxPath}</div>
-                <div>撤销日志：{pendingCheckpoint.undoJournalPath}</div>
+                {isPendingIsolationAnchorRestore ? (
+                  <>
+                    <div>隔离工作文件：{pendingCheckpoint.isolatedWorkingVhdxPath ?? pendingCheckpoint.vhdxPath}</div>
+                    <div>锚点检查点：{pendingCheckpoint.checkpointPath}（0 字节改写）</div>
+                  </>
+                ) : (
+                  <div>撤销日志：{pendingCheckpoint.undoJournalPath}</div>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -1118,7 +1178,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                   className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  确认回滚原盘
+                  {isPendingIsolationAnchorRestore ? '确认恢复原始文件名' : '确认回滚原盘'}
                 </button>
                 <button
                   type="button"

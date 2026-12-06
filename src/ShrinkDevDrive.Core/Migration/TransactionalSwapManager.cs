@@ -44,7 +44,15 @@ public sealed record SwapJournal(
     ulong SwappedNewFileIdLow = 0,
     ulong SwappedNewFileIdHigh = 0,
     bool CommittedCleanupPending = false,
-    string? CleanupWarning = null)
+    string? CleanupWarning = null,
+    string? PartialPath = null,
+    ulong PartialVolumeSerial = 0,
+    ulong PartialFileIdLow = 0,
+    ulong PartialFileIdHigh = 0,
+    bool DeleteBackupOnCommit = false,
+    ulong RestoredNewVolumeSerial = 0,
+    ulong RestoredNewFileIdLow = 0,
+    ulong RestoredNewFileIdHigh = 0)
 {
     public const int LegacySchemaVersion = 1;
     public const int CurrentSchemaVersion = 2;
@@ -53,6 +61,8 @@ public sealed record SwapJournal(
     public FileIdentityInfo NewFileIdentity => new(NewVolumeSerial, NewFileIdLow, NewFileIdHigh);
     public FileIdentityInfo BackupFileIdentity => new(BackupVolumeSerial, BackupFileIdLow, BackupFileIdHigh);
     public FileIdentityInfo SwappedNewFileIdentity => new(SwappedNewVolumeSerial, SwappedNewFileIdLow, SwappedNewFileIdHigh);
+    public FileIdentityInfo PartialFileIdentity => new(PartialVolumeSerial, PartialFileIdLow, PartialFileIdHigh);
+    public FileIdentityInfo RestoredNewFileIdentity => new(RestoredNewVolumeSerial, RestoredNewFileIdLow, RestoredNewFileIdHigh);
 }
 
 /// <summary>
@@ -92,7 +102,9 @@ public sealed class TransactionalSwapManager
         Action<string>? postSwapValidator,
         Action<string>? preRollbackCleanup,
         bool deleteBackupOnCommit,
-        Action<string, string>? postCommitCleanupHook)
+        Action<string, string>? postCommitCleanupHook,
+        bool forceCrossVolumeCopy = false,
+        Action<string>? afterPartialCreatedHook = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(originalPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(newPath);
@@ -169,7 +181,8 @@ public sealed class TransactionalSwapManager
             NewFileIdLow: newId.FileIdLow,
             NewFileIdHigh: newId.FileIdHigh,
             SchemaVersion: SwapJournal.CurrentSchemaVersion,
-            BackupOwnedByTransaction: false);
+            BackupOwnedByTransaction: false,
+            DeleteBackupOnCommit: deleteBackupOnCommit);
         WriteJournalAtomic(journalPath, journal);
 
         var committed = false;
@@ -206,7 +219,23 @@ public sealed class TransactionalSwapManager
                         UpdatedUtc = DateTimeOffset.UtcNow
                     };
                     WriteJournalAtomic(journalPath, journal);
-                });
+                },
+                transactionId: txId,
+                onCrossVolumePartialCreated: (partialPath, partialId) =>
+                {
+                    // R2-03: Persist (PartialPath, PartialFileIdentity) immediately after CreateNew BEFORE writing or deleting!
+                    journal = journal with
+                    {
+                        PartialPath = partialPath,
+                        PartialVolumeSerial = partialId.VolumeSerialNumber,
+                        PartialFileIdLow = partialId.FileIdLow,
+                        PartialFileIdHigh = partialId.FileIdHigh,
+                        UpdatedUtc = DateTimeOffset.UtcNow
+                    };
+                    WriteJournalAtomic(journalPath, journal);
+                },
+                forceCrossVolumeCopy: forceCrossVolumeCopy,
+                afterPartialCreatedHook: afterPartialCreatedHook);
 
             var actualBackupId = FileIdentityHelper.TryGetFromPath(backupFull);
             journal = journal with
@@ -216,6 +245,10 @@ public sealed class TransactionalSwapManager
                 BackupVolumeSerial = actualBackupId.IsValid ? actualBackupId.VolumeSerialNumber : origId.VolumeSerialNumber,
                 BackupFileIdLow = actualBackupId.IsValid ? actualBackupId.FileIdLow : origId.FileIdLow,
                 BackupFileIdHigh = actualBackupId.IsValid ? actualBackupId.FileIdHigh : origId.FileIdHigh,
+                PartialPath = null,
+                PartialVolumeSerial = 0,
+                PartialFileIdLow = 0,
+                PartialFileIdHigh = 0,
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
             WriteJournalAtomic(journalPath, journal);
@@ -238,7 +271,23 @@ public sealed class TransactionalSwapManager
                         UpdatedUtc = DateTimeOffset.UtcNow
                     };
                     WriteJournalAtomic(journalPath, journal);
-                });
+                },
+                transactionId: txId,
+                onCrossVolumePartialCreated: (partialPath, partialId) =>
+                {
+                    // R2-03: Persist (PartialPath, PartialFileIdentity) immediately after CreateNew BEFORE writing or deleting!
+                    journal = journal with
+                    {
+                        PartialPath = partialPath,
+                        PartialVolumeSerial = partialId.VolumeSerialNumber,
+                        PartialFileIdLow = partialId.FileIdLow,
+                        PartialFileIdHigh = partialId.FileIdHigh,
+                        UpdatedUtc = DateTimeOffset.UtcNow
+                    };
+                    WriteJournalAtomic(journalPath, journal);
+                },
+                forceCrossVolumeCopy: forceCrossVolumeCopy,
+                afterPartialCreatedHook: afterPartialCreatedHook);
 
             var actualSwappedNewId = FileIdentityHelper.TryGetFromPath(origFull);
             journal = journal with
@@ -247,6 +296,10 @@ public sealed class TransactionalSwapManager
                 SwappedNewVolumeSerial = actualSwappedNewId.IsValid ? actualSwappedNewId.VolumeSerialNumber : newId.VolumeSerialNumber,
                 SwappedNewFileIdLow = actualSwappedNewId.IsValid ? actualSwappedNewId.FileIdLow : newId.FileIdLow,
                 SwappedNewFileIdHigh = actualSwappedNewId.IsValid ? actualSwappedNewId.FileIdHigh : newId.FileIdHigh,
+                PartialPath = null,
+                PartialVolumeSerial = 0,
+                PartialFileIdLow = 0,
+                PartialFileIdHigh = 0,
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
             WriteJournalAtomic(journalPath, journal);
@@ -255,8 +308,18 @@ public sealed class TransactionalSwapManager
             postSwapValidator?.Invoke(origFull);
 
             // Step 4: Durable commit BEFORE optional backup/journal cleanup (SR-19)
-            journal = journal with { State = SwapTransactionState.Committed, UpdatedUtc = DateTimeOffset.UtcNow };
+            var hasPostCommitWork = deleteBackupOnCommit
+                || postCommitCleanupHook is not null
+                || !string.IsNullOrWhiteSpace(journal.PartialPath);
+            journal = journal with
+            {
+                State = SwapTransactionState.Committed,
+                DeleteBackupOnCommit = deleteBackupOnCommit,
+                CommittedCleanupPending = hasPostCommitWork,
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
             WriteJournalAtomic(journalPath, journal);
+            FileIdentityHelper.TryFlushDirectoryMetadata(dir);
             committed = true;
         }
         catch when (!committed)
@@ -265,7 +328,8 @@ public sealed class TransactionalSwapManager
             throw;
         }
 
-        // SR-19: Once Committed is durably persisted, post-commit cleanup NEVER enters rollback!
+        // SR-19: Once Committed is durably persisted, post-commit cleanup NEVER enters rollback,
+        // and the Committed swap journal MUST BE RETAINED on disk until ALL known transaction-owned copies are cleanly removed!
         var cleanupErrors = new List<string>();
         try
         {
@@ -276,26 +340,28 @@ public sealed class TransactionalSwapManager
             cleanupErrors.Add($"post-commit hook failed: {ex.Message}");
         }
 
-        if (deleteBackupOnCommit && File.Exists(backupFull))
+        CleanupOwnedCommittedArtifacts(journal, cleanupErrors);
+
+        if (cleanupErrors.Count > 0)
         {
+            var pending = journal with
+            {
+                CommittedCleanupPending = true,
+                CleanupWarning = $"Swap committed durably, but idempotent post-commit cleanup did not complete ({string.Join("; ", cleanupErrors)}). The committed VHDX was NOT rolled back; swap journal preserved for idempotent retry.",
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
             try
             {
-                var curBackupId = FileIdentityHelper.TryGetFromPath(backupFull);
-                if (IsConfirmedTransactionOwnedBackup(journal, curBackupId))
-                {
-                    File.Delete(backupFull);
-                }
-                else
-                {
-                    cleanupErrors.Add($"Skipped deleting backup '{backupFull}': file identity does not match transaction-owned backup.");
-                }
+                WriteJournalAtomic(journalPath, pending);
             }
-            catch (Exception ex)
+            catch
             {
-                cleanupErrors.Add($"failed to delete backup '{backupFull}': {ex.Message}");
+                // Committed + CommittedCleanupPending=true journal is already durably persisted on disk.
             }
+            return pending;
         }
 
+        // All known transaction-owned copies are confirmed clean -> now safe to remove the committed journal!
         if (File.Exists(journalPath))
         {
             try
@@ -304,20 +370,120 @@ public sealed class TransactionalSwapManager
             }
             catch (Exception ex)
             {
-                cleanupErrors.Add($"failed to delete committed swap journal '{journalPath}': {ex.Message}");
+                var pending = journal with
+                {
+                    CommittedCleanupPending = true,
+                    CleanupWarning = $"Swap committed durably, but deleting committed swap journal '{journalPath}' failed ({ex.Message}). Re-run idempotent cleanup later.",
+                    UpdatedUtc = DateTimeOffset.UtcNow
+                };
+                return pending;
             }
         }
 
-        if (cleanupErrors.Count > 0)
+        return journal with
         {
-            return journal with
-            {
-                CommittedCleanupPending = true,
-                CleanupWarning = $"Swap committed durably, but idempotent post-commit cleanup did not complete ({string.Join("; ", cleanupErrors)}). The committed VHDX was NOT rolled back; re-run cleanup later."
-            };
+            CommittedCleanupPending = false,
+            PartialPath = null,
+            PartialVolumeSerial = 0,
+            PartialFileIdLow = 0,
+            PartialFileIdHigh = 0,
+            CleanupWarning = null
+        };
+    }
+
+    /// <summary>
+    /// Idempotently retries post-commit cleanup for a retained <see cref="SwapTransactionState.Committed"/> journal
+    /// (SR-19). NEVER modifies or rolls back <see cref="SwapJournal.OriginalPath"/>; deletes only copies whose
+    /// OS FileIdentity matches persisted transaction records, and deletes the journal ONLY once all known copies
+    /// are confirmed clean.
+    /// </summary>
+    public SwapJournal CompleteCommittedCleanup(string journalPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
+        var fullJournalPath = Path.GetFullPath(journalPath);
+        if (!TryReadAndVerifyJournal(fullJournalPath, out var journal, out var err) || journal is null)
+        {
+            throw new InvalidDataException($"Swap journal '{fullJournalPath}' is corrupted or unreadable: {err}");
         }
 
-        return journal;
+        if (journal.State != SwapTransactionState.Committed)
+        {
+            throw new InvalidOperationException(
+                $"Refusing CompleteCommittedCleanup on '{fullJournalPath}': swap journal state is '{journal.State}', expected 'Committed'.");
+        }
+
+        var cleanupErrors = new List<string>();
+        CleanupOwnedCommittedArtifacts(journal, cleanupErrors);
+
+        if (cleanupErrors.Count > 0)
+        {
+            var pending = journal with
+            {
+                CommittedCleanupPending = true,
+                CleanupWarning = $"Committed swap cleanup still pending ({string.Join("; ", cleanupErrors)}). Journal preserved for retry or manual review.",
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
+            try
+            {
+                WriteJournalAtomic(fullJournalPath, pending);
+            }
+            catch
+            {
+                // Keep existing Committed journal intact if locked.
+            }
+            return pending;
+        }
+
+        if (File.Exists(fullJournalPath))
+        {
+            File.Delete(fullJournalPath);
+        }
+
+        return journal with
+        {
+            CommittedCleanupPending = false,
+            PartialPath = null,
+            PartialVolumeSerial = 0,
+            PartialFileIdLow = 0,
+            PartialFileIdHigh = 0,
+            CleanupWarning = null,
+            UpdatedUtc = DateTimeOffset.UtcNow
+        };
+    }
+
+    private static void CleanupOwnedCommittedArtifacts(SwapJournal journal, List<string> cleanupErrors)
+    {
+        // Clean up any transaction-owned partial copy ONLY if its OS FileIdentity matches persisted PartialFileIdentity (R2-03).
+        if (!string.IsNullOrWhiteSpace(journal.PartialPath) && File.Exists(journal.PartialPath))
+        {
+            if (!TryDeleteVerifiedFileByIdentity(journal.PartialPath, journal.PartialFileIdentity, out var partialDiag))
+            {
+                cleanupErrors.Add($"failed to clean transaction partial '{journal.PartialPath}': {partialDiag}");
+            }
+        }
+
+        if (journal.DeleteBackupOnCommit && File.Exists(journal.BackupPath))
+        {
+            try
+            {
+                var curBackupId = FileIdentityHelper.TryGetFromPath(journal.BackupPath);
+                if (TryGetConfirmedOwnedBackupIdentity(journal, curBackupId, out var expectedBackupId))
+                {
+                    if (!TryDeleteVerifiedFileByIdentity(journal.BackupPath, expectedBackupId, out var bkDiag))
+                    {
+                        cleanupErrors.Add($"failed to delete owned backup '{journal.BackupPath}': {bkDiag}");
+                    }
+                }
+                else
+                {
+                    cleanupErrors.Add($"Skipped deleting backup '{journal.BackupPath}': file identity does not match transaction-owned backup.");
+                }
+            }
+            catch (Exception ex)
+            {
+                cleanupErrors.Add($"failed to delete backup '{journal.BackupPath}': {ex.Message}");
+            }
+        }
     }
 
     public SwapJournal RecoverOrRollback(string journalPath, Action<string>? preRollbackCleanup = null)
@@ -539,13 +705,107 @@ public sealed class TransactionalSwapManager
         return null;
     }
 
+    public static string GetTransactionPartialPath(string destinationPath, Guid transactionId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
+        var effectiveTxId = transactionId == Guid.Empty ? Guid.NewGuid() : transactionId;
+        return $"{Path.GetFullPath(destinationPath)}.shrink-tx-{effectiveTxId:N}.partial";
+    }
+
+    /// <summary>
+    /// Deletes a file ONLY through an exclusive, no-reparse-point handle whose live OS FileIdentity
+    /// matches <paramref name="expectedIdentity"/> (R2-03 &amp; SR-19). Any missing identity, reparse point,
+    /// or identity mismatch leaves the file completely untouched and returns false with a diagnostic reason.
+    /// </summary>
+    internal static bool TryDeleteVerifiedFileByIdentity(
+        string filePath,
+        FileIdentityInfo expectedIdentity,
+        out string? diagnosticReason)
+    {
+        diagnosticReason = null;
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            diagnosticReason = "file path is empty";
+            return false;
+        }
+
+        if (!expectedIdentity.IsValid)
+        {
+            diagnosticReason = "swap journal does not record a valid FileIdentity for this artifact; preserved untouched";
+            return false;
+        }
+
+        var full = Path.GetFullPath(filePath);
+        using var handle = Kernel32Native.CreateFileW(
+            full,
+            Kernel32Native.FileReadAttributes | Kernel32Native.DeleteAccess,
+            0,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            Kernel32Native.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (handle.IsInvalid)
+        {
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (err is 2 or 3) // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            {
+                return true;
+            }
+            diagnosticReason = $"could not open '{full}' exclusively for identity-verified delete (Win32 error {err})";
+            return false;
+        }
+
+        if (!Kernel32Native.GetFileInformationByHandleEx(
+                handle,
+                Kernel32Native.FileBasicInfoClass,
+                out Kernel32Native.FileBasicInfoNative basicInfo,
+                (uint)System.Runtime.InteropServices.Marshal.SizeOf<Kernel32Native.FileBasicInfoNative>()))
+        {
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            diagnosticReason = $"failed to query file attributes on '{full}' (Win32 error {err}); preserved untouched";
+            return false;
+        }
+
+        if ((basicInfo.FileAttributes & Kernel32Native.FileAttributeReparsePoint) != 0)
+        {
+            diagnosticReason = $"refused to delete reparse-point artifact '{full}'; preserved untouched";
+            return false;
+        }
+
+        var liveId = FileIdentityHelper.GetFromHandle(handle);
+        if (!liveId.IsValid || !expectedIdentity.Matches(liveId))
+        {
+            diagnosticReason = $"file identity mismatch for '{full}' (expected={expectedIdentity}, live={liveId}); preserved untouched";
+            return false;
+        }
+
+        var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
+        if (!Kernel32Native.SetFileInformationByHandle(
+                handle,
+                Kernel32Native.FileDispositionInfoClass,
+                ref disp,
+                (uint)System.Runtime.InteropServices.Marshal.SizeOf<Kernel32Native.FileDispositionInfoNative>()))
+        {
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            diagnosticReason = $"SetFileInformationByHandle(FileDispositionInfo) failed for '{full}' (Win32 error {err})";
+            return false;
+        }
+
+        return true;
+    }
+
     internal static void MoveFileSafe(
         string sourcePath,
         string destinationPath,
         Action<FileIdentityInfo>? onCrossVolumeStaged = null,
-        Action? onCrossVolumeMoveRejected = null)
+        Action? onCrossVolumeMoveRejected = null,
+        Guid transactionId = default,
+        Action<string, FileIdentityInfo>? onCrossVolumePartialCreated = null,
+        bool forceCrossVolumeCopy = false,
+        Action<string>? afterPartialCreatedHook = null)
     {
-        if (AreSameVolume(sourcePath, destinationPath))
+        if (!forceCrossVolumeCopy && AreSameVolume(sourcePath, destinationPath))
         {
             File.Move(sourcePath, destinationPath, overwrite: false);
             return;
@@ -563,19 +823,31 @@ public sealed class TransactionalSwapManager
             Directory.CreateDirectory(destDir);
         }
 
-        var partialPath = destinationPath + ".partial";
-        if (File.Exists(partialPath))
-        {
-            File.Delete(partialPath);
-        }
+        // R2-03: NEVER use or delete a fixed `<dest>.partial` path! Always use a transaction-unique path
+        // opened exclusively with FileMode.CreateNew, capture its OS FileIdentity from the open handle,
+        // persist (PartialPath, PartialFileIdentity) to SwapJournal, and only clean up if live identity matches!
+        var partialPath = GetTransactionPartialPath(destinationPath, transactionId);
 
         var expectedLength = new FileInfo(sourcePath).Length;
         var movedToDest = false;
+        var createdPartialOwnedByThisCall = false;
+        FileIdentityInfo createdPartialId = default;
         try
         {
             using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4 * 1024 * 1024, FileOptions.SequentialScan))
             using (var dst = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4 * 1024 * 1024))
             {
+                createdPartialOwnedByThisCall = true;
+                createdPartialId = FileIdentityHelper.GetFromHandle(dst.SafeFileHandle);
+                if (!createdPartialId.IsValid)
+                {
+                    throw new IOException($"Refusing cross-volume move: unable to verify OS FileIdentity for created partial file '{partialPath}'.");
+                }
+
+                // Persist (PartialPath, PartialFileIdentity) atomically to SwapJournal BEFORE copying bytes (R2-03).
+                onCrossVolumePartialCreated?.Invoke(partialPath, createdPartialId);
+                afterPartialCreatedHook?.Invoke(partialPath);
+
                 src.CopyTo(dst, 4 * 1024 * 1024);
                 dst.Flush(flushToDisk: true);
             }
@@ -587,10 +859,13 @@ public sealed class TransactionalSwapManager
             }
 
             var stagedId = FileIdentityHelper.TryGetFromPath(partialPath);
-            if (stagedId.IsValid)
+            if (!stagedId.IsValid || !createdPartialId.Matches(stagedId))
             {
-                onCrossVolumeStaged?.Invoke(stagedId);
+                throw new IOException(
+                    $"Refusing cross-volume move for '{destinationPath}': staged partial '{partialPath}' identity ({stagedId}) no longer matches created identity ({createdPartialId}).");
             }
+
+            onCrossVolumeStaged?.Invoke(stagedId);
 
             File.Move(partialPath, destinationPath, overwrite: false);
             movedToDest = true;
@@ -602,16 +877,20 @@ public sealed class TransactionalSwapManager
             {
                 try { onCrossVolumeMoveRejected?.Invoke(); } catch { /* best effort */ }
             }
-            if (File.Exists(partialPath))
+            if (!movedToDest && createdPartialOwnedByThisCall && createdPartialId.IsValid && File.Exists(partialPath))
             {
-                try { File.Delete(partialPath); } catch { /* best effort */ }
+                try { _ = TryDeleteVerifiedFileByIdentity(partialPath, createdPartialId, out _); } catch { /* best effort */ }
             }
             throw;
         }
     }
 
-    private static bool IsConfirmedTransactionOwnedBackup(SwapJournal journal, FileIdentityInfo curBackupId)
+    private static bool TryGetConfirmedOwnedBackupIdentity(
+        SwapJournal journal,
+        FileIdentityInfo curBackupId,
+        out FileIdentityInfo expectedIdentity)
     {
+        expectedIdentity = default;
         if (!curBackupId.IsValid)
         {
             return false;
@@ -619,13 +898,23 @@ public sealed class TransactionalSwapManager
 
         if (journal.OriginalFileIdentity.IsValid && journal.OriginalFileIdentity.Matches(curBackupId))
         {
+            expectedIdentity = journal.OriginalFileIdentity;
             return true;
         }
 
-        return journal.BackupOwnedByTransaction
+        if (journal.BackupOwnedByTransaction
             && journal.BackupFileIdentity.IsValid
-            && journal.BackupFileIdentity.Matches(curBackupId);
+            && journal.BackupFileIdentity.Matches(curBackupId))
+        {
+            expectedIdentity = journal.BackupFileIdentity;
+            return true;
+        }
+
+        return false;
     }
+
+    private static bool IsConfirmedTransactionOwnedBackup(SwapJournal journal, FileIdentityInfo curBackupId) =>
+        TryGetConfirmedOwnedBackupIdentity(journal, curBackupId, out _);
 
     private static bool IsConfirmedCrossVolumeOwnedBackupCopy(SwapJournal journal, FileIdentityInfo curBackupId) =>
         journal.BackupOwnedByTransaction
@@ -690,12 +979,23 @@ public sealed class TransactionalSwapManager
                 $"Refusing to roll back already-Committed swap journal '{journalPath}'.");
         }
 
-        // Clean up any partial cross-volume copy tails first
-        foreach (var partial in new[] { journal.OriginalPath + ".partial", journal.BackupPath + ".partial" })
+        // R2-03: NEVER delete fixed `<path>.partial` files! Clean ONLY a partial file explicitly persisted
+        // in SwapJournal AND only when its live OS FileIdentity matches SwapJournal.PartialFileIdentity!
+        var preservedWarnings = new List<string>();
+        var clearedPartial = false;
+        if (!string.IsNullOrWhiteSpace(journal.PartialPath))
         {
-            if (File.Exists(partial))
+            if (!File.Exists(journal.PartialPath))
             {
-                try { File.Delete(partial); } catch { /* best effort */ }
+                clearedPartial = true;
+            }
+            else if (TryDeleteVerifiedFileByIdentity(journal.PartialPath, journal.PartialFileIdentity, out var partialSkipReason))
+            {
+                clearedPartial = true;
+            }
+            else
+            {
+                preservedWarnings.Add($"Preserved partial file '{journal.PartialPath}': {partialSkipReason}");
             }
         }
 
@@ -729,7 +1029,7 @@ public sealed class TransactionalSwapManager
             preRollbackCleanup?.Invoke(journal.OriginalPath);
         }
 
-        string? preservedForeignBackupWarning = null;
+        FileIdentityInfo restoredNewId = default;
 
         // SR-19 & R2-03: Reconcile actual on-disk file positions + OS file identities;
         // NEVER delete any backup file whose ownership is not proven by persisted transaction records!
@@ -740,15 +1040,18 @@ public sealed class TransactionalSwapManager
                 if (backupIsOwnedCrossVolCopy)
                 {
                     // Proven cross-volume backup copy created by THIS transaction before original was removed.
-                    File.Delete(journal.BackupPath);
+                    if (!TryDeleteVerifiedFileByIdentity(journal.BackupPath, journal.BackupFileIdentity, out var bkDelReason))
+                    {
+                        throw new IOException($"Failed to remove owned cross-volume backup copy '{journal.BackupPath}': {bkDelReason}");
+                    }
                     backupExists = false;
                 }
                 else
                 {
                     // R2-03: Original never left OriginalPath, and BackupPath is NOT proven owned by this transaction
                     // (e.g. pre-existing backup caused MoveFileSafe(orig, backup) to fail). Preserve BackupPath untouched!
-                    preservedForeignBackupWarning =
-                        $"Preserved existing backup '{journal.BackupPath}' because it is not owned by swap transaction '{journal.TransactionId}'.";
+                    preservedWarnings.Add(
+                        $"Preserved existing backup '{journal.BackupPath}' because it is not owned by swap transaction '{journal.TransactionId}'.");
                 }
             }
             else if (backupIsConfirmedTxBackup
@@ -763,9 +1066,26 @@ public sealed class TransactionalSwapManager
 
                 if (!newExists)
                 {
-                    MoveFileSafe(journal.OriginalPath, journal.NewPath);
+                    MoveFileSafe(
+                        journal.OriginalPath,
+                        journal.NewPath,
+                        transactionId: journal.TransactionId,
+                        onCrossVolumePartialCreated: (pPath, pId) =>
+                        {
+                            journal = journal with
+                            {
+                                PartialPath = pPath,
+                                PartialVolumeSerial = pId.VolumeSerialNumber,
+                                PartialFileIdLow = pId.FileIdLow,
+                                PartialFileIdHigh = pId.FileIdHigh,
+                                UpdatedUtc = DateTimeOffset.UtcNow
+                            };
+                            WriteJournalAtomic(journalPath, journal);
+                        });
                     newExists = true;
                     origExists = false;
+                    clearedPartial = true;
+                    restoredNewId = FileIdentityHelper.TryGetFromPath(journal.NewPath);
                 }
                 else
                 {
@@ -780,8 +1100,25 @@ public sealed class TransactionalSwapManager
                             $"Refusing to discard '{journal.OriginalPath}' during rollback: '{journal.NewPath}' does not match recorded replacement identity. Journal preserved for manual review.");
                     }
 
-                    File.Delete(journal.OriginalPath);
+                    if (hasRecordedIds && curOrigId.IsValid)
+                    {
+                        var expectedOrigReplId = journal.SwappedNewFileIdentity.IsValid && journal.SwappedNewFileIdentity.Matches(curOrigId)
+                            ? journal.SwappedNewFileIdentity
+                            : journal.NewFileIdentity;
+                        if (!TryDeleteVerifiedFileByIdentity(journal.OriginalPath, expectedOrigReplId, out var delReason))
+                        {
+                            throw new IOException($"Refusing to discard '{journal.OriginalPath}' during rollback: {delReason}");
+                        }
+                    }
+                    else
+                    {
+                        File.Delete(journal.OriginalPath);
+                    }
                     origExists = false;
+                    if (hasRecordedIds && curNewId.IsValid)
+                    {
+                        restoredNewId = curNewId;
+                    }
                 }
             }
             else
@@ -801,9 +1138,25 @@ public sealed class TransactionalSwapManager
                     $"Refusing to restore '{journal.BackupPath}' to '{journal.OriginalPath}': backup identity ({curBackupId}) does not match recorded original/transaction backup identity. Journal preserved for manual review.");
             }
 
-            MoveFileSafe(journal.BackupPath, journal.OriginalPath);
+            MoveFileSafe(
+                journal.BackupPath,
+                journal.OriginalPath,
+                transactionId: journal.TransactionId,
+                onCrossVolumePartialCreated: (pPath, pId) =>
+                {
+                    journal = journal with
+                    {
+                        PartialPath = pPath,
+                        PartialVolumeSerial = pId.VolumeSerialNumber,
+                        PartialFileIdLow = pId.FileIdLow,
+                        PartialFileIdHigh = pId.FileIdHigh,
+                        UpdatedUtc = DateTimeOffset.UtcNow
+                    };
+                    WriteJournalAtomic(journalPath, journal);
+                });
             origExists = true;
             backupExists = false;
+            clearedPartial = true;
         }
 
         // Verify original file is actually back at OriginalPath with verified identity before writing RolledBack!
@@ -828,11 +1181,33 @@ public sealed class TransactionalSwapManager
             }
         }
 
+        // If replacement was already at NewPath (e.g. failed before MovingNewToOriginal) and matches our recorded NewFileIdentity, expose it for verified cleanup.
+        if (!restoredNewId.IsValid && newExists && journal.NewFileIdentity.IsValid)
+        {
+            var curNewId = FileIdentityHelper.TryGetFromPath(journal.NewPath);
+            if (curNewId.IsValid && (journal.NewFileIdentity.Matches(curNewId)
+                || (journal.SwappedNewFileIdentity.IsValid && journal.SwappedNewFileIdentity.Matches(curNewId))))
+            {
+                restoredNewId = curNewId;
+            }
+        }
+
+        var combinedWarning = preservedWarnings.Count > 0
+            ? string.Join(" ", preservedWarnings)
+            : journal.CleanupWarning;
+
         var rolledBack = journal with
         {
             State = SwapTransactionState.RolledBack,
             UpdatedUtc = DateTimeOffset.UtcNow,
-            CleanupWarning = preservedForeignBackupWarning ?? journal.CleanupWarning
+            CleanupWarning = combinedWarning,
+            PartialPath = clearedPartial ? null : journal.PartialPath,
+            PartialVolumeSerial = clearedPartial ? 0 : journal.PartialVolumeSerial,
+            PartialFileIdLow = clearedPartial ? 0 : journal.PartialFileIdLow,
+            PartialFileIdHigh = clearedPartial ? 0 : journal.PartialFileIdHigh,
+            RestoredNewVolumeSerial = restoredNewId.VolumeSerialNumber,
+            RestoredNewFileIdLow = restoredNewId.FileIdLow,
+            RestoredNewFileIdHigh = restoredNewId.FileIdHigh
         };
         WriteJournalAtomic(journalPath, rolledBack);
         return rolledBack;

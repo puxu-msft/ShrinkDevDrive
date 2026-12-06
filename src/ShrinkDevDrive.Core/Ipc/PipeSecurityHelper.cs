@@ -43,6 +43,135 @@ public static class PipeSecurityHelper
         SafePipeHandle pipe,
         out uint clientSessionId);
 
+    [DllImport(Kernel32Native.DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    internal static string NormalizeFinalDosPath(string rawFinalPath)
+    {
+        var path = rawFinalPath.Trim();
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            path = @"\\" + path[@"\\?\UNC\".Length..];
+        }
+        else if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+        {
+            path = path[@"\\?\".Length..];
+        }
+        return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    internal static string GetNormalizedFinalPathOrThrow(SafeFileHandle handle, string diagnosticPath)
+    {
+        var buf = new char[1024];
+        var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, Kernel32Native.VolumeNameDos);
+        if (len == 0)
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException(
+                $"Failed to resolve authoritative final handle path for '{diagnosticPath}' (Win32 error {err}).");
+        }
+        if (len >= buf.Length)
+        {
+            buf = new char[len + 1];
+            len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, Kernel32Native.VolumeNameDos);
+            if (len == 0 || len >= buf.Length)
+            {
+                var err = Marshal.GetLastWin32Error();
+                throw new UnauthorizedAccessException(
+                    $"Failed to resolve authoritative final handle path for '{diagnosticPath}' (Win32 error {err}).");
+            }
+        }
+        return NormalizeFinalDosPath(new string(buf, 0, (int)len));
+    }
+
+    /// <summary>
+    /// Opens and pins a trusted directory handle after rejecting reparse points across the entire ancestor chain,
+    /// optionally applying a restricted DACL, verifying the opened handle is a non-reparse directory, and returning
+    /// its authoritative final path so callers can enforce strict handle-path containment (SR-26 &amp; SR-24).
+    /// </summary>
+    internal static SafeFileHandle OpenAndVerifyPinnedTrustedDirectory(
+        string directoryPath,
+        string label,
+        bool createAndApplyAcl,
+        out string pinnedDirFinalPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        var fullDir = Path.GetFullPath(directoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        RejectReparsePointsInAncestorChain(fullDir, $"{label} ancestor");
+        if (createAndApplyAcl)
+        {
+            Directory.CreateDirectory(fullDir);
+            RejectReparsePointsInAncestorChain(fullDir, label);
+            ApplyRestrictedDirectoryAclOrThrow(fullDir);
+        }
+
+        var dirHandle = Kernel32Native.CreateFileW(
+            fullDir,
+            Kernel32Native.FileReadAttributes,
+            Kernel32Native.FileShareAll,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            Kernel32Native.FileFlagBackupSemantics | Kernel32Native.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (dirHandle.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            dirHandle.Dispose();
+            throw new UnauthorizedAccessException(
+                $"Failed to open pinned handle for {label} '{fullDir}' (Win32 error {err}).");
+        }
+
+        try
+        {
+            VerifyHandleNotReparsePoint(dirHandle, fullDir);
+            if (!Kernel32Native.GetFileInformationByHandleEx(
+                    dirHandle,
+                    Kernel32Native.FileStandardInfoClass,
+                    out Kernel32Native.FileStandardInfoNative stdInfo,
+                    (uint)Marshal.SizeOf<Kernel32Native.FileStandardInfoNative>())
+                || !stdInfo.Directory)
+            {
+                throw new UnauthorizedAccessException($"Trusted path '{fullDir}' for {label} is not a real directory.");
+            }
+
+            pinnedDirFinalPath = GetNormalizedFinalPathOrThrow(dirHandle, fullDir);
+            if (!string.Equals(pinnedDirFinalPath, fullDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to use {label} '{fullDir}': resolved final handle path '{pinnedDirFinalPath}' diverges from expected trusted directory.");
+            }
+
+            return dirHandle;
+        }
+        catch
+        {
+            dirHandle.Dispose();
+            throw;
+        }
+    }
+
+    internal static void VerifyFileHandleStrictlyInsidePinnedDirectory(
+        SafeFileHandle fileHandle,
+        string expectedPinnedDirFinalPath,
+        string diagnosticPath)
+    {
+        VerifyHandleNotReparsePoint(fileHandle, diagnosticPath);
+        var fileFinalPath = GetNormalizedFinalPathOrThrow(fileHandle, diagnosticPath);
+        var actualParent = Path.GetDirectoryName(fileFinalPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(actualParent)
+            || !string.Equals(actualParent, expectedPinnedDirFinalPath, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing handle '{diagnosticPath}': resolved final path '{fileFinalPath}' escapes expected trusted directory '{expectedPinnedDirFinalPath}' (SR-26).");
+        }
+    }
+
     public static string GeneratePipeName() =>
         $"ShrinkDevDrive.Ipc.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}";
 
@@ -233,26 +362,23 @@ public static class PipeSecurityHelper
 
     /// <summary>
     /// Creates a one-time IPC token file with an ATOMIC create-time DACL (current user + Administrators only,
-    /// protected against inheritance), rejecting reparse points on every ancestor directory, verifying the
-    /// opened directory handle, and rejecting reparse points on the created file (SR-26).
+    /// protected against inheritance) while pinning the verified trusted directory handle, rejecting reparse points
+    /// on every ancestor directory, and verifying the opened token handle's final path stays strictly inside the
+    /// pinned trusted directory (SR-26).
     /// </summary>
     public static string CreateProtectedTokenFile(string authToken, string? directoryOverride = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(authToken);
 
         var dir = string.IsNullOrWhiteSpace(directoryOverride)
-            ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ShrinkDevDrive",
-                "ipc-tokens")
+            ? GetDefaultTokenDirectory()
             : Path.GetFullPath(directoryOverride);
 
-        // Reject reparse points on any existing ancestor BEFORE creating subdirectories (SR-26).
-        RejectReparsePointsInAncestorChain(dir, "IPC token directory ancestor");
-        Directory.CreateDirectory(dir);
-        RejectReparsePointsInAncestorChain(dir, "IPC token directory");
-        VerifyDirectoryHandleNotReparsePoint(dir);
-        ApplyRestrictedDirectoryAclOrThrow(dir);
+        using var pinnedDirHandle = OpenAndVerifyPinnedTrustedDirectory(
+            dir,
+            "IPC token directory",
+            createAndApplyAcl: true,
+            out var pinnedDirFinalPath);
 
         var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
             ?? throw new InvalidOperationException("Unable to determine current Windows user SID for token file DACL.");
@@ -264,12 +390,13 @@ public static class PipeSecurityHelper
                 out var secDescPtr,
                 out _))
         {
-            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), dir);
+            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), pinnedDirFinalPath);
         }
 
         try
         {
-            var tokenPath = Path.Combine(dir, $"tok-{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}.tmp");
+            var tokenFileName = $"tok-{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}.tmp";
+            var tokenPath = Path.Combine(pinnedDirFinalPath, tokenFileName);
             var sa = new Kernel32Native.SecurityAttributes
             {
                 Length = (uint)Marshal.SizeOf<Kernel32Native.SecurityAttributes>(),
@@ -283,7 +410,7 @@ public static class PipeSecurityHelper
                 Marshal.StructureToPtr(sa, saPtr, false);
                 using var handle = Kernel32Native.CreateFileW(
                     tokenPath,
-                    Kernel32Native.GenericWrite,
+                    Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes | Kernel32Native.DeleteAccess,
                     0,
                     saPtr,
                     Kernel32Native.CreateNew,
@@ -295,7 +422,15 @@ public static class PipeSecurityHelper
                     Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(CreateProtectedTokenFile)", tokenPath);
                 }
 
-                VerifyHandleNotReparsePoint(handle, tokenPath);
+                try
+                {
+                    VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedDirFinalPath, tokenPath);
+                }
+                catch
+                {
+                    try { MarkHandleForDeleteOrThrow(handle, tokenPath); } catch { /* best effort */ }
+                    throw;
+                }
 
                 var bytes = Encoding.UTF8.GetBytes(authToken);
                 using var fs = new FileStream(handle, FileAccess.Write, bufferSize: 256);
@@ -318,26 +453,52 @@ public static class PipeSecurityHelper
         }
     }
 
+    public static string GetDefaultTokenDirectory() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ShrinkDevDrive",
+            "ipc-tokens");
+
     /// <summary>
-    /// Opens the one-time token file in a SINGLE exclusive handle (rejecting reparse points across the
-    /// entire ancestor directory chain and the token handle itself), reads the token, overwrites the exact
-    /// same handle with zeros, flushes, and marks it for deletion via FileDispositionInfo BEFORE closing —
-    /// explicitly throwing if cleanup fails (SR-26).
+    /// Opens the one-time token file in a SINGLE exclusive handle while pinning its trusted parent directory
+    /// (rejecting reparse points across the entire ancestor chain and verifying the opened file handle's final path
+    /// strictly resides inside the expected trusted directory), reads the token, overwrites the exact same handle
+    /// with zeros, flushes, and marks it for deletion via FileDispositionInfo BEFORE closing (SR-26).
     /// </summary>
-    public static string ConsumeTokenFile(string tokenFilePath)
+    public static string ConsumeTokenFile(string tokenFilePath, string? expectedTrustedDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenFilePath);
         var full = Path.GetFullPath(tokenFilePath);
         var parentDir = Path.GetDirectoryName(full);
-        if (!string.IsNullOrEmpty(parentDir))
+        if (string.IsNullOrEmpty(parentDir))
         {
-            RejectReparsePointsInAncestorChain(parentDir, "IPC token parent directory");
-            VerifyDirectoryHandleNotReparsePoint(parentDir);
+            throw new UnauthorizedAccessException($"IPC token file path '{full}' has no valid parent directory.");
         }
 
+        using var pinnedDirHandle = OpenAndVerifyPinnedTrustedDirectory(
+            parentDir,
+            "IPC token parent directory",
+            createAndApplyAcl: false,
+            out var pinnedParentFinalPath);
+
+        if (!string.IsNullOrWhiteSpace(expectedTrustedDirectory))
+        {
+            using var expectedDirHandle = OpenAndVerifyPinnedTrustedDirectory(
+                expectedTrustedDirectory,
+                "expected IPC token directory",
+                createAndApplyAcl: false,
+                out var expectedFinalPath);
+            if (!string.Equals(pinnedParentFinalPath, expectedFinalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing IPC token file '{full}': parent directory '{pinnedParentFinalPath}' does not match expected trusted directory '{expectedFinalPath}' (SR-26).");
+            }
+        }
+
+        var pinnedTokenPath = Path.Combine(pinnedParentFinalPath, Path.GetFileName(full));
         using var handle = Kernel32Native.CreateFileW(
-            full,
-            Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.DeleteAccess,
+            pinnedTokenPath,
+            Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes | Kernel32Native.DeleteAccess,
             0,
             nint.Zero,
             Kernel32Native.OpenExisting,
@@ -347,17 +508,17 @@ public static class PipeSecurityHelper
         if (handle.IsInvalid)
         {
             var err = Marshal.GetLastWin32Error();
-            throw new UnauthorizedAccessException($"IPC token file could not be opened exclusively ('{full}', Win32 error {err}).");
+            throw new UnauthorizedAccessException($"IPC token file could not be opened exclusively ('{pinnedTokenPath}', Win32 error {err}).");
         }
 
-        VerifyHandleNotReparsePoint(handle, full);
+        VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedParentFinalPath, pinnedTokenPath);
 
         string token;
         using (var fs = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 256))
         {
             if (fs.Length <= 0 || fs.Length > 4096)
             {
-                MarkHandleForDeleteOrThrow(handle, full);
+                MarkHandleForDeleteOrThrow(handle, pinnedTokenPath);
                 throw new UnauthorizedAccessException($"IPC token file has invalid length ({fs.Length} B).");
             }
 
@@ -370,7 +531,7 @@ public static class PipeSecurityHelper
             fs.Write(buf, 0, buf.Length);
             fs.Flush(flushToDisk: true);
 
-            MarkHandleForDeleteOrThrow(handle, full);
+            MarkHandleForDeleteOrThrow(handle, pinnedTokenPath);
         }
 
         if (string.IsNullOrWhiteSpace(token))
@@ -388,10 +549,19 @@ public static class PipeSecurityHelper
         {
             var full = Path.GetFullPath(tokenFilePath);
             if (!File.Exists(full)) return;
+            var parentDir = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(parentDir)) return;
 
+            using var pinnedDirHandle = OpenAndVerifyPinnedTrustedDirectory(
+                parentDir,
+                "IPC token parent directory",
+                createAndApplyAcl: false,
+                out var pinnedParentFinalPath);
+
+            var pinnedTokenPath = Path.Combine(pinnedParentFinalPath, Path.GetFileName(full));
             using var handle = Kernel32Native.CreateFileW(
-                full,
-                Kernel32Native.GenericWrite | Kernel32Native.DeleteAccess,
+                pinnedTokenPath,
+                Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes | Kernel32Native.DeleteAccess,
                 0,
                 nint.Zero,
                 Kernel32Native.OpenExisting,
@@ -399,7 +569,7 @@ public static class PipeSecurityHelper
                 nint.Zero);
 
             if (handle.IsInvalid) return;
-            VerifyHandleNotReparsePoint(handle, full);
+            VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedParentFinalPath, pinnedTokenPath);
 
             using var fs = new FileStream(handle, FileAccess.Write, bufferSize: 256);
             if (fs.Length > 0 && fs.Length <= 4096)
@@ -448,26 +618,6 @@ public static class PipeSecurityHelper
 
             current = parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
-    }
-
-    private static void VerifyDirectoryHandleNotReparsePoint(string dirPath)
-    {
-        using var dirHandle = Kernel32Native.CreateFileW(
-            dirPath,
-            Kernel32Native.FileReadAttributes,
-            Kernel32Native.FileShareAll,
-            nint.Zero,
-            Kernel32Native.OpenExisting,
-            Kernel32Native.FileFlagBackupSemantics | Kernel32Native.FileFlagOpenReparsePoint,
-            nint.Zero);
-
-        if (dirHandle.IsInvalid)
-        {
-            var err = Marshal.GetLastWin32Error();
-            throw new UnauthorizedAccessException($"Failed to open IPC token directory handle '{dirPath}' for verification (Win32 error {err}).");
-        }
-
-        VerifyHandleNotReparsePoint(dirHandle, dirPath);
     }
 
     private static void MarkHandleForDeleteOrThrow(SafeFileHandle handle, string path)

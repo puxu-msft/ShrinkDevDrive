@@ -1,5 +1,8 @@
+using System.Text;
+using System.Text.Json;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
+using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.VirtualDisk;
 
@@ -19,8 +22,17 @@ public enum RecoveryApprovedAction
     CleanupStagingFile,
     CleanupStaleUndoJournal,
     CleanupResumeCheckpoint,
-    RestoreIsolatedCheckpoint
+    RestoreIsolatedCheckpoint,
+    CleanupCommittedSwapJournal
 }
+
+public sealed record StagingProvenanceRecord(
+    string SourceVhdxPath,
+    string StagingPath,
+    string StagingFileIdentity,
+    DateTimeOffset CreatedUtc,
+    Guid TransactionId = default,
+    string? SourceFileIdentity = null);
 
 public sealed record RecoveryApprovedItem(
     string Path,
@@ -43,7 +55,8 @@ public sealed record DiscoveredJournal(
     string? CorruptionReason = null,
     string? ArtifactFileIdentity = null,
     string? TargetFileIdentity = null,
-    string? TransactionId = null);
+    string? TransactionId = null,
+    bool NeedsCommittedCleanupRetry = false);
 
 public sealed record DiscoveredUndoJournal(
     string JournalPath,
@@ -104,7 +117,11 @@ public sealed record OrphanStagingFile(
     DateTimeOffset LastWriteUtc,
     bool IsAttached,
     bool ReferencedByActiveJournal,
-    string? ArtifactFileIdentity = null);
+    string? ArtifactFileIdentity = null,
+    bool ProvenanceVerified = true,
+    bool NeedsManualReview = false,
+    string? SourceVhdxPath = null,
+    string? DiagnosticReason = null);
 
 public sealed record RetainedBackupFile(
     string Path,
@@ -141,13 +158,18 @@ public sealed record RecoveryActionResult(
     IReadOnlyList<string> Notes,
     IReadOnlyList<string>? RolledBackUndoJournals = null,
     IReadOnlyList<string>? CleanedUndoJournals = null,
-    IReadOnlyList<string>? CleanedResumeCheckpoints = null);
+    IReadOnlyList<string>? CleanedResumeCheckpoints = null,
+    IReadOnlyList<RecoveryApprovedItem>? RestoredStagingItems = null,
+    IReadOnlyList<string>? CleanedCommittedSwapJournals = null);
 
 public interface IRecoveryService
 {
     RecoveryScanResult Scan(string pathOrDirectory, bool recursive = false);
 
     SwapJournal RollbackJournal(string journalPath, bool deleteJournalAfterRollback = false);
+
+    SwapJournal RetryCommittedSwapCleanup(string journalPath) =>
+        throw new NotSupportedException("Idempotent CommittedCleanupPending retry is not implemented by this recovery service.");
 
     int RollbackUndoJournal(string undoJournalPath, bool deleteJournalAfterRollback = true);
 
@@ -175,6 +197,14 @@ public interface IRecoveryService
 /// </summary>
 public sealed class RecoveryService : IRecoveryService
 {
+    public const string StagingProvenanceExtension = ".shrink-provenance.json";
+
+    private static readonly JsonSerializerOptions ProvenanceJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
     private readonly IVirtualDiskService _vhdx;
     private readonly TransactionalSwapManager _swapManager;
 
@@ -183,6 +213,98 @@ public sealed class RecoveryService : IRecoveryService
         _vhdx = vhdx ?? new VirtualDiskService();
         _swapManager = swapManager ?? new TransactionalSwapManager();
     }
+
+    public static string GetStagingProvenanceSidecarPath(string stagingFilePath) =>
+        Path.GetFullPath(stagingFilePath) + StagingProvenanceExtension;
+
+    public static string WriteStagingProvenanceSidecar(
+        string stagingFilePath,
+        string sourceVhdxPath,
+        Guid transactionId = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stagingFilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceVhdxPath);
+
+        var fullStaging = Path.GetFullPath(stagingFilePath);
+        var fullSource = Path.GetFullPath(sourceVhdxPath);
+        var stagingId = TryGetFileIdentityString(fullStaging)
+            ?? throw new IOException($"Cannot write staging provenance sidecar: unable to query OS FileIdentity for '{fullStaging}'.");
+        var sourceId = TryGetFileIdentityString(fullSource);
+        var record = new StagingProvenanceRecord(
+            SourceVhdxPath: fullSource,
+            StagingPath: fullStaging,
+            StagingFileIdentity: stagingId,
+            CreatedUtc: DateTimeOffset.UtcNow,
+            TransactionId: transactionId == Guid.Empty ? Guid.NewGuid() : transactionId,
+            SourceFileIdentity: sourceId);
+        var sidecarPath = GetStagingProvenanceSidecarPath(fullStaging);
+        var tmpPath = sidecarPath + ".tmp";
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(record, ProvenanceJsonOptions);
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096))
+        {
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tmpPath, sidecarPath, overwrite: true);
+        return sidecarPath;
+    }
+
+    public static bool TryReadVerifiedStagingProvenance(
+        string stagingFilePath,
+        out StagingProvenanceRecord? record,
+        out string? failureReason)
+    {
+        record = null;
+        failureReason = null;
+        var fullStaging = Path.GetFullPath(stagingFilePath);
+        var sidecarPath = GetStagingProvenanceSidecarPath(fullStaging);
+        if (!File.Exists(sidecarPath))
+        {
+            failureReason = "missing provenance sidecar";
+            return false;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(sidecarPath, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<StagingProvenanceRecord>(json, ProvenanceJsonOptions);
+            if (parsed is null
+                || string.IsNullOrWhiteSpace(parsed.SourceVhdxPath)
+                || string.IsNullOrWhiteSpace(parsed.StagingFileIdentity))
+            {
+                failureReason = "provenance sidecar is missing required SourceVhdxPath or StagingFileIdentity";
+                return false;
+            }
+
+            var liveStagingId = TryGetFileIdentityString(fullStaging);
+            if (string.IsNullOrWhiteSpace(liveStagingId)
+                || !string.Equals(liveStagingId, parsed.StagingFileIdentity, StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = $"provenance StagingFileIdentity mismatch (recorded={parsed.StagingFileIdentity}, live={liveStagingId ?? "unavailable"})";
+                return false;
+            }
+
+            var sourceDir = Path.GetDirectoryName(Path.GetFullPath(parsed.SourceVhdxPath));
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir))
+            {
+                failureReason = $"recorded source directory '{sourceDir}' does not exist";
+                return false;
+            }
+
+            record = parsed;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"failed to parse provenance sidecar: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static bool IsStage2Phase(ShrinkResumePhase phase) =>
+        phase is ShrinkResumePhase.Stage2RotatingHeader
+            or ShrinkResumePhase.Stage2CompactingHost
+            or ShrinkResumePhase.Stage2TruncatingTail;
 
     public static string? FormatFileIdentity(FileIdentityInfo id) =>
         id.IsValid ? $"FID:{id.VolumeSerialNumber:X16}:{id.FileIdHigh:X16}:{id.FileIdLow:X16}" : null;
@@ -269,13 +391,25 @@ public sealed class RecoveryService : IRecoveryService
                 .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var s in scan.OrphanStagingFiles.Where(s => !s.ReferencedByActiveJournal || rollback))
+            foreach (var s in scan.OrphanStagingFiles.Where(s => !s.NeedsManualReview && s.ProvenanceVerified && (!s.ReferencedByActiveJournal || rollback)))
             {
                 stagingPaths.Add(s.Path);
                 items.Add(new RecoveryApprovedItem(
                     Path: s.Path,
                     ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
-                    ArtifactFileIdentity: s.ArtifactFileIdentity ?? TryGetFileIdentityString(s.Path)));
+                    ArtifactFileIdentity: s.ArtifactFileIdentity ?? TryGetFileIdentityString(s.Path),
+                    TargetPath: s.SourceVhdxPath));
+            }
+
+            foreach (var j in scan.Journals.Where(j => j.NeedsCommittedCleanupRetry && !j.IsCorrupted && !j.NeedsManualReview))
+            {
+                items.Add(new RecoveryApprovedItem(
+                    Path: j.JournalPath,
+                    ApprovedAction: RecoveryApprovedAction.CleanupCommittedSwapJournal,
+                    ArtifactFileIdentity: j.ArtifactFileIdentity ?? TryGetFileIdentityString(j.JournalPath),
+                    TransactionId: j.TransactionId,
+                    TargetPath: j.Journal.OriginalPath,
+                    TargetFileIdentity: j.TargetFileIdentity));
             }
 
             foreach (var u in scan.UndoJournalsOrEmpty.Where(u => !u.NeedsRollback && !u.NeedsManualReview))
@@ -451,17 +585,24 @@ public sealed class RecoveryService : IRecoveryService
                 if (!string.IsNullOrWhiteSpace(parsed.BackupPath)) activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.BackupPath));
             }
 
+            var needsCommittedCleanupRetry = parsed.State == SwapTransactionState.Committed
+                && (parsed.CommittedCleanupPending
+                    || (parsed.DeleteBackupOnCommit && backupExists)
+                    || (!string.IsNullOrWhiteSpace(parsed.PartialPath) && File.Exists(parsed.PartialPath)));
+
             var recommended = needsManualReview
                 ? "MANUAL REVIEW REQUIRED: Both original and backup VHDX are missing for an uncommitted swap journal; do not delete automatically."
                 : needsRollback
                     ? $"Rollback required ({parsed.State}): reconcile replacement/backup and restore original VHDX."
-                    : parsed.State switch
-                    {
-                        SwapTransactionState.Prepared => "Swap never moved original file; safe to clean up staging file and stale journal.",
-                        SwapTransactionState.RolledBack => "Already rolled back; safe to delete journal and any leftover staging file.",
-                        SwapTransactionState.Committed => "Already committed; stale journal can be deleted.",
-                        _ => "MANUAL REVIEW REQUIRED: Inspect manually."
-                    };
+                    : needsCommittedCleanupRetry
+                        ? "Swap already committed with pending post-commit cleanup; retry idempotent cleanup to remove owned copies and finalize journal (never rolls back)."
+                        : parsed.State switch
+                        {
+                            SwapTransactionState.Prepared => "Swap never moved original file; safe to clean up staging file and stale journal.",
+                            SwapTransactionState.RolledBack => "Already rolled back; safe to delete journal and any leftover staging file.",
+                            SwapTransactionState.Committed => "Already committed; stale journal can be deleted.",
+                            _ => "MANUAL REVIEW REQUIRED: Inspect manually."
+                        };
 
             var targetIdentityStr = FormatFileIdentity(parsed.OriginalFileIdentity)
                 ?? (origExists ? TryGetFileIdentityString(parsed.OriginalPath) : null);
@@ -479,7 +620,8 @@ public sealed class RecoveryService : IRecoveryService
                 NeedsManualReview: needsManualReview,
                 ArtifactFileIdentity: journalArtifactId,
                 TargetFileIdentity: targetIdentityStr,
-                TransactionId: txIdStr));
+                TransactionId: txIdStr,
+                NeedsCommittedCleanupRetry: needsCommittedCleanupRetry));
         }
 
         // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal / *.shrink-compact-undo)
@@ -562,12 +704,26 @@ public sealed class RecoveryService : IRecoveryService
             var isOrphanCompactMiniWal = info.JournalKind == UndoJournalKind.Stage2MiniBatUndo
                 || uPath.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase);
 
-            // SR-22 & SR-02: Corrupted, truncated, unsealed, unbound/identity-mismatched, generation-diverged,
-            // missing-target, or orphaned mini-WAL journals MUST be flagged NeedsManualReview=true and NEVER auto-deleted!
+            // SR-03 recovery consistency gate: If a valid matching Stage 2 checkpoint exists for the same target VHDX,
+            // Stage 1 has ALREADY committed — NEVER offer a superseded Stage 1 .shrink-undo for replay!
+            string supersedingCpPath = string.Empty;
+            ShrinkResumePhase supersedingPhase = default;
+            var supersededByStage2 = !isOrphanCompactMiniWal
+                && targetExists
+                && TryFindSupersedingStage2Checkpoint(
+                    uPath,
+                    resolvedTargetPath!,
+                    info.TargetFileIdentity,
+                    out supersedingCpPath,
+                    out supersedingPhase);
+
+            // SR-22 & SR-02 & SR-03: Corrupted, truncated, unsealed, unbound/identity-mismatched, generation-diverged,
+            // missing-target, superseded-by-Stage-2, or orphaned mini-WAL journals MUST be flagged NeedsManualReview=true
+            // and NEVER auto-replayed or auto-deleted!
             var isCorruptOrIncomplete = !info.IsHeaderValid || !info.IsComplete || info.IntegrityStatus != UndoJournalIntegrityStatus.Valid
                 || (info.RequiresCompletionSeal && !info.IsSealed);
             var needsManualReview = isCorruptOrIncomplete || !targetExists || !hasValidJournalIdentity || !identityMatches
-                || !generationOk || isOrphanCompactMiniWal;
+                || !generationOk || isOrphanCompactMiniWal || supersededByStage2;
             var needsRollback = !needsManualReview && info.ValidEntryCount > 0;
 
             var advice = !info.IsHeaderValid
@@ -582,15 +738,17 @@ public sealed class RecoveryService : IRecoveryService
                                 ? "MANUAL REVIEW REQUIRED: Undo journal does not record a valid OS file identity (legacy or unbound WAL); refusing automatic rollback or deletion (SR-02)."
                                 : !identityMatches
                                     ? "MANUAL REVIEW REQUIRED: Target VHDX file identity does not match journal header (file may have been replaced); refusing automatic rollback or deletion."
-                                    : !generationOk
-                                        ? $"MANUAL REVIEW REQUIRED: Target VHDX generation/length diverged from undo journal ({generationMismatchReason}); refusing automatic rollback."
-                                        : isOrphanCompactMiniWal
-                                            ? "MANUAL REVIEW REQUIRED: Orphaned Stage 2 mini-WAL (.shrink-compact-undo) detected; resume via checkpoint or inspect VHDX manually before cleaning."
-                                            : info.ValidEntryCount == 0
-                                                ? "Valid empty undo journal (aborted before mutating VHDX); safe to delete."
-                                                : targetAttached
-                                                    ? "Incomplete in-place shrink detected; detach target VHDX and roll back undo journal to restore byte-identical original."
-                                                    : "Incomplete in-place shrink detected; roll back undo journal to restore byte-identical original VHDX.";
+                                    : supersededByStage2
+                                        ? $"MANUAL REVIEW REQUIRED: Superseded Stage 1 undo journal — Stage 1 already committed and a valid matching Stage 2 checkpoint ({supersedingPhase}: '{Path.GetFileName(supersedingCpPath)}') exists; refusing replay (SR-03). Resume Stage 2 or manually inspect/clean this expired WAL."
+                                        : !generationOk
+                                            ? $"MANUAL REVIEW REQUIRED: Target VHDX generation/length diverged from undo journal ({generationMismatchReason}); refusing automatic rollback."
+                                            : isOrphanCompactMiniWal
+                                                ? "MANUAL REVIEW REQUIRED: Orphaned Stage 2 mini-WAL (.shrink-compact-undo) detected; resume via checkpoint or inspect VHDX manually before cleaning."
+                                                : info.ValidEntryCount == 0
+                                                    ? "Valid empty undo journal (aborted before mutating VHDX); safe to delete."
+                                                    : targetAttached
+                                                        ? "Incomplete in-place shrink detected; detach target VHDX and roll back undo journal to restore byte-identical original."
+                                                        : "Incomplete in-place shrink detected; roll back undo journal to restore byte-identical original VHDX.";
 
             var undoArtifactId = TryGetFileIdentityString(uPath);
             var undoTargetId = FormatFileIdentity(info.TargetFileIdentity)
@@ -673,13 +831,25 @@ public sealed class RecoveryService : IRecoveryService
             {
                 var fi = new FileInfo(sPath);
                 var isAttached = !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(sPath));
+                var prov = EvaluateStagingProvenanceAndActivity(
+                    sPath,
+                    explicitTargetPath: null,
+                    knownJournals: journals,
+                    extraScanDirs: [scanDir]);
+                var referencedByActive = activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath))
+                    || prov.ReferencedByActiveTransaction
+                    || prov.ContendedByCrossProcessLease;
                 stagingFiles.Add(new OrphanStagingFile(
                     Path: sPath,
                     SizeBytes: (ulong)fi.Length,
                     LastWriteUtc: fi.LastWriteTimeUtc,
                     IsAttached: isAttached,
-                    ReferencedByActiveJournal: activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath)),
-                    ArtifactFileIdentity: TryGetFileIdentityString(sPath)));
+                    ReferencedByActiveJournal: referencedByActive,
+                    ArtifactFileIdentity: TryGetFileIdentityString(sPath),
+                    ProvenanceVerified: prov.ProvenanceVerified,
+                    NeedsManualReview: !prov.ProvenanceVerified || prov.SourceDirectoryHasCorruptedJournal,
+                    SourceVhdxPath: prov.SourceVhdxPath,
+                    DiagnosticReason: prov.DiagnosticReason));
             }
 
             // 3. Discover retained backup files (*.shrink-backup-*.vhdx) for visibility (never auto-deleted)
@@ -716,6 +886,8 @@ public sealed class RecoveryService : IRecoveryService
         var cleanedStaging = new List<string>();
         var cleanedUndos = new List<string>();
         var cleanedCheckpoints = new List<string>();
+        var restoredStagingItems = new List<RecoveryApprovedItem>();
+        var cleanedCommittedSwapJournals = new List<string>();
         var notes = new List<string>();
 
         if (manifest.ApprovedItems is { Count: > 0 })
@@ -758,9 +930,28 @@ public sealed class RecoveryService : IRecoveryService
                     continue;
                 }
 
-                RollbackJournal(full, deleteJournalAfterRollback: deleteSwapJournalAfterRollback);
+                var rolledJournal = RollbackJournal(full, deleteJournalAfterRollback: deleteSwapJournalAfterRollback);
                 rolledJournals.Add(full);
                 notes.Add($"Rolled back approved swap journal '{full}'.");
+
+                // SR-21: Record ONLY the exact replacement copy whose identity was verified by THIS successful rollback!
+                if (!string.IsNullOrWhiteSpace(rolledJournal.NewPath)
+                    && File.Exists(rolledJournal.NewPath)
+                    && rolledJournal.RestoredNewFileIdentity.IsValid)
+                {
+                    var restoredNewFull = Path.GetFullPath(rolledJournal.NewPath);
+                    var restoredIdStr = FormatFileIdentity(rolledJournal.RestoredNewFileIdentity);
+                    if (!string.IsNullOrEmpty(restoredIdStr))
+                    {
+                        restoredStagingItems.Add(new RecoveryApprovedItem(
+                            Path: restoredNewFull,
+                            ApprovedAction: RecoveryApprovedAction.CleanupStagingFile,
+                            ArtifactFileIdentity: restoredIdStr,
+                            TransactionId: discovered.TransactionId,
+                            TargetPath: rolledJournal.OriginalPath,
+                            TargetFileIdentity: discovered.TargetFileIdentity));
+                    }
+                }
             }
 
             foreach (var item in distinctItems.Where(i => i.ApprovedAction == RecoveryApprovedAction.RollbackUndoJournal))
@@ -833,13 +1024,55 @@ public sealed class RecoveryService : IRecoveryService
                 notes.Add($"Restored isolated Stage1IsolatingTarget VHDX back to '{restoredPath}' and removed anchor '{full}'.");
             }
 
-            // Phase 2: Re-scan LIVE active transactions across ALL directories referenced by staging + manifest targets (R2-07)!
+            // SR-19: Idempotent post-commit cleanup retry for retained Committed swap journals (NEVER rolls back!).
+            foreach (var item in distinctItems.Where(i => i.ApprovedAction == RecoveryApprovedAction.CleanupCommittedSwapJournal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var full = Path.GetFullPath(item.Path);
+                if (!File.Exists(full))
+                {
+                    notes.Add($"Skipped committed swap journal '{full}' (already cleaned).");
+                    continue;
+                }
+                if (!VerifyArtifactIdentityMatches(full, item.ArtifactFileIdentity, notes))
+                {
+                    continue;
+                }
+
+                var discovered = Scan(full).Journals.FirstOrDefault();
+                if (discovered is null || discovered.IsCorrupted || discovered.NeedsManualReview
+                    || discovered.Journal.State != SwapTransactionState.Committed)
+                {
+                    notes.Add($"Skipped committed swap journal cleanup '{full}' (not a verified Committed journal: {discovered?.RecommendedAction ?? "invalid"}).");
+                    continue;
+                }
+                if (!VerifyBindingMatches(full, item.TransactionId, discovered.TransactionId, "TransactionId", notes)
+                    || !VerifyPathBindingMatches(full, item.TargetPath, discovered.Journal.OriginalPath, notes)
+                    || !VerifyOptionalBindingMatches(full, item.TargetFileIdentity, discovered.TargetFileIdentity, "TargetFileIdentity", notes))
+                {
+                    continue;
+                }
+
+                var retryResult = RetryCommittedSwapCleanup(full);
+                if (!retryResult.CommittedCleanupPending && !File.Exists(full))
+                {
+                    cleanedCommittedSwapJournals.Add(full);
+                    notes.Add($"Completed idempotent post-commit cleanup and finalized committed swap journal '{full}'.");
+                }
+                else
+                {
+                    notes.Add($"Committed swap journal '{full}' still has pending cleanup and was preserved for retry: {retryResult.CleanupWarning}");
+                }
+            }
+
+            // Phase 2: Re-scan LIVE active transactions across ALL directories referenced by staging, provenance records,
+            //          and manifest targets + cross-process lease verification (R2-07)!
             var approvedStagingItems = distinctItems
                 .Where(i => i.ApprovedAction == RecoveryApprovedAction.CleanupStagingFile)
                 .ToList();
             if (approvedStagingItems.Count > 0)
             {
-                var stagingDirs = distinctItems
+                var baseDirs = distinctItems
                     .SelectMany(i => new[] { i.Path, i.TargetPath })
                     .Where(p => !string.IsNullOrWhiteSpace(p))
                     .Select(p => Path.GetDirectoryName(Path.GetFullPath(p!)))
@@ -847,9 +1080,10 @@ public sealed class RecoveryService : IRecoveryService
                     .Select(d => d!)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                var activeProtection = CollectLiveActiveProtection(stagingDirs);
 
-                var verifiedStagingPaths = new List<string>();
+                var verifiedStagingWithProvenance = new List<(string Path, string? SourceVhdxPath)>();
+                var allProtectionDirs = new HashSet<string>(baseDirs, StringComparer.OrdinalIgnoreCase);
+
                 foreach (var item in approvedStagingItems)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -863,22 +1097,64 @@ public sealed class RecoveryService : IRecoveryService
                         continue;
                     }
 
+                    var prov = EvaluateStagingProvenanceAndActivity(
+                        full,
+                        explicitTargetPath: item.TargetPath,
+                        knownJournals: null,
+                        extraScanDirs: baseDirs);
+                    if (!string.IsNullOrWhiteSpace(prov.SourceDirectory))
+                    {
+                        allProtectionDirs.Add(prov.SourceDirectory);
+                    }
+                    if (!prov.ProvenanceVerified)
+                    {
+                        notes.Add($"PROVENANCE_UNVERIFIED / MANUAL REVIEW REQUIRED: Refusing to delete external staging file '{full}': {prov.DiagnosticReason}");
+                        continue;
+                    }
+                    if (prov.SourceDirectoryHasCorruptedJournal)
+                    {
+                        notes.Add($"Protected staging file '{full}': source or staging directory contains an unreadable/corrupted swap journal requiring manual review.");
+                        continue;
+                    }
+                    if (prov.ReferencedByActiveTransaction)
+                    {
+                        notes.Add($"Protected staging file '{full}': referenced by an active incomplete transaction ({prov.DiagnosticReason}).");
+                        continue;
+                    }
+                    if (prov.ContendedByCrossProcessLease)
+                    {
+                        notes.Add($"Protected staging file '{full}': staging file or its source VHDX is currently held by an active cross-process lease.");
+                        continue;
+                    }
+
+                    verifiedStagingWithProvenance.Add((full, prov.SourceVhdxPath));
+                }
+
+                var activeProtection = CollectLiveActiveProtection(allProtectionDirs);
+                var safeStaging = new List<string>();
+                var verifiedTargets = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (full, sourceVhdx) in verifiedStagingWithProvenance)
+                {
                     var parentDir = Path.GetDirectoryName(full);
-                    if (!string.IsNullOrEmpty(parentDir) && activeProtection.DirectoriesWithCorruptedSwapJournals.Contains(parentDir))
+                    var sourceDir = !string.IsNullOrWhiteSpace(sourceVhdx) ? Path.GetDirectoryName(Path.GetFullPath(sourceVhdx)) : null;
+                    if ((!string.IsNullOrEmpty(parentDir) && activeProtection.DirectoriesWithCorruptedSwapJournals.Contains(parentDir))
+                        || (!string.IsNullOrEmpty(sourceDir) && activeProtection.DirectoriesWithCorruptedSwapJournals.Contains(sourceDir)))
                     {
                         notes.Add($"Protected staging file '{full}': directory contains an unreadable/corrupted swap journal requiring manual review.");
                         continue;
                     }
 
-                    verifiedStagingPaths.Add(full);
+                    safeStaging.Add(full);
+                    verifiedTargets[full] = sourceVhdx;
                 }
 
-                if (verifiedStagingPaths.Count > 0)
+                if (safeStaging.Count > 0)
                 {
-                    var res = CleanupOrphanStagingFiles(
-                        verifiedStagingPaths,
+                    var res = CleanupOrphanStagingFilesInternal(
+                        safeStaging,
                         activeProtection.ProtectedPaths,
-                        activeProtection.ProtectedFileIdentities);
+                        activeProtection.ProtectedFileIdentities,
+                        verifiedTargets);
                     cleanedStaging.AddRange(res.CleanedStagingFiles);
                     notes.AddRange(res.Notes);
                 }
@@ -961,7 +1237,9 @@ public sealed class RecoveryService : IRecoveryService
                 notes,
                 rolledUndos,
                 cleanedUndos,
-                cleanedCheckpoints);
+                cleanedCheckpoints,
+                restoredStagingItems,
+                cleanedCommittedSwapJournals);
         }
 
         // Legacy path-only manifest fallback (internal direct C# callers): still strictly re-scans live active transactions (R2-07)!
@@ -1117,7 +1395,284 @@ public sealed class RecoveryService : IRecoveryService
             notes,
             rolledUndos,
             cleanedUndos,
-            cleanedCheckpoints);
+            cleanedCheckpoints,
+            restoredStagingItems,
+            cleanedCommittedSwapJournals);
+    }
+
+    private sealed record StagingProvenanceEvaluation(
+        bool ProvenanceVerified,
+        string? SourceVhdxPath,
+        string? SourceDirectory,
+        bool ReferencedByActiveTransaction,
+        bool SourceDirectoryHasCorruptedJournal,
+        bool ContendedByCrossProcessLease,
+        string? DiagnosticReason);
+
+    private static string? TryExtractStagingBaseName(string fileName)
+    {
+        var markerIdx = fileName.IndexOf(".shrink-staging-", StringComparison.OrdinalIgnoreCase);
+        if (markerIdx <= 0)
+        {
+            return null;
+        }
+        return fileName[..markerIdx];
+    }
+
+    /// <summary>
+    /// R2-07: Verifies source provenance for an orphan staging file, scans BOTH the staging directory AND
+    /// the verified source directory for live/corrupted swap journals, resume checkpoints, and undo journals,
+    /// and checks cross-process object leases on both the staging file and its source VHDX.
+    /// Fails closed (ProvenanceVerified = false) if no credible source can be established.
+    /// </summary>
+    private static StagingProvenanceEvaluation EvaluateStagingProvenanceAndActivity(
+        string stagingPath,
+        string? explicitTargetPath,
+        IReadOnlyList<DiscoveredJournal>? knownJournals,
+        IEnumerable<string>? extraScanDirs)
+    {
+        var fullStaging = Path.GetFullPath(stagingPath);
+        var stagingDir = Path.GetDirectoryName(fullStaging);
+        var fileName = Path.GetFileName(fullStaging);
+        var liveStagingId = TryGetFileIdentityString(fullStaging);
+
+        string? resolvedSourceVhdx = null;
+        string? resolvedSourceDir = null;
+        var provenanceVerified = false;
+        string? provenanceFailReason = null;
+
+        // 1. Check verified provenance sidecar (.shrink-provenance.json) first (explicit external-directory provenance)
+        if (TryReadVerifiedStagingProvenance(fullStaging, out var sidecar, out var sidecarErr) && sidecar is not null)
+        {
+            resolvedSourceVhdx = Path.GetFullPath(sidecar.SourceVhdxPath);
+            resolvedSourceDir = Path.GetDirectoryName(resolvedSourceVhdx);
+            provenanceVerified = !string.IsNullOrWhiteSpace(resolvedSourceDir) && Directory.Exists(resolvedSourceDir);
+        }
+        else if (File.Exists(GetStagingProvenanceSidecarPath(fullStaging)))
+        {
+            provenanceFailReason = $"invalid provenance sidecar ({sidecarErr})";
+        }
+
+        // 2. Check explicit verified target path from approved manifest / rollback item
+        if (!provenanceVerified && !string.IsNullOrWhiteSpace(explicitTargetPath))
+        {
+            var fullTarget = Path.GetFullPath(explicitTargetPath);
+            var targetDir = Directory.Exists(fullTarget) ? fullTarget : Path.GetDirectoryName(fullTarget);
+            if (!string.IsNullOrWhiteSpace(targetDir) && Directory.Exists(targetDir))
+            {
+                resolvedSourceVhdx = Directory.Exists(fullTarget) ? null : fullTarget;
+                resolvedSourceDir = targetDir;
+                provenanceVerified = true;
+            }
+        }
+
+        // 3. Check co-located source VHDX (<baseName>.vhdx) in the SAME directory as the staging file
+        if (!provenanceVerified && !string.IsNullOrWhiteSpace(stagingDir))
+        {
+            var baseName = TryExtractStagingBaseName(fileName);
+            if (!string.IsNullOrWhiteSpace(baseName))
+            {
+                var coLocatedVhdx = Path.Combine(stagingDir, baseName + ".vhdx");
+                if (File.Exists(coLocatedVhdx))
+                {
+                    resolvedSourceVhdx = coLocatedVhdx;
+                    resolvedSourceDir = stagingDir;
+                    provenanceVerified = true;
+                }
+            }
+        }
+
+        // 4. Check known or co-located swap journals referencing this staging file (by path or FileIdentity)
+        var dirsToInspect = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(stagingDir)) dirsToInspect.Add(stagingDir);
+        if (!string.IsNullOrWhiteSpace(resolvedSourceDir)) dirsToInspect.Add(resolvedSourceDir);
+        if (extraScanDirs is not null)
+        {
+            foreach (var d in extraScanDirs)
+            {
+                if (!string.IsNullOrWhiteSpace(d) && Directory.Exists(d)) dirsToInspect.Add(Path.GetFullPath(d));
+            }
+        }
+
+        if (!provenanceVerified && knownJournals is not null)
+        {
+            foreach (var dj in knownJournals)
+            {
+                if (dj.IsCorrupted) continue;
+                var matchesPath = !string.IsNullOrWhiteSpace(dj.Journal.NewPath)
+                    && string.Equals(Path.GetFullPath(dj.Journal.NewPath), fullStaging, StringComparison.OrdinalIgnoreCase);
+                var matchesId = !string.IsNullOrEmpty(liveStagingId)
+                    && (string.Equals(FormatFileIdentity(dj.Journal.NewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(FormatFileIdentity(dj.Journal.SwappedNewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(FormatFileIdentity(dj.Journal.RestoredNewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase));
+                if (matchesPath || matchesId)
+                {
+                    resolvedSourceVhdx = Path.GetFullPath(dj.Journal.OriginalPath);
+                    resolvedSourceDir = Path.GetDirectoryName(resolvedSourceVhdx);
+                    if (!string.IsNullOrWhiteSpace(resolvedSourceDir)) dirsToInspect.Add(resolvedSourceDir);
+                    provenanceVerified = !string.IsNullOrWhiteSpace(resolvedSourceDir) && Directory.Exists(resolvedSourceDir);
+                    break;
+                }
+            }
+        }
+
+        if (!provenanceVerified)
+        {
+            foreach (var dir in dirsToInspect.ToList())
+            {
+                foreach (var jPath in Directory.EnumerateFiles(dir, "*.shrink-journal.json", SearchOption.TopDirectoryOnly))
+                {
+                    if (!TransactionalSwapManager.TryReadAndVerifyJournal(jPath, out var parsed, out _) || parsed is null)
+                    {
+                        continue;
+                    }
+                    var matchesPath = !string.IsNullOrWhiteSpace(parsed.NewPath)
+                        && string.Equals(Path.GetFullPath(parsed.NewPath), fullStaging, StringComparison.OrdinalIgnoreCase);
+                    var matchesId = !string.IsNullOrEmpty(liveStagingId)
+                        && (string.Equals(FormatFileIdentity(parsed.NewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(FormatFileIdentity(parsed.SwappedNewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(FormatFileIdentity(parsed.RestoredNewFileIdentity), liveStagingId, StringComparison.OrdinalIgnoreCase));
+                    if (matchesPath || matchesId)
+                    {
+                        resolvedSourceVhdx = Path.GetFullPath(parsed.OriginalPath);
+                        resolvedSourceDir = Path.GetDirectoryName(resolvedSourceVhdx);
+                        if (!string.IsNullOrWhiteSpace(resolvedSourceDir)) dirsToInspect.Add(resolvedSourceDir);
+                        provenanceVerified = !string.IsNullOrWhiteSpace(resolvedSourceDir) && Directory.Exists(resolvedSourceDir);
+                        break;
+                    }
+                }
+                if (provenanceVerified) break;
+            }
+        }
+
+        // Scan ALL relevant directories (stagingDir + verified sourceDir + extraScanDirs) for live/corrupted references
+        var protection = CollectLiveActiveProtection(dirsToInspect);
+        var hasCorrupt = dirsToInspect.Any(d => protection.DirectoriesWithCorruptedSwapJournals.Contains(d));
+        var referencedByActive = protection.ProtectedPaths.Contains(fullStaging)
+            || (!string.IsNullOrEmpty(liveStagingId) && protection.ProtectedFileIdentities.Contains(liveStagingId));
+
+        // Cross-process object lease check on staging file AND verified source VHDX (R2-07 & SR-24)
+        var leaseKeysToCheck = new List<string>();
+        if (!string.IsNullOrEmpty(liveStagingId))
+        {
+            leaseKeysToCheck.Add(liveStagingId);
+        }
+        if (!string.IsNullOrWhiteSpace(resolvedSourceVhdx) && File.Exists(resolvedSourceVhdx))
+        {
+            var srcId = TryGetFileIdentityString(resolvedSourceVhdx);
+            if (!string.IsNullOrEmpty(srcId))
+            {
+                leaseKeysToCheck.Add(srcId);
+            }
+        }
+        var contendedByLease = leaseKeysToCheck.Count > 0
+            && CrossProcessTargetLease.IsAnyKeyCurrentlyContended(leaseKeysToCheck);
+
+        string? diag = null;
+        if (!provenanceVerified)
+        {
+            diag = $"External-directory staging file has no co-located source VHDX, verified provenance sidecar, or verified swap journal source ({provenanceFailReason ?? "unprovenanced"}); cannot prove no active transaction in another directory references it (R2-07).";
+        }
+        else if (hasCorrupt)
+        {
+            diag = "Staging or source directory contains a corrupted swap journal requiring manual review.";
+        }
+        else if (referencedByActive)
+        {
+            diag = "Staging file is referenced by an active incomplete swap/resume/undo transaction.";
+        }
+        else if (contendedByLease)
+        {
+            diag = "Staging file or its source VHDX is currently locked by an active cross-process lease.";
+        }
+
+        return new StagingProvenanceEvaluation(
+            ProvenanceVerified: provenanceVerified,
+            SourceVhdxPath: resolvedSourceVhdx,
+            SourceDirectory: resolvedSourceDir,
+            ReferencedByActiveTransaction: referencedByActive,
+            SourceDirectoryHasCorruptedJournal: hasCorrupt,
+            ContendedByCrossProcessLease: contendedByLease,
+            DiagnosticReason: diag);
+    }
+
+    /// <summary>
+    /// SR-03 recovery consistency gate: checks whether a valid Stage 2 checkpoint (Stage2RotatingHeader /
+    /// Stage2CompactingHost / Stage2TruncatingTail) matching the live VHDX's file identity and header fingerprint
+    /// already exists, superseding any legacy Stage 1 .shrink-undo journal for that target.
+    /// </summary>
+    private bool TryFindSupersedingStage2Checkpoint(
+        string undoJournalPath,
+        string targetVhdxPath,
+        FileIdentityInfo undoTargetIdentity,
+        out string supersedingCheckpointPath,
+        out ShrinkResumePhase supersedingPhase)
+    {
+        supersedingCheckpointPath = string.Empty;
+        supersedingPhase = default;
+
+        if (string.IsNullOrWhiteSpace(targetVhdxPath) || !File.Exists(targetVhdxPath))
+        {
+            return false;
+        }
+
+        var fullTarget = Path.GetFullPath(targetVhdxPath);
+        var liveTargetId = FileIdentityHelper.TryGetFromPath(fullTarget);
+
+        var candidateDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var undoDir = Path.GetDirectoryName(Path.GetFullPath(undoJournalPath));
+        if (!string.IsNullOrEmpty(undoDir) && Directory.Exists(undoDir)) candidateDirs.Add(undoDir);
+        var targetDir = Path.GetDirectoryName(fullTarget);
+        if (!string.IsNullOrEmpty(targetDir) && Directory.Exists(targetDir)) candidateDirs.Add(targetDir);
+
+        foreach (var dir in candidateDirs)
+        {
+            foreach (var cpPath in Directory.EnumerateFiles(dir, $"*{ShrinkResumeCheckpoint.DefaultFileExtension}", SearchOption.TopDirectoryOnly))
+            {
+                if (!ShrinkResumeCheckpoint.TryLoad(cpPath, out var cp, out _) || cp is null)
+                {
+                    continue;
+                }
+
+                if (!IsStage2Phase(cp.Phase))
+                {
+                    continue;
+                }
+
+                var cpEffective = cp.EffectiveVhdxPath;
+                var pathMatch = string.Equals(Path.GetFullPath(cp.VhdxPath), fullTarget, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(cpEffective) && string.Equals(Path.GetFullPath(cpEffective), fullTarget, StringComparison.OrdinalIgnoreCase));
+                var idMatch = liveTargetId.IsValid
+                    && ((cp.TargetFileIdentity.IsValid && cp.TargetFileIdentity.Matches(liveTargetId))
+                        || (!cp.TargetFileIdentity.IsValid && pathMatch));
+                if (!pathMatch && !idMatch)
+                {
+                    continue;
+                }
+
+                if (undoTargetIdentity.IsValid && liveTargetId.IsValid && !undoTargetIdentity.Matches(liveTargetId))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using var ro = VhdxRawDisk.OpenReadOnly(fullTarget);
+                    if (cp.IsFingerprintMatch(ro, out _))
+                    {
+                        supersedingCheckpointPath = Path.GetFullPath(cpPath);
+                        supersedingPhase = cp.Phase;
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // If VHDX cannot be inspected read-only, do not assume Stage 2 supersedes.
+                }
+            }
+        }
+
+        return false;
     }
 
     private sealed record LiveActiveProtectionSet(
@@ -1700,6 +2255,13 @@ public sealed class RecoveryService : IRecoveryService
         return rolledBack;
     }
 
+    public SwapJournal RetryCommittedSwapCleanup(string journalPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
+        PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
+        return _swapManager.CompleteCommittedCleanup(journalPath);
+    }
+
     public int RollbackUndoJournal(string undoJournalPath, bool deleteJournalAfterRollback = true) =>
         RollbackUndoJournal(undoJournalPath, deleteJournalAfterRollback, allowDifferentFileIdentityOverride: false);
 
@@ -1744,6 +2306,15 @@ public sealed class RecoveryService : IRecoveryService
                 : File.Exists(originalVhdxPath)
                     ? originalVhdxPath
                     : throw new FileNotFoundException($"Target VHDX recorded in undo journal not found: '{anchorTargetPath}'.", anchorTargetPath);
+
+        // SR-03 recovery consistency gate: Refuse to replay a superseded Stage 1 .shrink-undo when a valid
+        // matching Stage 2 checkpoint (Stage2RotatingHeader / Stage2CompactingHost / Stage2TruncatingTail) exists!
+        if (info.JournalKind == UndoJournalKind.Stage1Undo
+            && TryFindSupersedingStage2Checkpoint(fullPath, effectiveTarget, info.TargetFileIdentity, out var supersedingCpPath, out var supersedingPhase))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to roll back superseded Stage 1 undo journal '{fullPath}': Stage 1 has already committed and a valid matching Stage 2 checkpoint ({supersedingPhase}: '{supersedingCpPath}') exists for '{effectiveTarget}' (SR-03). Resume Stage 2 or manually inspect/clean the expired WAL.");
+        }
 
         // SR-02: Fail-closed verification of live TargetFileIdentity AND VHDX header generation strictly BEFORE detaching!
         // Never blindly detach a foreign replacement disk or generation-diverged disk sitting at the same path.
@@ -1883,11 +2454,39 @@ public sealed class RecoveryService : IRecoveryService
                 throw new IOException(
                     $"Cannot restore isolated VHDX '{effectivePath}' back to '{originalPath}': a different file already exists at the original path.");
             }
-            File.Move(effectivePath, originalPath, overwrite: false);
-            var dir = Path.GetDirectoryName(originalPath);
-            if (!string.IsNullOrEmpty(dir))
+
+            var effectiveDir = Path.GetDirectoryName(effectivePath);
+            var originalDir = Path.GetDirectoryName(originalPath);
+            if (!string.IsNullOrEmpty(effectiveDir)
+                && string.Equals(effectiveDir, originalDir, StringComparison.OrdinalIgnoreCase))
             {
-                FileIdentityHelper.TryFlushDirectoryMetadata(dir);
+                // R2-02: Perform atomic in-handle rename on the verified exclusive FileIdentity handle!
+                using (var exclusiveStream = FileIdentityHelper.OpenExclusiveStreamWithRenameRight(effectivePath))
+                {
+                    var handleId = FileIdentityHelper.GetRequiredFromHandle(exclusiveStream.SafeFileHandle, effectivePath);
+                    if (!cp.TargetFileIdentity.Matches(handleId))
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing RestoreIsolatedCheckpoint on '{fullCpPath}': exclusive handle identity ({handleId}) drifted from anchor identity ({cp.TargetFileIdentity}).");
+                    }
+                    if ((ulong)exclusiveStream.Length != cp.ExpectedHostFileLength)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing RestoreIsolatedCheckpoint on '{fullCpPath}': exclusive handle length ({exclusiveStream.Length}) drifted from expected anchor length ({cp.ExpectedHostFileLength}).");
+                    }
+
+                    FileIdentityHelper.RenameOpenHandleSameDirectory(exclusiveStream.SafeFileHandle, originalPath);
+                }
+
+                FileIdentityHelper.TryFlushDirectoryMetadata(originalDir!);
+            }
+            else
+            {
+                File.Move(effectivePath, originalPath, overwrite: false);
+                if (!string.IsNullOrEmpty(originalDir))
+                {
+                    FileIdentityHelper.TryFlushDirectoryMetadata(originalDir);
+                }
             }
         }
 
@@ -2070,7 +2669,14 @@ public sealed class RecoveryService : IRecoveryService
     public RecoveryActionResult CleanupOrphanStagingFiles(
         IReadOnlyList<string> stagingFilePaths,
         IReadOnlySet<string>? protectedPaths,
-        IReadOnlySet<string>? protectedFileIdentities)
+        IReadOnlySet<string>? protectedFileIdentities) =>
+        CleanupOrphanStagingFilesInternal(stagingFilePaths, protectedPaths, protectedFileIdentities, verifiedTargetsByStagingPath: null);
+
+    private RecoveryActionResult CleanupOrphanStagingFilesInternal(
+        IReadOnlyList<string> stagingFilePaths,
+        IReadOnlySet<string>? protectedPaths,
+        IReadOnlySet<string>? protectedFileIdentities,
+        IReadOnlyDictionary<string, string?>? verifiedTargetsByStagingPath)
     {
         PrivilegeManager.ThrowIfUnrestoredTemporaryPrivilege();
         var cleaned = new List<string>();
@@ -2109,6 +2715,35 @@ public sealed class RecoveryService : IRecoveryService
                 }
             }
 
+            // R2-07: ALWAYS verify provenance + source-directory live references + cross-process lease before deleting!
+            string? explicitTarget = null;
+            verifiedTargetsByStagingPath?.TryGetValue(full, out explicitTarget);
+            var prov = EvaluateStagingProvenanceAndActivity(
+                full,
+                explicitTargetPath: explicitTarget,
+                knownJournals: null,
+                extraScanDirs: null);
+            if (!prov.ProvenanceVerified)
+            {
+                notes.Add($"PROVENANCE_UNVERIFIED / MANUAL REVIEW REQUIRED: Refusing to delete staging file '{full}': {prov.DiagnosticReason}");
+                continue;
+            }
+            if (prov.SourceDirectoryHasCorruptedJournal)
+            {
+                notes.Add($"Skipped '{full}': staging or source directory contains a corrupted swap journal requiring manual review.");
+                continue;
+            }
+            if (prov.ReferencedByActiveTransaction)
+            {
+                notes.Add($"Skipped '{full}': referenced by an active incomplete transaction in '{prov.SourceDirectory ?? Path.GetDirectoryName(full)}'.");
+                continue;
+            }
+            if (prov.ContendedByCrossProcessLease)
+            {
+                notes.Add($"Skipped '{full}': staging file or its source VHDX is currently held by an active cross-process lease.");
+                continue;
+            }
+
             if (!string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(full)))
             {
                 _vhdx.Detach(full);
@@ -2117,6 +2752,11 @@ public sealed class RecoveryService : IRecoveryService
             }
 
             File.Delete(full);
+            var provSidecar = GetStagingProvenanceSidecarPath(full);
+            if (File.Exists(provSidecar))
+            {
+                try { File.Delete(provSidecar); } catch { /* best effort */ }
+            }
             cleaned.Add(full);
         }
 

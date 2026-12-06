@@ -1768,4 +1768,119 @@ describe('ShrinkDevDrive Web UI', () => {
       },
     ]);
   });
+
+  it('Web isolation anchor seam: dispatches restoreIsolationAnchor with restoreIsolatedCheckpoint in both RecoveryView and WorkspaceView when Stage1IsolatingTarget has no WAL', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    const anchorScan: RecoveryScanResult = {
+      scannedPath: 'D:\\Dev',
+      journals: [],
+      orphanStagingFiles: [],
+      backupFiles: [],
+      undoJournals: [],
+      resumeCheckpoints: [
+        {
+          checkpointPath: 'D:\\Dev\\DevDrive.vhdx.shrink-resume.json',
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          isolatedWorkingVhdxPath: 'D:\\Dev\\DevDrive.shrink-inprogress-tx1.vhdx',
+          phase: 'stage1IsolatingTarget',
+          targetVirtualDiskSizeBytes: 60 * GIB,
+          originalVirtualDiskSizeBytes: 120 * GIB,
+          originalHostFileSizeBytes: 60 * GIB,
+          completedSteps: 0,
+          totalSteps: 0,
+          completedContainers: 0,
+          totalContainers: 0,
+          stage2CompletedBlocks: 0,
+          stage2TotalBlocks: 0,
+          undoJournalPath: null,
+          targetExists: true,
+          targetIsAttached: false,
+          fingerprintMatches: true,
+          undoJournalIntact: false,
+          canResume: true,
+          canRollback: true,
+          wasAlreadyAttached: false,
+          originalMountPaths: [],
+          createdUtc: new Date().toISOString(),
+          updatedUtc: new Date().toISOString(),
+          diagnosticMessage: 'Interrupted during Stage 1 target isolation (0 mutations).',
+          recommendedAction: 'Restore original filename cleanly.',
+          needsManualReview: false,
+          artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000777',
+          targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000888',
+          transactionId: '12345678-1234-1234-1234-1234567890ab',
+        },
+      ],
+      recoveryConfirmationSnapshot: {
+        snapshotId: 'snap-anchor-1',
+        action: 'recoverApply',
+        targetPath: 'D:\\Dev',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000001',
+        parametersFingerprint: 'fp-anchor',
+        forceDismount: false,
+        createdUtc: new Date().toISOString(),
+        planGeneration: 1,
+      },
+    };
+
+    let anchorRestored = false;
+    bridge.on('recoverScan', async (): Promise<RecoveryScanResult> =>
+      anchorRestored
+        ? { scannedPath: 'D:\\Dev', journals: [], orphanStagingFiles: [], backupFiles: [], undoJournals: [], resumeCheckpoints: [] }
+        : anchorScan,
+    );
+    bridge.on('restoreIsolationAnchor', async (): Promise<RecoveryActionResult> => {
+      anchorRestored = true;
+      return {
+        rolledBackJournals: [],
+        cleanedStagingFiles: [],
+        cleanedResumeCheckpoints: ['D:\\Dev\\DevDrive.vhdx.shrink-resume.json'],
+        notes: ['Restored isolated VHDX back to original filename.'],
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('DevWork (DevDrive.vhdx)');
+
+    // 1. Test WorkspaceView pending checkpoint banner for zero-WAL Stage1IsolatingTarget anchor
+    await user.click(screen.getByRole('button', { name: /检查与收缩规划/ }));
+    const wsRestoreBtn = await screen.findByRole('button', { name: /恢复隔离锚点原名/ });
+    await user.click(wsRestoreBtn);
+    await user.click(screen.getByRole('button', { name: /确认恢复原始文件名/ }));
+
+    await waitFor(() => expect(bridge.calls.some((c) => c.action === 'restoreIsolationAnchor')).toBe(true));
+    const wsAnchorCall = bridge.calls.find((c) => c.action === 'restoreIsolationAnchor');
+    const wsPayload = wsAnchorCall?.payload as {
+      confirmationSnapshotId?: string;
+      approvedManifest?: { approvedItems?: Array<{ path: string; approvedAction: string; artifactFileIdentity?: string }> };
+    };
+    expect(wsPayload.confirmationSnapshotId).toBe('snap-anchor-1');
+    expect(wsPayload.approvedManifest?.approvedItems).toEqual([
+      {
+        path: 'D:\\Dev\\DevDrive.vhdx.shrink-resume.json',
+        approvedAction: 'restoreIsolatedCheckpoint',
+        artifactFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000777',
+        transactionId: '12345678-1234-1234-1234-1234567890ab',
+        targetPath: 'D:\\Dev\\DevDrive.vhdx',
+        targetFileIdentity: 'FID:0000000000000001:0000000000000000:0000000000000888',
+      },
+    ]);
+    // MUST NEVER fabricate rollbackUndoJournal from empty undoJournalPath!
+    expect(bridge.calls.some((c) => c.action === 'recoverApply')).toBe(false);
+
+    // 2. Test RecoveryView for zero-WAL Stage1IsolatingTarget anchor
+    anchorRestored = false;
+    await user.click(screen.getByRole('button', { name: /崩溃恢复与清理/ }));
+    await user.type(screen.getByLabelText('恢复扫描路径'), 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+
+    const recRestoreBtn = await screen.findByRole('button', { name: /恢复隔离锚点原名/ });
+    await user.click(recRestoreBtn);
+    await user.click(screen.getByRole('button', { name: /确认恢复原始文件名/ }));
+
+    await waitFor(() => expect(bridge.calls.filter((c) => c.action === 'restoreIsolationAnchor').length).toBe(2));
+    expect(bridge.calls.some((c) => c.action === 'recoverApply')).toBe(false);
+  });
 });

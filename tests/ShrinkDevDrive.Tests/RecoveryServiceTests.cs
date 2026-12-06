@@ -36,6 +36,7 @@ public sealed class RecoveryServiceTests : IDisposable
         // Simulate crash mid-postSwapValidator: swapped file sits at origPath (and is attached!), backup sits at backupPath
         File.WriteAllText(origPath, "SWAPPED-INCOMPLETE-VHDX");
         File.WriteAllText(backupPath, "ORIGINAL-GOOD-VHDX");
+        File.WriteAllText(Path.Combine(_tempDir, "other.vhdx"), "CO-LOCATED-SOURCE-VHDX");
         File.WriteAllText(orphanPath, "ORPHAN-STAGING");
 
         var journal = new SwapJournal(origPath, stagingPath, backupPath, SwapTransactionState.Swapped, DateTimeOffset.UtcNow);

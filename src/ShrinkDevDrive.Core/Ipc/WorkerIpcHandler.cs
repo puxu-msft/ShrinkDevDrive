@@ -17,28 +17,168 @@ namespace ShrinkDevDrive.Core.Ipc;
 /// </summary>
 public sealed class WorkerIpcHandler
 {
+    internal sealed record CommandSecurityClassification(
+        bool HasSideEffects,
+        bool RequiresPrivilegeHardeningGate,
+        bool AllowTemporarySeDebugForReadOnlyScan,
+        bool RequiresTargetLease);
+
     private readonly IShrinkOrchestrator _orchestrator;
     private readonly IVolumeService _volumeService;
     private readonly IRecoveryService _recoveryService;
     private readonly IVhdxDiscoveryService _discoveryService;
+    private readonly Func<PrivilegeHardeningReport> _hardenPrivileges;
+    private readonly Func<IDisposable?> _acquireTempSeDebugScope;
 
     public WorkerIpcHandler(
         IShrinkOrchestrator? orchestrator = null,
         IVolumeService? volumeService = null,
         IRecoveryService? recoveryService = null,
         IVhdxDiscoveryService? discoveryService = null)
+        : this(orchestrator, volumeService, recoveryService, discoveryService, hardenPrivileges: null, acquireTempSeDebugScope: null)
+    {
+    }
+
+    internal WorkerIpcHandler(
+        IShrinkOrchestrator? orchestrator,
+        IVolumeService? volumeService,
+        IRecoveryService? recoveryService,
+        IVhdxDiscoveryService? discoveryService,
+        Func<PrivilegeHardeningReport>? hardenPrivileges,
+        Func<IDisposable?>? acquireTempSeDebugScope)
     {
         _orchestrator = orchestrator ?? new ShrinkOrchestrator();
         _volumeService = volumeService ?? new VolumeService();
         _recoveryService = recoveryService ?? new RecoveryService();
         _discoveryService = discoveryService ?? new VhdxDiscoveryService(volume: _volumeService);
+        _hardenPrivileges = hardenPrivileges ?? (() => PrivilegeManager.HardenProcessPrivileges());
+        _acquireTempSeDebugScope = acquireTempSeDebugScope ?? (() =>
+            PrivilegeManager.IsAdministrator()
+                ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
+                : null);
+    }
+
+    /// <summary>
+    /// SR-27: Classifies side-effects, strict privilege-hardening gating, temporary SeDebugPrivilege eligibility,
+    /// and cross-process target leasing strictly from the request's EFFECTIVE PARAMETERS rather than command name alone.
+    /// Any active volume lock probe (<c>ProbeActiveVolumeLock=true</c>), read-only attach (<c>AttachReadOnly=true</c>),
+    /// or write/mount/detach action is treated as side-effecting and MUST pass strict privilege hardening without SeDebugPrivilege!
+    /// </summary>
+    internal static CommandSecurityClassification ClassifyCommandSecurity(IpcRequestFrame request)
+    {
+        switch (request.Command)
+        {
+            case IpcCommand.Detach:
+            case IpcCommand.TerminateProcess:
+            case IpcCommand.Compact:
+            case IpcCommand.Shrink:
+            case IpcCommand.Resume:
+            case IpcCommand.RecoverApply:
+                return new CommandSecurityClassification(
+                    HasSideEffects: true,
+                    RequiresPrivilegeHardeningGate: true,
+                    AllowTemporarySeDebugForReadOnlyScan: false,
+                    RequiresTargetLease: true);
+
+            case IpcCommand.Inspect:
+            {
+                var attachRo = true; // fail-closed if payload cannot be parsed
+                if (request.Payload is not null)
+                {
+                    try
+                    {
+                        attachRo = IpcFrameCodec.DeserializePayload<IpcInspectPayload>(request.Payload).AttachReadOnly;
+                    }
+                    catch
+                    {
+                        attachRo = true;
+                    }
+                }
+                return new CommandSecurityClassification(
+                    HasSideEffects: attachRo,
+                    RequiresPrivilegeHardeningGate: attachRo,
+                    AllowTemporarySeDebugForReadOnlyScan: false,
+                    RequiresTargetLease: false);
+            }
+
+            case IpcCommand.InspectLocks:
+            {
+                var probeLock = true; // fail-closed if payload cannot be parsed
+                if (request.Payload is not null)
+                {
+                    try
+                    {
+                        probeLock = IpcFrameCodec.DeserializePayload<IpcInspectLocksPayload>(request.Payload).ProbeActiveVolumeLock;
+                    }
+                    catch
+                    {
+                        probeLock = true;
+                    }
+                }
+                return new CommandSecurityClassification(
+                    HasSideEffects: probeLock,
+                    RequiresPrivilegeHardeningGate: probeLock,
+                    AllowTemporarySeDebugForReadOnlyScan: !probeLock,
+                    RequiresTargetLease: false);
+            }
+
+            case IpcCommand.PlanCompact:
+            {
+                var probeLock = true; // fail-closed
+                if (request.Payload is not null)
+                {
+                    try
+                    {
+                        probeLock = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload).ProbeActiveVolumeLock;
+                    }
+                    catch
+                    {
+                        probeLock = true;
+                    }
+                }
+                return new CommandSecurityClassification(
+                    HasSideEffects: probeLock,
+                    RequiresPrivilegeHardeningGate: probeLock,
+                    AllowTemporarySeDebugForReadOnlyScan: !probeLock,
+                    RequiresTargetLease: false);
+            }
+
+            case IpcCommand.PlanShrink:
+            {
+                var probeLock = true; // fail-closed
+                if (request.Payload is not null)
+                {
+                    try
+                    {
+                        probeLock = IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload).ProbeActiveVolumeLock;
+                    }
+                    catch
+                    {
+                        probeLock = true;
+                    }
+                }
+                return new CommandSecurityClassification(
+                    HasSideEffects: probeLock,
+                    RequiresPrivilegeHardeningGate: probeLock,
+                    AllowTemporarySeDebugForReadOnlyScan: !probeLock,
+                    RequiresTargetLease: false);
+            }
+
+            default:
+                return new CommandSecurityClassification(
+                    HasSideEffects: false,
+                    RequiresPrivilegeHardeningGate: false,
+                    AllowTemporarySeDebugForReadOnlyScan: false,
+                    RequiresTargetLease: false);
+        }
     }
 
     public async Task<int> RunAsync(
         string pipeName,
         string tokenFilePath,
         TimeSpan? connectTimeout = null,
-        CancellationToken outerCancellation = default)
+        CancellationToken outerCancellation = default,
+        string? sessionNonce = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenFilePath);
@@ -53,22 +193,25 @@ public sealed class WorkerIpcHandler
         return await RunOverStreamAsync(
             pipe,
             authToken,
-            pipeContext: pipeName,
+            pipeContext: IpcFrameCodec.BuildAuthPipeContext(pipeName, sessionNonce),
             isStreamConnected: () => pipe.IsConnected,
-            outerCancellation: outerCancellation).ConfigureAwait(false);
+            outerCancellation: outerCancellation,
+            sessionNonce: sessionNonce).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Runs the worker session over an already-connected duplex stream using mutual HMAC-SHA256
-    /// challenge-response authentication, structured terminal-state classification (R2-09),
-    /// cross-process target leasing (SR-24), and mandatory identity-bound recovery manifests (SR-21).
+    /// challenge-response authentication, per-launch sessionNonce binding (SR-26), parameter-driven
+    /// privilege hardening (SR-27), structured terminal-state classification (R2-09),
+    /// writer-owned cross-session file-lock leasing (SR-24), and mandatory identity-bound recovery manifests (SR-21).
     /// </summary>
     public async Task<int> RunOverStreamAsync(
         Stream pipe,
         string authToken,
         string pipeContext = "",
         Func<bool>? isStreamConnected = null,
-        CancellationToken outerCancellation = default)
+        CancellationToken outerCancellation = default,
+        string? sessionNonce = null)
     {
         ArgumentNullException.ThrowIfNull(pipe);
         ArgumentException.ThrowIfNullOrWhiteSpace(authToken);
@@ -76,12 +219,17 @@ public sealed class WorkerIpcHandler
         using var writeLock = new SemaphoreSlim(1, 1);
 
         // 2. SR-26: Mutual HMAC-SHA256 challenge-response — prove token possession without sending raw token,
-        //    and cryptographically verify the server's HMAC proof before accepting ANY command!
+        //    bind per-launch sessionNonce & worker PID, and verify server's HMAC proof before accepting ANY command!
         var clientNonce = IpcFrameCodec.GenerateNonceHex();
         var clientProof = IpcFrameCodec.ComputeClientAuthProof(authToken, clientNonce, pipeContext);
         await IpcFrameCodec.WriteFrameAsync(
             pipe,
-            new IpcAuthFrame(Type: "auth", ClientNonce: clientNonce, ClientProof: clientProof),
+            new IpcAuthFrame(
+                Type: "auth",
+                ClientNonce: clientNonce,
+                ClientProof: clientProof,
+                SessionNonce: sessionNonce,
+                WorkerProcessId: Environment.ProcessId),
             writeLock,
             outerCancellation).ConfigureAwait(false);
 
@@ -111,7 +259,7 @@ public sealed class WorkerIpcHandler
         var request = await IpcFrameCodec.ReadFrameAsync<IpcRequestFrame>(pipe, cancellationToken: outerCancellation).ConfigureAwait(false);
         if (request is null)
         {
-            _ = PrivilegeManager.HardenProcessPrivileges();
+            _ = _hardenPrivileges();
             return 0;
         }
 
@@ -120,25 +268,15 @@ public sealed class WorkerIpcHandler
             return 1;
         }
 
-        var isReadOnlyHandleScanCommand = request.Command is IpcCommand.InspectLocks
-            or IpcCommand.PlanShrink
-            or IpcCommand.PlanCompact;
-
-        var isMutatingCommand = request.Command is IpcCommand.Detach
-            or IpcCommand.TerminateProcess
-            or IpcCommand.Compact
-            or IpcCommand.Shrink
-            or IpcCommand.Resume
-            or IpcCommand.RecoverApply;
+        // SR-27: Classify side-effects & privilege hardening strictly by EFFECTIVE PARAMETERS!
+        var classification = ClassifyCommandSecurity(request);
+        var isMutatingCommand = classification.RequiresTargetLease;
 
         PrivilegeHardeningReport hardeningReport;
         IDisposable? tempDebugScope = null;
-        if (isReadOnlyHandleScanCommand)
+        if (classification.AllowTemporarySeDebugForReadOnlyScan)
         {
-            if (PrivilegeManager.IsAdministrator())
-            {
-                tempDebugScope = PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _);
-            }
+            tempDebugScope = _acquireTempSeDebugScope();
             var curQuery = PrivilegeManager.GetTokenPrivilegesChecked();
             hardeningReport = new PrivilegeHardeningReport(
                 IsAdministrator: PrivilegeManager.IsAdministrator(),
@@ -150,9 +288,11 @@ public sealed class WorkerIpcHandler
         }
         else
         {
-            hardeningReport = PrivilegeManager.HardenProcessPrivileges();
-            // SR-27: Hard-refuse mutating commands if privilege hardening failed or left any non-whitelist privilege!
-            if (isMutatingCommand && !hardeningReport.IsFullyHardened)
+            hardeningReport = _hardenPrivileges();
+            // SR-27: Hard-refuse ANY side-effecting command (including Inspect(AttachReadOnly=true),
+            // InspectLocks(ProbeActiveVolumeLock=true), PlanShrink/PlanCompact(ProbeActiveVolumeLock=true),
+            // and all write/mount/detach actions) if privilege hardening failed!
+            if (classification.RequiresPrivilegeHardeningGate && !hardeningReport.IsFullyHardened)
             {
                 await SendErrorAsync(
                     pipe,
@@ -160,7 +300,7 @@ public sealed class WorkerIpcHandler
                     request.RequestId,
                     1,
                     "PRIVILEGE_HARDENING_FAILED",
-                    $"Refusing to execute mutating command '{request.Command}': {hardeningReport.FailureReason ?? "token privilege hardening verification failed."}",
+                    $"Refusing to execute side-effecting command '{request.Command}': {hardeningReport.FailureReason ?? "token privilege hardening verification failed."}",
                     hardeningReport,
                     terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
                 return 1;
@@ -175,19 +315,19 @@ public sealed class WorkerIpcHandler
                 outerCancellation).ConfigureAwait(false);
         }
 
-        // SR-24: Acquire cross-process file-identity lease for mutating commands unless the authenticated host
-        // already holds the lease on our behalf; in BOTH cases enter the ambient execution scope so downstream
-        // ReFsInPlaceShrinker shares the unified Local\ShrinkDevDrive.Lease.<sha256> lock without self-conflict!
+        // SR-24: The actual executing writer Worker ALWAYS acquires and owns the real cross-session OS file lock!
+        // NEVER bypass lock acquisition based on request.HostLeaseAcquired — even if the host exits/crashes,
+        // the Worker process continues holding the kernel-enforced exclusive lock file until it finishes!
         CrossProcessTargetLease.CrossProcessTargetLeaseHandle? workerLease = null;
         IDisposable? workerLeaseScope = null;
-        if (isMutatingCommand)
+        if (classification.RequiresTargetLease)
         {
             try
             {
                 var leaseKeys = ResolveWorkerLeaseKeys(request);
-                if (!request.HostLeaseAcquired)
+                if (leaseKeys.Count > 0)
                 {
-                    if (leaseKeys.Count > 0 && !CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
+                    if (!CrossProcessTargetLease.TryAcquire(leaseKeys, out workerLease, out var conflictingKey))
                     {
                         await SendErrorAsync(
                             pipe,
@@ -200,11 +340,8 @@ public sealed class WorkerIpcHandler
                             terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
                         return 4;
                     }
-                }
 
-                if (leaseKeys.Count > 0)
-                {
-                    workerLeaseScope = CrossProcessTargetLease.EnterExecutionScope(leaseKeys);
+                    workerLeaseScope = CrossProcessTargetLease.EnterExecutionScope(workerLease!.LockedKeys);
                 }
             }
             catch (Exception leaseEx)
@@ -271,11 +408,11 @@ public sealed class WorkerIpcHandler
                 commandCts.Token,
                 pauseCts.Token).ConfigureAwait(false);
 
-            if (isReadOnlyHandleScanCommand)
+            if (classification.AllowTemporarySeDebugForReadOnlyScan)
             {
                 tempDebugScope?.Dispose();
                 tempDebugScope = null;
-                hardeningReport = PrivilegeManager.HardenProcessPrivileges();
+                hardeningReport = _hardenPrivileges();
             }
 
             await IpcFrameCodec.WriteFrameAsync(
@@ -459,10 +596,17 @@ public sealed class WorkerIpcHandler
             IpcCommand.Shrink => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcShrinkPayload>(request.Payload).VhdxPath),
             IpcCommand.Detach => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcDetachPayload>(request.Payload).VhdxPath),
             IpcCommand.TerminateProcess => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcTerminateProcessPayload>(request.Payload).TargetVhdxOrVolumePath),
-            IpcCommand.Resume => CrossProcessTargetLease.ExpandLeaseKeys(IpcFrameCodec.DeserializePayload<IpcResumePayload>(request.Payload).CheckpointOrVhdxPath),
+            IpcCommand.Resume => ResolveResumeLeaseKeys(IpcFrameCodec.DeserializePayload<IpcResumePayload>(request.Payload)),
             IpcCommand.RecoverApply => ResolveRecoverApplyLeaseKeys(IpcFrameCodec.DeserializePayload<IpcRecoverApplyPayload>(request.Payload)),
             _ => Array.Empty<string>()
         };
+    }
+
+    private static IReadOnlyList<string> ResolveResumeLeaseKeys(IpcResumePayload payload)
+    {
+        var resolvedCp = ShrinkResumeCheckpoint.TryFindForVhdx(payload.CheckpointOrVhdxPath, payload.StagingDirectory)
+            ?? payload.CheckpointOrVhdxPath;
+        return CrossProcessTargetLease.ExpandLeaseKeys(resolvedCp);
     }
 
     private static IReadOnlyList<string> ResolveRecoverApplyLeaseKeys(IpcRecoverApplyPayload payload) =>

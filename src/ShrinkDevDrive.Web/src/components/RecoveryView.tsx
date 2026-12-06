@@ -15,6 +15,7 @@ import type { IHostBridge } from '../bridge/hostBridge';
 import type {
   BridgeError,
   DiscoveredResumeCheckpoint,
+  DiscoveredUndoJournal,
   ProgressEventPayload,
   RecoveryActionResult,
   RecoveryApprovalManifest,
@@ -23,6 +24,21 @@ import type {
   ShrinkWorkflowResult,
 } from '../bridge/types';
 import { clampPercent, formatBytes } from '../utils/format';
+
+function isIsolationAnchorRestore(
+  cp: DiscoveredResumeCheckpoint,
+  undoJournals: DiscoveredUndoJournal[] = [],
+): boolean {
+  if (cp.phase !== 'stage1IsolatingTarget' || !cp.canRollback || cp.needsManualReview) {
+    return false;
+  }
+  const undoPath = cp.undoJournalPath?.trim();
+  if (!undoPath) {
+    return true;
+  }
+  const matchedUndo = undoJournals.find((u) => u.journalPath.toLowerCase() === undoPath.toLowerCase());
+  return !matchedUndo || !matchedUndo.needsRollback;
+}
 
 interface RecoveryViewProps {
   bridge: IHostBridge;
@@ -159,39 +175,69 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
   };
 
   const handleRollbackCheckpoint = async (cp: DiscoveredResumeCheckpoint) => {
-    if (!scanResult || !cp.undoJournalPath || resumingPath || applying) return;
+    if (!scanResult || resumingPath || applying) return;
+    const isAnchorOnly = isIsolationAnchorRestore(cp, scanResult.undoJournals ?? []);
+    const undoPath = cp.undoJournalPath?.trim() ?? '';
+    if (!isAnchorOnly && !undoPath) return;
+
     setApplying(true);
     setConfirmRollbackCp(null);
     setError(null);
     setResumeResult(null);
     try {
-      // SR-21 & SR-20: Pass explicit identity-bound single-item approvedManifest + host confirmationSnapshotId!
-      const undoPath = cp.undoJournalPath;
-      const matchedUndo = (scanResult.undoJournals ?? []).find(
-        (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
-      );
-      const approvedManifest: RecoveryApprovalManifest = {
-        approvedUndoJournalPaths: [undoPath],
-        approvedItems: [
-          {
-            path: undoPath,
-            approvedAction: 'rollbackUndoJournal',
-            artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
-            transactionId: matchedUndo?.transactionId ?? cp.transactionId ?? null,
-            targetPath: matchedUndo?.targetVhdxPath ?? cp.vhdxPath,
-            targetFileIdentity: matchedUndo?.targetFileIdentity ?? cp.targetFileIdentity ?? null,
-          },
-        ],
-      };
-      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
-        path: undoPath,
-        recursive: false,
-        rollback: true,
-        cleanupStaging: false,
-        deleteJournal: true,
-        confirmationSnapshotId: scanResult.recoveryConfirmationSnapshot?.snapshotId ?? null,
-        approvedManifest,
-      });
+      let res: RecoveryActionResult;
+      if (isAnchorOnly) {
+        // R2-02 Web isolation anchor seam: dispatch dedicated restoreIsolationAnchor action with identity-bound
+        // restoreIsolatedCheckpoint manifest item — NEVER fabricate rollbackUndoJournal from empty undoJournalPath!
+        const approvedManifest: RecoveryApprovalManifest = {
+          approvedItems: [
+            {
+              path: cp.checkpointPath,
+              approvedAction: 'restoreIsolatedCheckpoint',
+              artifactFileIdentity: cp.artifactFileIdentity ?? null,
+              transactionId: cp.transactionId ?? null,
+              targetPath: cp.vhdxPath,
+              targetFileIdentity: cp.targetFileIdentity ?? null,
+            },
+          ],
+        };
+        res = await bridge.invoke<RecoveryActionResult>('restoreIsolationAnchor', {
+          path: cp.checkpointPath,
+          recursive: false,
+          rollback: true,
+          cleanupStaging: false,
+          deleteJournal: true,
+          confirmationSnapshotId: scanResult.recoveryConfirmationSnapshot?.snapshotId ?? null,
+          approvedManifest,
+        });
+      } else {
+        // SR-21 & SR-20: Pass explicit identity-bound single-item approvedManifest + host confirmationSnapshotId!
+        const matchedUndo = (scanResult.undoJournals ?? []).find(
+          (u) => u.journalPath.toLowerCase() === undoPath.toLowerCase(),
+        );
+        const approvedManifest: RecoveryApprovalManifest = {
+          approvedUndoJournalPaths: [undoPath],
+          approvedItems: [
+            {
+              path: undoPath,
+              approvedAction: 'rollbackUndoJournal',
+              artifactFileIdentity: matchedUndo?.artifactFileIdentity ?? null,
+              transactionId: matchedUndo?.transactionId ?? cp.transactionId ?? null,
+              targetPath: matchedUndo?.targetVhdxPath ?? cp.vhdxPath,
+              targetFileIdentity: matchedUndo?.targetFileIdentity ?? cp.targetFileIdentity ?? null,
+            },
+          ],
+        };
+        res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
+          path: undoPath,
+          recursive: false,
+          rollback: true,
+          cleanupStaging: false,
+          deleteJournal: true,
+          confirmationSnapshotId: scanResult.recoveryConfirmationSnapshot?.snapshotId ?? null,
+          approvedManifest,
+        });
+      }
       setActionResult(res);
       const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
         path: scanResult.scannedPath,
@@ -210,14 +256,24 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
   const cleanableCheckpointsList = resumeCheckpoints.filter((c) => !c.canResume && !c.canRollback && !c.needsManualReview);
   const undoJournals = scanResult?.undoJournals ?? [];
   const actionableSwapJournals = (scanResult?.journals ?? []).filter((j) => j.needsRollback && !j.isCorrupted && !j.needsManualReview);
+  const actionableCommittedSwapCleanups = (scanResult?.journals ?? []).filter(
+    (j) => j.needsCommittedCleanupRetry && !j.isCorrupted && !j.needsManualReview,
+  );
   const actionableUndoJournals = undoJournals.filter((u) => u.needsRollback && !u.needsManualReview);
+  const actionableIsolationAnchors = resumeCheckpoints.filter((cp) => isIsolationAnchorRestore(cp, undoJournals));
   const cleanableStaleUndoList = undoJournals.filter((u) => !u.needsRollback && !u.needsManualReview);
-  const cleanableStagingList = (scanResult?.orphanStagingFiles ?? []).filter((s) => !s.referencedByActiveJournal || doRollback);
+  const cleanableStagingList = (scanResult?.orphanStagingFiles ?? []).filter(
+    (s) => !s.needsManualReview && s.provenanceVerified !== false && (!s.referencedByActiveJournal || doRollback),
+  );
 
   const pendingSwapRollbacks = actionableSwapJournals.length;
   const pendingUndoRollbacks = actionableUndoJournals.length;
-  const pendingRollbacks = pendingSwapRollbacks + pendingUndoRollbacks;
-  const cleanableStaging = cleanableStagingList.length + cleanableStaleUndoList.length + cleanableCheckpointsList.length;
+  const pendingRollbacks = pendingSwapRollbacks + pendingUndoRollbacks + actionableIsolationAnchors.length;
+  const cleanableStaging =
+    cleanableStagingList.length +
+    cleanableStaleUndoList.length +
+    cleanableCheckpointsList.length +
+    actionableCommittedSwapCleanups.length;
   const hasActionable = (doRollback && pendingRollbacks > 0) || (doCleanup && cleanableStaging > 0);
 
   const handleApply = async () => {
@@ -249,6 +305,16 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
             targetFileIdentity: u.targetFileIdentity ?? null,
           });
         }
+        for (const cp of actionableIsolationAnchors) {
+          approvedItems.push({
+            path: cp.checkpointPath,
+            approvedAction: 'restoreIsolatedCheckpoint',
+            artifactFileIdentity: cp.artifactFileIdentity ?? null,
+            transactionId: cp.transactionId ?? null,
+            targetPath: cp.vhdxPath,
+            targetFileIdentity: cp.targetFileIdentity ?? null,
+          });
+        }
       }
       if (doCleanup) {
         for (const s of cleanableStagingList) {
@@ -256,6 +322,17 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
             path: s.path,
             approvedAction: 'cleanupStagingFile',
             artifactFileIdentity: s.artifactFileIdentity ?? null,
+            ...(s.sourceVhdxPath ? { targetPath: s.sourceVhdxPath } : {}),
+          });
+        }
+        for (const j of actionableCommittedSwapCleanups) {
+          approvedItems.push({
+            path: j.journalPath,
+            approvedAction: 'cleanupCommittedSwapJournal',
+            artifactFileIdentity: j.artifactFileIdentity ?? null,
+            transactionId: j.transactionId ?? null,
+            targetPath: j.journal.originalPath,
+            targetFileIdentity: j.targetFileIdentity ?? null,
           });
         }
         for (const u of cleanableStaleUndoList) {
@@ -477,6 +554,8 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
               {resumeCheckpoints.map((cp) => {
                 const pct = computeCheckpointPercent(cp);
                 const isBusyThis = resumingPath === cp.checkpointPath;
+                const anchorOnly = isIsolationAnchorRestore(cp, undoJournals);
+                const canTriggerRollbackOrRestore = cp.canRollback && (anchorOnly || Boolean(cp.undoJournalPath?.trim()));
                 return (
                   <div key={cp.checkpointPath} className="fluent-subtle p-3.5 space-y-2.5 text-xs border border-[var(--border-subtle)] rounded-lg">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -534,7 +613,7 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
                         断点续跑 (Resume)
                       </button>
 
-                      {cp.canRollback && cp.undoJournalPath && (
+                      {canTriggerRollbackOrRestore && (
                         <button
                           type="button"
                           disabled={Boolean(resumingPath) || applying}
@@ -542,21 +621,30 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
                           className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
-                          放弃并回滚原盘 (Rollback)
+                          {anchorOnly ? '恢复隔离锚点原名 (Restore Anchor)' : '放弃并回滚原盘 (Rollback)'}
                         </button>
                       )}
                     </div>
 
-                    {confirmRollbackCp?.checkpointPath === cp.checkpointPath && cp.undoJournalPath && (
+                    {confirmRollbackCp?.checkpointPath === cp.checkpointPath && canTriggerRollbackOrRestore && (
                       <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 space-y-2 text-xs">
                         <div className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
                           <ShieldAlert className="h-4 w-4 shrink-0" />
-                          二次确认：放弃断点并原子回滚原盘？
+                          {anchorOnly
+                            ? '二次确认：撤销隔离锚点并恢复原始文件名？'
+                            : '二次确认：放弃断点并原子回滚原盘？'}
                         </div>
                         <div className="font-mono-data text-[11px] space-y-0.5 break-all">
                           <div>目标磁盘：{cp.vhdxPath}</div>
-                          <div>撤销日志：{cp.undoJournalPath}</div>
-                          <div>挂载影响：{cp.targetIsAttached ? '目标盘已挂载，回滚前将先卸载' : '离线回滚，不修改宿主机挂载'}</div>
+                          {anchorOnly ? (
+                            <>
+                              <div>隔离工作文件：{cp.isolatedWorkingVhdxPath ?? cp.vhdxPath}</div>
+                              <div>锚点检查点：{cp.checkpointPath}（0 字节改写）</div>
+                            </>
+                          ) : (
+                            <div>撤销日志：{cp.undoJournalPath}</div>
+                          )}
+                          <div>挂载影响：{cp.targetIsAttached ? '目标盘已挂载，操作前将先卸载' : '离线执行，不修改宿主机挂载'}</div>
                         </div>
                         <div className="flex items-center gap-2">
                           <button
@@ -566,7 +654,7 @@ export function RecoveryView({ bridge, initialPath = '', onBusyChange }: Recover
                             className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
-                            确认回滚此原盘
+                            {anchorOnly ? '确认恢复原始文件名' : '确认回滚此原盘'}
                           </button>
                           <button
                             type="button"

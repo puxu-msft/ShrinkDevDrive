@@ -145,7 +145,9 @@ public sealed record IpcAuthFrame(
     string Type,
     string? ClientNonce = null,
     string? ClientProof = null,
-    string? AuthToken = null);
+    string? AuthToken = null,
+    string? SessionNonce = null,
+    int? WorkerProcessId = null);
 
 public sealed record IpcRequestFrame(
     string RequestId,
@@ -454,6 +456,12 @@ public static class IpcFrameCodec
             }
         }
         return true;
+    }
+
+    public static string BuildAuthPipeContext(string pipeName, string? sessionNonce)
+    {
+        var p = pipeName ?? string.Empty;
+        return string.IsNullOrWhiteSpace(sessionNonce) ? p : $"{p}|{sessionNonce.Trim()}";
     }
 
     public static string ComputeClientAuthProof(string authToken, string clientNonce, string pipeContext = "")

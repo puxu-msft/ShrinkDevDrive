@@ -58,57 +58,62 @@ public sealed class WorkerIpcClient
 
         var pipeName = PipeSecurityHelper.GeneratePipeName();
         var authToken = PipeSecurityHelper.GenerateAuthToken();
+        var launchSessionNonce = IpcFrameCodec.GenerateNonceHex();
         var tokenFilePath = PipeSecurityHelper.CreateProtectedTokenFile(authToken, launchOptions.TokenDirectory);
+        var exitTimeout = launchOptions.WorkerExitTimeout ?? DefaultWorkerExitTimeout;
 
         Process? workerProcess = null;
+        uint? connectedClientPid = null;
         try
         {
             var needUac = launchOptions.Elevated && !PrivilegeManager.IsAdministrator();
-            WorkerExecutionOutcome outcome;
+            return await ExecuteSessionWithExitVerificationAsync(
+                sessionRunner: async () =>
+                {
+                    using var server = PipeSecurityHelper.CreateRestrictedServerStream(pipeName);
+                    workerProcess = LaunchWorkerProcess(launchOptions, pipeName, tokenFilePath, launchSessionNonce);
 
-            using (var server = PipeSecurityHelper.CreateRestrictedServerStream(pipeName))
-            {
-                workerProcess = LaunchWorkerProcess(launchOptions, pipeName, tokenFilePath);
+                    var connectTimeout = launchOptions.ConnectTimeout ?? TimeSpan.FromSeconds(launchOptions.Elevated ? 60 : 15);
+                    await WaitForWorkerConnectionAsync(server, workerProcess, connectTimeout, cancellationToken).ConfigureAwait(false);
 
-                var connectTimeout = launchOptions.ConnectTimeout ?? TimeSpan.FromSeconds(launchOptions.Elevated ? 60 : 15);
-                await WaitForWorkerConnectionAsync(server, workerProcess, connectTimeout, cancellationToken).ConfigureAwait(false);
+                    // SR-26: Verify local peer PID (exact match on non-UAC direct spawn) AND SessionId immediately on connect,
+                    // then verify peer User SID (+ Admin role on elevated), per-launch sessionNonce HMAC binding,
+                    // peer PID consistency, and one-time token destruction right after reading the auth frame!
+                    var clientPid = PipeSecurityHelper.VerifyConnectedPipeClientPid(server, expectedChildPid: needUac ? null : workerProcess.Id);
+                    connectedClientPid = clientPid;
+                    _ = PipeSecurityHelper.VerifyConnectedPipeClientSessionId(server);
 
-                // SR-26: Verify local peer PID (exact match on non-UAC direct spawn) AND SessionId immediately on connect,
-                // then verify peer User SID (+ Admin role on elevated) and one-time token consumption right after reading auth frame!
-                _ = PipeSecurityHelper.VerifyConnectedPipeClientPid(server, expectedChildPid: needUac ? null : workerProcess.Id);
-                _ = PipeSecurityHelper.VerifyConnectedPipeClientSessionId(server);
+                    var authPipeContext = IpcFrameCodec.BuildAuthPipeContext(pipeName, launchSessionNonce);
+                    var request = new IpcRequestFrame(
+                        RequestId: Guid.NewGuid().ToString("N"),
+                        Command: command,
+                        Payload: IpcFrameCodec.SerializePayloadToElement(payload),
+                        HostLeaseAcquired: false); // SR-24: Worker ALWAYS acquires its own real cross-session OS file lock!
 
-                var request = new IpcRequestFrame(
-                    RequestId: Guid.NewGuid().ToString("N"),
-                    Command: command,
-                    Payload: IpcFrameCodec.SerializePayloadToElement(payload),
-                    HostLeaseAcquired: launchOptions.HostLeaseAcquired);
-
-                outcome = await RunServerSessionAsync(
-                    server,
-                    authToken,
-                    request,
-                    onProgress,
-                    onLog,
-                    cancellationToken,
-                    pauseToken,
-                    pipeContext: pipeName,
-                    afterAuthReadHook: () =>
-                    {
-                        PipeSecurityHelper.VerifyConnectedPipePeerSid(server, requireElevated: needUac);
-                        if (File.Exists(tokenFilePath))
+                    return await RunServerSessionAsync(
+                        server,
+                        authToken,
+                        request,
+                        onProgress,
+                        onLog,
+                        cancellationToken,
+                        pauseToken,
+                        pipeContext: authPipeContext,
+                        afterAuthReadHook: () =>
                         {
-                            throw new UnauthorizedAccessException(
-                                "Refusing IPC connection: one-time token file was not exclusively consumed and destroyed by the connecting worker.");
-                        }
-                    }).ConfigureAwait(false);
-            }
-
-            // SR-18: Wait for the child worker process to actually exit and CHECK the boolean WaitForExit result!
-            // If the worker did not exit within the deadline, surface WorkerStillRunning so callers retain leases & warn honestly.
-            var exitTimeout = launchOptions.WorkerExitTimeout ?? DefaultWorkerExitTimeout;
-            var exitedConfirmed = WaitForProcessExitConfirmed(workerProcess, exitTimeout);
-            return ApplyWorkerExitOutcome(outcome, exitedConfirmed);
+                            PipeSecurityHelper.VerifyConnectedPipePeerSid(server, requireElevated: needUac);
+                            if (File.Exists(tokenFilePath))
+                            {
+                                throw new UnauthorizedAccessException(
+                                    "Refusing IPC connection: one-time token file was not exclusively consumed and destroyed by the connecting worker.");
+                            }
+                        },
+                        expectedSessionNonce: launchSessionNonce,
+                        expectedConnectedClientPid: (int)clientPid).ConfigureAwait(false);
+                },
+                waitForExitConfirmed: timeout => workerProcess is null || WaitForProcessExitConfirmed(workerProcess, timeout, connectedClientPid),
+                wasWorkerLaunched: () => workerProcess is not null,
+                exitTimeout: exitTimeout).ConfigureAwait(false);
         }
         finally
         {
@@ -117,7 +122,65 @@ public sealed class WorkerIpcClient
         }
     }
 
-    internal static bool WaitForProcessExitConfirmed(Process workerProcess, TimeSpan timeout)
+    /// <summary>
+    /// SR-18: Runs the IPC session and ALWAYS confirms child worker exit in BOTH normal AND exception paths
+    /// before returning (never merely disposing the <see cref="Process"/> wrapper). If the worker has not exited
+    /// within the deadline, explicitly returns <see cref="WorkerTerminalState.WorkerStillRunning"/> with
+    /// <see cref="WorkerExecutionOutcome.WorkerProcessExited"/> = false so callers retain target leases!
+    /// </summary>
+    internal static async Task<WorkerExecutionOutcome> ExecuteSessionWithExitVerificationAsync(
+        Func<Task<WorkerExecutionOutcome>> sessionRunner,
+        Func<TimeSpan, bool> waitForExitConfirmed,
+        Func<bool> wasWorkerLaunched,
+        TimeSpan exitTimeout)
+    {
+        try
+        {
+            var outcome = await sessionRunner().ConfigureAwait(false);
+            var exitedConfirmed = waitForExitConfirmed(exitTimeout);
+            return ApplyWorkerExitOutcome(outcome, exitedConfirmed);
+        }
+        catch (Exception ex) when (wasWorkerLaunched())
+        {
+            var exitedConfirmed = waitForExitConfirmed(exitTimeout);
+            if (!exitedConfirmed)
+            {
+                return new WorkerExecutionOutcome(
+                    Success: false,
+                    ExitCode: 1,
+                    ErrorCode: "WORKER_STILL_RUNNING",
+                    ErrorMessage: $"{ex.Message} Worker process did not exit within the verification deadline after IPC session error; underlying operation state may still be in progress. Transaction artifacts and target leases are retained.",
+                    Result: null,
+                    OccupyingProcesses: null,
+                    WorkerPrivileges: null,
+                    ProgressHistory: Array.Empty<IpcProgressPayload>(),
+                    Logs: Array.Empty<IpcLogPayload>(),
+                    TerminalState: WorkerTerminalState.WorkerStillRunning,
+                    WorkerProcessExited: false);
+            }
+
+            if (ex is UnauthorizedAccessException)
+            {
+                TerminalStateMetadata.Attach(ex, WorkerTerminalState.Rejected, "IPC_AUTH_FAILED");
+                throw;
+            }
+
+            return new WorkerExecutionOutcome(
+                Success: false,
+                ExitCode: ex is OperationCanceledException ? 5 : 1,
+                ErrorCode: ex is OperationCanceledException ? "CANCEL_TERMINAL_UNKNOWN" : "WORKER_SESSION_UNKNOWN",
+                ErrorMessage: $"{ex.Message} Worker process exited without reporting a confirmed terminal state; transaction state is unknown. Run Recovery to verify.",
+                Result: null,
+                OccupyingProcesses: null,
+                WorkerPrivileges: null,
+                ProgressHistory: Array.Empty<IpcProgressPayload>(),
+                Logs: Array.Empty<IpcLogPayload>(),
+                TerminalState: WorkerTerminalState.Unknown,
+                WorkerProcessExited: true);
+        }
+    }
+
+    internal static bool WaitForProcessExitConfirmed(Process workerProcess, TimeSpan timeout, uint? connectedClientPid = null)
     {
         try
         {
@@ -126,11 +189,41 @@ public sealed class WorkerIpcClient
                 return true;
             }
             var ms = Math.Clamp((int)timeout.TotalMilliseconds, 0, int.MaxValue);
-            return workerProcess.WaitForExit(ms) && workerProcess.HasExited;
+            if (workerProcess.WaitForExit(ms) && workerProcess.HasExited)
+            {
+                return true;
+            }
+            return false;
         }
         catch
         {
-            // Cannot verify exit status (e.g., restricted handle on elevated worker) -> never assume exited!
+            // Fallback for UAC-launched handles where Process.WaitForExit may fail with access denied:
+            // attempt SYNCHRONIZE wait against the kernel-verified pipe client PID; fail closed (false) if denied.
+            if (connectedClientPid is > 0)
+            {
+                return TryWaitForPidExitSynchronize(connectedClientPid.Value, timeout);
+            }
+            return false;
+        }
+    }
+
+    private static bool TryWaitForPidExitSynchronize(uint pid, TimeSpan timeout)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById((int)pid);
+            if (proc.HasExited) return true;
+            var ms = Math.Clamp((int)timeout.TotalMilliseconds, 0, int.MaxValue);
+            return proc.WaitForExit(ms) && proc.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            // Process no longer exists in OS process table.
+            return true;
+        }
+        catch
+        {
+            // Cannot verify exit status -> NEVER assume exited!
             return false;
         }
     }
@@ -173,7 +266,9 @@ public sealed class WorkerIpcClient
         TimeSpan? cancelGraceTimeout = null,
         TimeSpan? pauseGraceTimeout = null,
         Action? afterAuthReadHook = null,
-        string pipeContext = "")
+        string pipeContext = "",
+        string? expectedSessionNonce = null,
+        int? expectedConnectedClientPid = null)
     {
         using var writeLock = new SemaphoreSlim(1, 1);
 
@@ -187,6 +282,24 @@ public sealed class WorkerIpcClient
             || string.IsNullOrEmpty(authFrame.ClientProof))
         {
             throw new UnauthorizedAccessException("IPC worker failed mutual HMAC challenge-response authentication (invalid auth frame).");
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedSessionNonce))
+        {
+            if (string.IsNullOrWhiteSpace(authFrame.SessionNonce)
+                || !IpcFrameCodec.VerifyAuthProof(expectedSessionNonce, authFrame.SessionNonce))
+            {
+                throw new UnauthorizedAccessException(
+                    "IPC worker failed per-launch sessionNonce verification (possible stale or spoofed worker launch, SR-26).");
+            }
+        }
+
+        if (expectedConnectedClientPid.HasValue
+            && authFrame.WorkerProcessId.HasValue
+            && authFrame.WorkerProcessId.Value != expectedConnectedClientPid.Value)
+        {
+            throw new UnauthorizedAccessException(
+                $"IPC worker reported PID {authFrame.WorkerProcessId.Value}, which does not match kernel-verified pipe client PID {expectedConnectedClientPid.Value} (SR-26).");
         }
 
         var expectedClientProof = IpcFrameCodec.ComputeClientAuthProof(expectedAuthToken, authFrame.ClientNonce!, pipeContext);
@@ -375,7 +488,11 @@ public sealed class WorkerIpcClient
         }
     }
 
-    private static Process LaunchWorkerProcess(WorkerLaunchOptions options, string pipeName, string tokenFilePath)
+    private static Process LaunchWorkerProcess(
+        WorkerLaunchOptions options,
+        string pipeName,
+        string tokenFilePath,
+        string? sessionNonce = null)
     {
         var workerExe = Path.GetFullPath(options.WorkerExecutablePath);
         if (!File.Exists(workerExe))
@@ -383,7 +500,9 @@ public sealed class WorkerIpcClient
             throw new FileNotFoundException($"Worker executable not found: '{workerExe}'.", workerExe);
         }
 
-        var args = $"worker --pipe \"{pipeName}\" --token-file \"{tokenFilePath}\"";
+        var args = string.IsNullOrWhiteSpace(sessionNonce)
+            ? $"worker --pipe \"{pipeName}\" --token-file \"{tokenFilePath}\""
+            : $"worker --pipe \"{pipeName}\" --token-file \"{tokenFilePath}\" --session-nonce \"{sessionNonce}\"";
         var needUac = options.Elevated && !PrivilegeManager.IsAdministrator();
 
         var psi = needUac

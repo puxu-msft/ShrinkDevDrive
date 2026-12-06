@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using System.Security.AccessControl;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -10,37 +11,34 @@ using ShrinkDevDrive.Core.Native;
 namespace ShrinkDevDrive.Core.Ipc;
 
 /// <summary>
-/// Cross-process exclusive target lease backed by Windows named kernel Mutexes
-/// (<c>Local\ShrinkDevDrive.Lease.&lt;sha256-of-file-identity&gt;</c>) protected with a strict DACL
-/// (current user SID + Administrators only). All Mutex acquire/release operations run on a dedicated
-/// owner thread so async/await continuations never trigger thread-affinity exceptions while still
-/// guaranteeing OS-level mutual exclusion across App, Worker, and CLI processes and automatic kernel
-/// abandonment recovery on crash (SR-24).
+/// Cross-process AND cross-Windows-Session exclusive target lease backed by ACL-protected exclusive
+/// OS lock files (<c>%LOCALAPPDATA%\ShrinkDevDrive\locks\lease-&lt;256-bit-sha256&gt;.lock</c>,
+/// opened with <c>dwShareMode = 0</c> and atomic create-time DACL for Current User SID + Administrators).
+/// Unlike <c>Local\</c> mutexes (which are restricted to a single Terminal Services session), kernel-enforced
+/// exclusive file locks operate across all Windows sessions, survive async/await thread hops with zero thread
+/// affinity, and automatically release if the owning process crashes abnormally (SR-24).
 /// </summary>
 public static class CrossProcessTargetLease
 {
-    private sealed class LeaseWorkItem
+    private const uint OpenAlways = 4;
+    private const int Win32ErrorAccessDenied = 5;
+    private const int Win32ErrorSharingViolation = 32;
+    private const int Win32ErrorLockViolation = 33;
+
+    internal sealed class AcquiredLockEntry(string lockFilePath, FileStream lockStream)
     {
-        public required Action Execute { get; init; }
-        public ManualResetEventSlim Done { get; } = new(false);
-        public Exception? Error { get; set; }
+        public string LockFilePath { get; } = lockFilePath;
+        public FileStream LockStream { get; } = lockStream;
     }
 
-    internal sealed class AcquiredMutexEntry(string mutexName, Mutex mutex)
-    {
-        public string MutexName { get; } = mutexName;
-        public Mutex Mutex { get; } = mutex;
-    }
-
-    private static readonly BlockingCollection<LeaseWorkItem> WorkQueue = new();
-    private static readonly HashSet<string> HeldInCurrentProcess = new(StringComparer.Ordinal);
+    private static readonly object ProcessSync = new();
+    private static readonly HashSet<string> HeldInCurrentProcess = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> AclVerifiedLockDirs = new(StringComparer.OrdinalIgnoreCase);
     private static readonly AsyncLocal<HashSet<string>?> AmbientExecutionScopeKeys = new();
-    private static readonly Thread OwnerThread;
 
     /// <summary>
     /// Returns true if the current async execution flow is already inside an enclosing authenticated
-    /// command scope (AppBridgeDispatcher, WorkerIpcHandler, or CliApplication) holding the lease for
-    /// <paramref name="canonicalKey"/> (SR-24).
+    /// writer command scope (holding the actual OS exclusive lock file for <paramref name="canonicalKey"/>, SR-24).
     /// </summary>
     public static bool IsKeyCoveredByExecutionScope(string canonicalKey)
     {
@@ -55,8 +53,8 @@ public static class CrossProcessTargetLease
 
     /// <summary>
     /// Enters a scoped ambient lease-inheritance boundary for downstream storage engines invoked within
-    /// an already-leased CLI, App, or host-leased Worker operation (preventing self-conflict while still
-    /// strictly rejecting any independent thread or external process on the same OS mutex, SR-24).
+    /// the SAME writer process that already holds the exclusive OS lock file (preventing self-conflict while
+    /// strictly blocking any independent thread, process, or Windows session on the same lock file, SR-24).
     /// </summary>
     public static IDisposable EnterExecutionScope(IEnumerable<string> canonicalKeys)
     {
@@ -88,59 +86,21 @@ public static class CrossProcessTargetLease
         }
     }
 
-    static CrossProcessTargetLease()
-    {
-        OwnerThread = new Thread(RunOwnerLoop)
-        {
-            IsBackground = true,
-            Name = "ShrinkDevDrive.CrossProcessLeaseOwner"
-        };
-        OwnerThread.Start();
-    }
+    public static string GetDefaultLockDirectory() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ShrinkDevDrive",
+            "locks");
 
-    private static void RunOwnerLoop()
+    public static string ComputeLockFilePath(string canonicalKey, string? lockDirectoryOverride = null)
     {
-        foreach (var item in WorkQueue.GetConsumingEnumerable())
-        {
-            try
-            {
-                item.Execute();
-            }
-            catch (Exception ex)
-            {
-                item.Error = ex;
-            }
-            finally
-            {
-                item.Done.Set();
-            }
-        }
-    }
-
-    private static T RunOnOwnerThread<T>(Func<T> func)
-    {
-        T result = default!;
-        var work = new LeaseWorkItem { Execute = () => { result = func(); } };
-        WorkQueue.Add(work);
-        work.Done.Wait();
-        work.Done.Dispose();
-        if (work.Error is not null)
-        {
-            throw work.Error;
-        }
-        return result;
-    }
-
-    private static void RunOnOwnerThread(Action action)
-    {
-        var work = new LeaseWorkItem { Execute = action };
-        WorkQueue.Add(work);
-        work.Done.Wait();
-        work.Done.Dispose();
-        if (work.Error is not null)
-        {
-            throw work.Error;
-        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(canonicalKey);
+        var normalized = canonicalKey.Trim().ToUpperInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+        var dir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
+            ? GetDefaultLockDirectory()
+            : Path.GetFullPath(lockDirectoryOverride);
+        return Path.Combine(dir, $"lease-{hash}.lock");
     }
 
     /// <summary>
@@ -312,6 +272,17 @@ public static class CrossProcessTargetLease
                         AddExistingFileIdentity(info.OriginalVhdxPath);
                     }
                 }
+                else if (Path.GetFileName(full).Contains(".shrink-staging-", StringComparison.OrdinalIgnoreCase)
+                         && RecoveryService.TryReadVerifiedStagingProvenance(full, out var prov, out _)
+                         && prov is not null)
+                {
+                    // R2-07 & SR-24: Link external-directory staging files to their source VHDX lease key!
+                    if (!string.IsNullOrWhiteSpace(prov.SourceFileIdentity))
+                    {
+                        keys.Add(prov.SourceFileIdentity.Trim().ToUpperInvariant());
+                    }
+                    AddExistingFileIdentity(prov.SourceVhdxPath);
+                }
             }
             else if (Directory.Exists(full) && allowDirectoryOrVolume)
             {
@@ -392,10 +363,79 @@ public static class CrossProcessTargetLease
     public static string ComputeMutexName(string canonicalKey) =>
         FileIdentityHelper.ComputeCanonicalLeaseMutexName(canonicalKey);
 
+    /// <summary>
+    /// Non-blocking probe checking whether ANY of <paramref name="canonicalKeys"/> (outside the caller's
+    /// active execution scope) is currently held by another thread, process, or Windows session (R2-07 &amp; SR-24).
+    /// Uses <c>OPEN_EXISTING</c> so probing never creates new lock files.
+    /// </summary>
+    public static bool IsAnyKeyCurrentlyContended(
+        IEnumerable<string> canonicalKeys,
+        string? lockDirectoryOverride = null)
+    {
+        var lockDir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
+            ? GetDefaultLockDirectory()
+            : Path.GetFullPath(lockDirectoryOverride);
+        if (!Directory.Exists(lockDir))
+        {
+            return false;
+        }
+
+        foreach (var rawKey in canonicalKeys)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey)) continue;
+            var key = rawKey.Trim().ToUpperInvariant();
+            if (IsKeyCoveredByExecutionScope(key))
+            {
+                continue;
+            }
+
+            var lockPath = ComputeLockFilePath(key, lockDir);
+            lock (ProcessSync)
+            {
+                if (HeldInCurrentProcess.Contains(lockPath))
+                {
+                    return true;
+                }
+            }
+
+            if (!File.Exists(lockPath))
+            {
+                continue;
+            }
+
+            using var probe = Kernel32Native.CreateFileW(
+                lockPath,
+                Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+                dwShareMode: 0,
+                nint.Zero,
+                Kernel32Native.OpenExisting,
+                Kernel32Native.FileAttributeNormal | Kernel32Native.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (probe.IsInvalid)
+            {
+                var err = Marshal.GetLastWin32Error();
+                if (err is Win32ErrorSharingViolation or Win32ErrorLockViolation or Win32ErrorAccessDenied)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     public static bool TryAcquire(
         IEnumerable<string> canonicalKeys,
         out CrossProcessTargetLeaseHandle? leaseHandle,
-        out string? conflictingKey)
+        out string? conflictingKey) =>
+        TryAcquire(canonicalKeys, out leaseHandle, out conflictingKey, lockDirectoryOverride: null);
+
+    public static bool TryAcquire(
+        IEnumerable<string> canonicalKeys,
+        out CrossProcessTargetLeaseHandle? leaseHandle,
+        out string? conflictingKey,
+        string? lockDirectoryOverride)
     {
         var orderedKeys = canonicalKeys
             .Where(k => !string.IsNullOrWhiteSpace(k))
@@ -406,137 +446,185 @@ public static class CrossProcessTargetLease
 
         if (orderedKeys.Count == 0)
         {
-            leaseHandle = new CrossProcessTargetLeaseHandle(Array.Empty<AcquiredMutexEntry>(), Array.Empty<string>());
+            leaseHandle = new CrossProcessTargetLeaseHandle(Array.Empty<AcquiredLockEntry>(), Array.Empty<string>());
             conflictingKey = null;
             return true;
         }
 
-        string? conflict = null;
-        var entries = RunOnOwnerThread(() =>
+        var lockDir = string.IsNullOrWhiteSpace(lockDirectoryOverride)
+            ? GetDefaultLockDirectory()
+            : Path.GetFullPath(lockDirectoryOverride);
+        var needCreateAndAcl = !Directory.Exists(lockDir) || !AclVerifiedLockDirs.ContainsKey(lockDir);
+
+        using var pinnedDirHandle = PipeSecurityHelper.OpenAndVerifyPinnedTrustedDirectory(
+            lockDir,
+            "Cross-process target lease directory",
+            createAndApplyAcl: needCreateAndAcl,
+            out var pinnedDirFinalPath);
+        if (needCreateAndAcl)
         {
-            var acquired = new List<AcquiredMutexEntry>(orderedKeys.Count);
-            var security = CreateRestrictedMutexSecurity();
-            try
-            {
-                foreach (var key in orderedKeys)
-                {
-                    var mutexName = ComputeMutexName(key);
-                    if (HeldInCurrentProcess.Contains(mutexName))
-                    {
-                        conflict = key;
-                        ReleaseEntriesUnsafe(acquired);
-                        return (List<AcquiredMutexEntry>?)null;
-                    }
-
-                    Mutex mutex;
-                    try
-                    {
-                        mutex = MutexAcl.Create(initiallyOwned: false, name: mutexName, out _, mutexSecurity: security);
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // Existing mutex owned by another security context -> treat as contended!
-                        conflict = key;
-                        ReleaseEntriesUnsafe(acquired);
-                        return null;
-                    }
-
-                    bool entered;
-                    try
-                    {
-                        entered = mutex.WaitOne(0);
-                    }
-                    catch (AbandonedMutexException)
-                    {
-                        // Previous owner process crashed abnormally; Windows transferred ownership safely to us.
-                        entered = true;
-                    }
-
-                    if (!entered)
-                    {
-                        mutex.Dispose();
-                        conflict = key;
-                        ReleaseEntriesUnsafe(acquired);
-                        return null;
-                    }
-
-                    HeldInCurrentProcess.Add(mutexName);
-                    acquired.Add(new AcquiredMutexEntry(mutexName, mutex));
-                }
-
-                return acquired;
-            }
-            catch
-            {
-                ReleaseEntriesUnsafe(acquired);
-                throw;
-            }
-        });
-
-        if (entries is null)
-        {
-            leaseHandle = null;
-            conflictingKey = conflict;
-            return false;
+            AclVerifiedLockDirs[lockDir] = 1;
         }
 
-        leaseHandle = new CrossProcessTargetLeaseHandle(entries, orderedKeys);
-        conflictingKey = null;
-        return true;
+        var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
+            ?? throw new InvalidOperationException("Unable to determine current Windows user SID for cross-process lease DACL.");
+        var sddl = $"D:P(A;;FA;;;{currentUserSid})(A;;FA;;;BA)";
+        if (!AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                AdvApi32Native.SddlRevision1,
+                out var secDescPtr,
+                out _))
+        {
+            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), pinnedDirFinalPath);
+        }
+
+        var saPtr = nint.Zero;
+        try
+        {
+            var sa = new Kernel32Native.SecurityAttributes
+            {
+                Length = (uint)Marshal.SizeOf<Kernel32Native.SecurityAttributes>(),
+                SecurityDescriptor = secDescPtr,
+                InheritHandle = false
+            };
+            saPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Kernel32Native.SecurityAttributes>());
+            Marshal.StructureToPtr(sa, saPtr, false);
+
+            var acquired = new List<AcquiredLockEntry>(orderedKeys.Count);
+            lock (ProcessSync)
+            {
+                try
+                {
+                    foreach (var key in orderedKeys)
+                    {
+                        var lockPath = ComputeLockFilePath(key, pinnedDirFinalPath);
+                        if (HeldInCurrentProcess.Contains(lockPath))
+                        {
+                            ReleaseEntriesUnderLock(acquired);
+                            leaseHandle = null;
+                            conflictingKey = key;
+                            return false;
+                        }
+
+                        var handle = Kernel32Native.CreateFileW(
+                            lockPath,
+                            Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.FileReadAttributes,
+                            dwShareMode: 0, // Exclusive across ALL processes & Windows sessions!
+                            saPtr,
+                            OpenAlways,
+                            Kernel32Native.FileAttributeNormal | Kernel32Native.FileFlagOpenReparsePoint,
+                            nint.Zero);
+
+                        if (handle.IsInvalid)
+                        {
+                            var err = Marshal.GetLastWin32Error();
+                            handle.Dispose();
+                            if (err is Win32ErrorSharingViolation or Win32ErrorLockViolation or Win32ErrorAccessDenied)
+                            {
+                                ReleaseEntriesUnderLock(acquired);
+                                leaseHandle = null;
+                                conflictingKey = key;
+                                return false;
+                            }
+
+                            ReleaseEntriesUnderLock(acquired);
+                            Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(CrossProcessTargetLease)", lockPath);
+                        }
+
+                        FileStream stream;
+                        try
+                        {
+                            PipeSecurityHelper.VerifyFileHandleStrictlyInsidePinnedDirectory(handle, pinnedDirFinalPath, lockPath);
+                            stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 256, isAsync: false);
+                        }
+                        catch
+                        {
+                            handle.Dispose();
+                            throw;
+                        }
+
+                        try
+                        {
+                            var meta = Encoding.UTF8.GetBytes(
+                                $"pid={Environment.ProcessId};session={Process.GetCurrentProcess().SessionId};utc={DateTimeOffset.UtcNow:O};key={key}\n");
+                            stream.SetLength(0);
+                            stream.Seek(0, SeekOrigin.Begin);
+                            stream.Write(meta, 0, meta.Length);
+                            stream.Flush(flushToDisk: false);
+                        }
+                        catch
+                        {
+                            // Owner metadata is purely diagnostic; exclusivity is enforced by the open dwShareMode=0 handle.
+                        }
+
+                        HeldInCurrentProcess.Add(lockPath);
+                        acquired.Add(new AcquiredLockEntry(lockPath, stream));
+                    }
+                }
+                catch
+                {
+                    ReleaseEntriesUnderLock(acquired);
+                    throw;
+                }
+            }
+
+            leaseHandle = new CrossProcessTargetLeaseHandle(acquired, orderedKeys);
+            conflictingKey = null;
+            return true;
+        }
+        finally
+        {
+            if (saPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(saPtr);
+            }
+            if (secDescPtr != nint.Zero)
+            {
+                Kernel32Native.LocalFree(secDescPtr);
+            }
+        }
     }
 
-    private static void ReleaseEntriesUnsafe(List<AcquiredMutexEntry> entries)
+    private static void ReleaseEntriesUnderLock(List<AcquiredLockEntry> entries)
     {
         for (var i = entries.Count - 1; i >= 0; i--)
         {
             var entry = entries[i];
             try
             {
-                entry.Mutex.ReleaseMutex();
+                entry.LockStream.Dispose();
             }
             catch
             {
-                // Ignore if already released
+                // Ignore dispose errors
             }
             finally
             {
-                HeldInCurrentProcess.Remove(entry.MutexName);
-                entry.Mutex.Dispose();
+                HeldInCurrentProcess.Remove(entry.LockFilePath);
             }
         }
-    }
-
-    private static MutexSecurity CreateRestrictedMutexSecurity()
-    {
-        var currentUser = WindowsIdentity.GetCurrent().User
-            ?? throw new InvalidOperationException("Unable to determine current Windows user SID for cross-process lease mutex.");
-        var adminGroup = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-
-        var security = new MutexSecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new MutexAccessRule(currentUser, MutexRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new MutexAccessRule(adminGroup, MutexRights.FullControl, AccessControlType.Allow));
-        return security;
     }
 
     public sealed class CrossProcessTargetLeaseHandle : IDisposable
     {
-        private readonly List<AcquiredMutexEntry> _entries;
+        private readonly List<AcquiredLockEntry> _entries;
         private int _state; // 0 = active, 1 = released, 2 = retained-unknown
 
         public IReadOnlyList<string> LockedKeys { get; }
+        public IReadOnlyList<string> LockFilePaths { get; }
         public bool IsRetained => Volatile.Read(ref _state) == 2;
 
-        internal CrossProcessTargetLeaseHandle(IReadOnlyList<AcquiredMutexEntry> entries, IReadOnlyList<string> lockedKeys)
+        internal CrossProcessTargetLeaseHandle(IReadOnlyList<AcquiredLockEntry> entries, IReadOnlyList<string> lockedKeys)
         {
             _entries = [.. entries];
             LockedKeys = lockedKeys;
+            LockFilePaths = _entries.Select(e => e.LockFilePath).ToList();
         }
 
         /// <summary>
-        /// Intentionally retains the cross-process mutex(es) when a worker's terminal state is
+        /// Intentionally retains the cross-session exclusive lock file handle(s) when a writer's terminal state is
         /// <see cref="WorkerTerminalState.Unknown"/> or <see cref="WorkerTerminalState.WorkerStillRunning"/> (SR-18 &amp; SR-24),
-        /// preventing concurrent mutations until the process exits or the user explicitly recovers.
+        /// preventing concurrent mutations even across teardown until explicitly force-released or OS process exit.
         /// </summary>
         public void RetainOnUnknownTerminalState()
         {
@@ -544,7 +632,7 @@ public static class CrossProcessTargetLease
         }
 
         /// <summary>
-        /// Force-releases even a retained lease (used only during explicit dispatcher teardown after warning the user).
+        /// Force-releases even a retained lease (only for explicit manual/test cleanup; never invoked automatically on shutdown).
         /// </summary>
         public void ForceRelease()
         {
@@ -554,7 +642,10 @@ public static class CrossProcessTargetLease
                 return;
             }
 
-            RunOnOwnerThread(() => ReleaseEntriesUnsafe(_entries));
+            lock (ProcessSync)
+            {
+                ReleaseEntriesUnderLock(_entries);
+            }
         }
 
         public void Dispose()
@@ -569,7 +660,10 @@ public static class CrossProcessTargetLease
                 return;
             }
 
-            RunOnOwnerThread(() => ReleaseEntriesUnsafe(_entries));
+            lock (ProcessSync)
+            {
+                ReleaseEntriesUnderLock(_entries);
+            }
         }
     }
 }
