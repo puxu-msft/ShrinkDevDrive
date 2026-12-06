@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 using ShrinkDevDrive.Core.InPlace.Vhdx;
 
@@ -44,16 +45,19 @@ public sealed record UndoJournalHeaderInfo(
     Guid ExpectedPostFileWriteGuid = default,
     Guid ExpectedBatchLogGuid = default,
     bool IsSealed = false,
-    bool RequiresCompletionSeal = false);
+    bool RequiresCompletionSeal = false,
+    Guid ExpectedPostDataWriteGuid = default,
+    ulong AllowedMaxSequenceNumber = 0);
 
 /// <summary>
 /// Crash-safe host-file Undo Journal (.shrink-undo / .shrink-compact-undo) for offline in-place VHDX shrink operations.
-/// Header v4 (SDDUNDO4) binds the journal to an explicit TransactionId, OS-level FileIdentityInfo
-/// (VolumeSerialNumber + 128-bit FileId), both working and original VHDX paths (R2-02), and exact
-/// pre/post VHDX header generations (PreSequenceNumber, PreFileWriteGuid, PreDataWriteGuid, PreLogGuid,
-/// ExpectedPostFileWriteGuid, ExpectedBatchLogGuid) under CRC-32C protection, enforces FileMode.CreateNew
-/// by default, supports CRC-protected SDDEND completion seals to catch whole-frame truncation (SR-22), and
-/// performs single-handle full-integrity + fail-closed identity/generation verification before replay (SR-02).
+/// Header v5 (SDDUNDO5) binds the journal to an explicit TransactionId, OS-level FileIdentityInfo
+/// (VolumeSerialNumber + 128-bit FileId), both working and original VHDX paths (R2-02), and the complete
+/// pre/post VHDX header generation whitelist (PreSequenceNumber, PreFileWriteGuid, PreDataWriteGuid, PreLogGuid,
+/// ExpectedPostFileWriteGuid, ExpectedPostDataWriteGuid, ExpectedBatchLogGuid, AllowedMaxSequenceNumber) under
+/// CRC-32C protection, enforces FileMode.CreateNew by default, supports CRC-protected SDDEND completion seals to
+/// catch whole-frame truncation (SR-22), and performs single-handle full-integrity + fail-closed identity &amp; strict
+/// generation-whitelist verification before replay (SR-02).
 /// </summary>
 public sealed class UndoJournal : IDisposable
 {
@@ -64,6 +68,7 @@ public sealed class UndoJournal : IDisposable
     private static ReadOnlySpan<byte> MagicV2 => "SDDUNDO2"u8;
     private static ReadOnlySpan<byte> MagicV3 => "SDDUNDO3"u8;
     private static ReadOnlySpan<byte> MagicV4 => "SDDUNDO4"u8;
+    private static ReadOnlySpan<byte> MagicV5 => "SDDUNDO5"u8;
     private static ReadOnlySpan<byte> TailSealMagic => "SDDEND\0\0"u8;
     private const uint HeaderFlagRequireCompletionSeal = 0x1u;
     private const int TailSealSizeBytes = 28;
@@ -90,13 +95,43 @@ public sealed class UndoJournal : IDisposable
     public Guid PreDataWriteGuid { get; }
     public Guid PreLogGuid { get; }
     public Guid ExpectedPostFileWriteGuid { get; }
+    public Guid ExpectedPostDataWriteGuid { get; }
     public Guid ExpectedBatchLogGuid { get; }
+    public ulong AllowedMaxSequenceNumber { get; }
     public bool RequiresCompletionSeal { get; }
     public bool IsSealed { get; private set; }
     public int EntryCount { get; private set; }
     public ulong CurrentJournalSizeBytes => _disposed ? 0UL : (ulong)_stream.Length;
     public long CurrentValidLengthBytes => _disposed ? 0L : _stream.Position;
     public bool TruncatedIncompleteTailOnOpen { get; }
+
+    /// <summary>
+    /// Deterministically derives a unique, non-zero [MS-VHDX] LogGuid bound to (transactionId, preHeaderSequenceNumber)
+    /// so every Stage 1 redo log activation uses a fresh LogGuid (per [MS-VHDX]) while remaining O(1)-verifiable
+    /// against external generations during strict SR-02 rollback gating.
+    /// </summary>
+    public static Guid DeriveTransactionLogGuid(Guid transactionId, ulong preHeaderSequenceNumber)
+    {
+        if (transactionId == Guid.Empty)
+        {
+            throw new ArgumentException("TransactionId must be non-empty.", nameof(transactionId));
+        }
+
+        Span<byte> input = stackalloc byte[32];
+        "SDDLOGV1"u8.CopyTo(input.Slice(0, 8));
+        transactionId.TryWriteBytes(input.Slice(8, 16));
+        BinaryPrimitives.WriteUInt64LittleEndian(input.Slice(24, 8), preHeaderSequenceNumber);
+
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(input, hash);
+        var derived = new Guid(hash.Slice(0, 16));
+        if (derived == Guid.Empty)
+        {
+            hash[0] = 0x5A;
+            derived = new Guid(hash.Slice(0, 16));
+        }
+        return derived;
+    }
 
     private UndoJournal(
         string journalPath,
@@ -114,7 +149,9 @@ public sealed class UndoJournal : IDisposable
         Guid preDataWriteGuid,
         Guid preLogGuid,
         Guid expectedPostFileWriteGuid,
+        Guid expectedPostDataWriteGuid,
         Guid expectedBatchLogGuid,
+        ulong allowedMaxSequenceNumber,
         bool requiresCompletionSeal,
         bool isSealed = false,
         int existingEntryCount = 0,
@@ -135,7 +172,9 @@ public sealed class UndoJournal : IDisposable
         PreDataWriteGuid = preDataWriteGuid;
         PreLogGuid = preLogGuid;
         ExpectedPostFileWriteGuid = expectedPostFileWriteGuid;
+        ExpectedPostDataWriteGuid = expectedPostDataWriteGuid;
         ExpectedBatchLogGuid = expectedBatchLogGuid;
+        AllowedMaxSequenceNumber = allowedMaxSequenceNumber;
         RequiresCompletionSeal = requiresCompletionSeal;
         IsSealed = isSealed;
         EntryCount = existingEntryCount;
@@ -158,7 +197,9 @@ public sealed class UndoJournal : IDisposable
         Guid preLogGuid = default,
         Guid expectedPostFileWriteGuid = default,
         Guid expectedBatchLogGuid = default,
-        bool requireCompletionSeal = false)
+        bool requireCompletionSeal = false,
+        Guid expectedPostDataWriteGuid = default,
+        ulong allowedMaxSequenceNumber = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
         var fullPath = Path.GetFullPath(journalPath);
@@ -196,9 +237,9 @@ public sealed class UndoJournal : IDisposable
         var stream = new FileStream(fullPath, fileMode, FileAccess.ReadWrite, FileShare.None, JournalBufferSizeBytes, FileOptions.SequentialScan);
         try
         {
-            var headerLen = 172 + pathBytes.Length + origPathBytes.Length + 4;
+            var headerLen = 196 + pathBytes.Length + origPathBytes.Length + 4;
             var header = new byte[headerLen];
-            MagicV4.CopyTo(header.AsSpan(0, 8));
+            MagicV5.CopyTo(header.AsSpan(0, 8));
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(8, 8), originalTargetFileLength);
             BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(16, 8), createdUtc.UtcTicks);
             txId.TryWriteBytes(header.AsSpan(24, 16));
@@ -213,16 +254,18 @@ public sealed class UndoJournal : IDisposable
             preLogGuid.TryWriteBytes(header.AsSpan(112, 16));
             expectedPostFileWriteGuid.TryWriteBytes(header.AsSpan(128, 16));
             expectedBatchLogGuid.TryWriteBytes(header.AsSpan(144, 16));
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(160, 4), headerFlags);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(164, 4), (uint)pathBytes.Length);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(168, 4), (uint)origPathBytes.Length);
+            expectedPostDataWriteGuid.TryWriteBytes(header.AsSpan(160, 16));
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(176, 8), allowedMaxSequenceNumber);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(184, 4), headerFlags);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(188, 4), (uint)pathBytes.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(192, 4), (uint)origPathBytes.Length);
             if (pathBytes.Length > 0)
             {
-                pathBytes.CopyTo(header.AsSpan(172));
+                pathBytes.CopyTo(header.AsSpan(196));
             }
             if (origPathBytes.Length > 0)
             {
-                origPathBytes.CopyTo(header.AsSpan(172 + pathBytes.Length));
+                origPathBytes.CopyTo(header.AsSpan(196 + pathBytes.Length));
             }
 
             var hdrCrc = VhdxChecksums.ComputeCrc32C(header.AsSpan(0, headerLen - 4));
@@ -245,7 +288,9 @@ public sealed class UndoJournal : IDisposable
                 preDataWriteGuid,
                 preLogGuid,
                 expectedPostFileWriteGuid,
+                expectedPostDataWriteGuid,
                 expectedBatchLogGuid,
+                allowedMaxSequenceNumber,
                 requireCompletionSeal);
         }
         catch
@@ -355,7 +400,9 @@ public sealed class UndoJournal : IDisposable
                 hdr.PreDataWriteGuid,
                 hdr.PreLogGuid,
                 hdr.ExpectedPostFileWriteGuid,
+                hdr.ExpectedPostDataWriteGuid,
                 hdr.ExpectedBatchLogGuid,
+                hdr.AllowedMaxSequenceNumber,
                 hdr.RequiresCompletionSeal,
                 isSealed: false,
                 existingEntryCount: scan.ValidEntryCount,
@@ -503,7 +550,9 @@ public sealed class UndoJournal : IDisposable
                 ExpectedPostFileWriteGuid: hdr.ExpectedPostFileWriteGuid,
                 ExpectedBatchLogGuid: hdr.ExpectedBatchLogGuid,
                 IsSealed: scan.IsSealed,
-                RequiresCompletionSeal: hdr.RequiresCompletionSeal);
+                RequiresCompletionSeal: hdr.RequiresCompletionSeal,
+                ExpectedPostDataWriteGuid: hdr.ExpectedPostDataWriteGuid,
+                AllowedMaxSequenceNumber: hdr.AllowedMaxSequenceNumber);
         }
         catch (Exception ex)
         {
@@ -662,6 +711,7 @@ public sealed class UndoJournal : IDisposable
             return CheckTargetStreamGeneration(
                 info.JournalPath,
                 targetVhdxPath,
+                info.TransactionId,
                 info.JournalKind,
                 info.OriginalFileLength,
                 info.PreSequenceNumber,
@@ -669,7 +719,9 @@ public sealed class UndoJournal : IDisposable
                 info.PreDataWriteGuid,
                 info.PreLogGuid,
                 info.ExpectedPostFileWriteGuid,
+                info.ExpectedPostDataWriteGuid,
                 info.ExpectedBatchLogGuid,
+                info.AllowedMaxSequenceNumber,
                 tfs,
                 out mismatchReason);
         }
@@ -683,6 +735,7 @@ public sealed class UndoJournal : IDisposable
     private static bool CheckTargetStreamGeneration(
         string journalPath,
         string targetPath,
+        Guid transactionId,
         UndoJournalKind journalKind,
         ulong originalLength,
         ulong preSequenceNumber,
@@ -690,7 +743,9 @@ public sealed class UndoJournal : IDisposable
         Guid preDataWriteGuid,
         Guid preLogGuid,
         Guid expectedPostFileWriteGuid,
+        Guid expectedPostDataWriteGuid,
         Guid expectedBatchLogGuid,
+        ulong allowedMaxSequenceNumber,
         FileStream targetStream,
         out string? errorMessage)
     {
@@ -713,52 +768,38 @@ public sealed class UndoJournal : IDisposable
                     return false;
                 }
 
-                if (preDataWriteGuid != Guid.Empty && liveDataGuid != preDataWriteGuid)
-                {
-                    errorMessage =
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) does not match batch pre-image DataWriteGuid ({preDataWriteGuid}). " +
-                        "The disk was externally mounted or modified after the interrupted batch.";
-                    return false;
-                }
+                // SR-02: Strict coupled state-transition whitelist for Stage 2 single-log-tx mini-WAL batches
+                // (never compare FileWriteGuid, DataWriteGuid, LogGuid, and SequenceNumber independently!):
+                //   S0 (Pre-batch):    seq == pre,      FileGuid == preFile,  DataGuid == preData, LogGuid == preLog
+                //   S1 (Log active):   seq in pre+1..2, FileGuid == postFile, DataGuid == preData, LogGuid == batchLog
+                //   S2 (Log retired):  seq in pre+3..4, FileGuid == postFile, DataGuid == preData, LogGuid == Empty
+                var matchesPreState = liveSeq == preSequenceNumber
+                    && (preFileWriteGuid == Guid.Empty || liveFileGuid == preFileWriteGuid)
+                    && (preDataWriteGuid == Guid.Empty || liveDataGuid == preDataWriteGuid)
+                    && liveLogGuid == preLogGuid;
 
-                if (expectedPostFileWriteGuid != Guid.Empty)
-                {
-                    if (liveFileGuid != preFileWriteGuid && liveFileGuid != expectedPostFileWriteGuid)
-                    {
-                        errorMessage =
-                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) matches neither batch pre-image ({preFileWriteGuid}) nor expected batch post-write ({expectedPostFileWriteGuid}). " +
-                            "The disk was modified outside this batch (even if DataWriteGuid was preserved).";
-                        return false;
-                    }
-                }
-                else if (preFileWriteGuid != Guid.Empty && liveSeq == preSequenceNumber && liveFileGuid != preFileWriteGuid)
-                {
-                    errorMessage =
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) does not match batch pre-image FileWriteGuid ({preFileWriteGuid}).";
-                    return false;
-                }
+                var matchesActivatedState = expectedPostFileWriteGuid != Guid.Empty
+                    && expectedBatchLogGuid != Guid.Empty
+                    && (liveSeq == preSequenceNumber + 1 || liveSeq == preSequenceNumber + 2)
+                    && liveFileGuid == expectedPostFileWriteGuid
+                    && (preDataWriteGuid == Guid.Empty || liveDataGuid == preDataWriteGuid)
+                    && liveLogGuid == expectedBatchLogGuid;
 
-                if (expectedBatchLogGuid != Guid.Empty)
-                {
-                    if (liveLogGuid != preLogGuid && liveLogGuid != expectedBatchLogGuid)
-                    {
-                        errorMessage =
-                            $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) matches neither pre-image ({preLogGuid}) nor expected batch log ({expectedBatchLogGuid}).";
-                        return false;
-                    }
-                }
-                else if (liveSeq == preSequenceNumber && liveLogGuid != preLogGuid)
-                {
-                    errorMessage =
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) does not match pre-image LogGuid ({preLogGuid}).";
-                    return false;
-                }
+                var matchesRetiredState = expectedPostFileWriteGuid != Guid.Empty
+                    && (liveSeq == preSequenceNumber + 3 || liveSeq == preSequenceNumber + 4)
+                    && liveFileGuid == expectedPostFileWriteGuid
+                    && (preDataWriteGuid == Guid.Empty || liveDataGuid == preDataWriteGuid)
+                    && liveLogGuid == Guid.Empty;
 
-                var maxSeqDelta = expectedPostFileWriteGuid != Guid.Empty ? 16UL : 8UL;
-                if (liveSeq < preSequenceNumber || liveSeq > preSequenceNumber + maxSeqDelta)
+                var withinUpperBound = allowedMaxSequenceNumber == 0 || liveSeq <= allowedMaxSequenceNumber;
+
+                if (!withinUpperBound || (!matchesPreState && !matchesActivatedState && !matchesRetiredState))
                 {
                     errorMessage =
-                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) is outside allowable batch window [{preSequenceNumber}..{preSequenceNumber + maxSeqDelta}] (LogGuid={liveLogGuid}).";
+                        $"Refusing to replay Stage 2 mini-WAL '{journalPath}' onto '{targetPath}': live VHDX generation " +
+                        $"(SequenceNumber={liveSeq}, FileWriteGuid={liveFileGuid}, DataWriteGuid={liveDataGuid}, LogGuid={liveLogGuid}) " +
+                        $"does not match any legal coupled state of batch pre=({preSequenceNumber}, {preFileWriteGuid}, {preDataWriteGuid}, {preLogGuid}) " +
+                        $"-> post=(FileWriteGuid={expectedPostFileWriteGuid}, LogGuid={expectedBatchLogGuid}, maxSeq={allowedMaxSequenceNumber}) (SR-02).";
                     return false;
                 }
             }
@@ -789,14 +830,74 @@ public sealed class UndoJournal : IDisposable
                     return false;
                 }
 
+                // State 1: Exact pre-transaction generation (zero bytes mutated yet)
                 if (liveSeq == preSequenceNumber)
                 {
                     if ((preFileWriteGuid != Guid.Empty && liveFileGuid != preFileWriteGuid)
                         || (preDataWriteGuid != Guid.Empty && liveDataGuid != preDataWriteGuid)
-                        || liveLogGuid != preLogGuid)
+                        || liveLogGuid != preLogGuid
+                        || targetStream.Length != checked((long)originalLength))
                     {
                         errorMessage =
-                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX header at SequenceNumber {liveSeq} does not match recorded pre-transaction GUIDs.";
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX header/length at SequenceNumber {liveSeq} does not match recorded pre-transaction state (SR-02).";
+                        return false;
+                    }
+                }
+                else
+                {
+                    // SR-02: STRICT generation whitelist for liveSeq > preSequenceNumber!
+                    // NEVER allow an arbitrary subsequent generation (e.g., an external mount/write on the same FileId)
+                    // to pass just because liveSeq > preSequenceNumber!
+                    if (expectedPostFileWriteGuid == Guid.Empty)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX advanced to SequenceNumber {liveSeq} " +
+                            $"(FileGuid={liveFileGuid}), but journal has no whitelisted transaction FileWriteGuid to prove this generation belongs to this transaction (SR-02).";
+                        return false;
+                    }
+
+                    if (allowedMaxSequenceNumber > 0 && liveSeq > allowedMaxSequenceNumber)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX SequenceNumber ({liveSeq}) exceeds transaction ceiling ({allowedMaxSequenceNumber}) (SR-02).";
+                        return false;
+                    }
+
+                    if (liveFileGuid != expectedPostFileWriteGuid)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX FileWriteGuid ({liveFileGuid}) at SequenceNumber {liveSeq} " +
+                            $"does not match this transaction's whitelisted FileWriteGuid ({expectedPostFileWriteGuid}). " +
+                            "The file appears to have been modified by a subsequent external generation (SR-02).";
+                        return false;
+                    }
+
+                    var dataGuidAllowed = (preDataWriteGuid != Guid.Empty && liveDataGuid == preDataWriteGuid)
+                        || (expectedPostDataWriteGuid != Guid.Empty && liveDataGuid == expectedPostDataWriteGuid);
+                    if (!dataGuidAllowed)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX DataWriteGuid ({liveDataGuid}) at SequenceNumber {liveSeq} " +
+                            $"matches neither pre-transaction ({preDataWriteGuid}) nor whitelisted transaction ({expectedPostDataWriteGuid}) DataWriteGuid (SR-02).";
+                        return false;
+                    }
+
+                    // Validate LogGuid against {Empty, preLogGuid, expectedBatchLogGuid, or O(1) deterministic DeriveTransactionLogGuid(txId, preHeaderSeq)}
+                    var logGuidAllowed = liveLogGuid == Guid.Empty
+                        || liveLogGuid == preLogGuid
+                        || (expectedBatchLogGuid != Guid.Empty && liveLogGuid == expectedBatchLogGuid);
+                    if (!logGuidAllowed && transactionId != Guid.Empty && liveSeq >= 2)
+                    {
+                        // Single-slot activation writes seq = preHeaderSeq + 1; dual-slot activation writes seq = preHeaderSeq + 2
+                        var derivedFromMinus1 = DeriveTransactionLogGuid(transactionId, liveSeq - 1);
+                        var derivedFromMinus2 = DeriveTransactionLogGuid(transactionId, liveSeq - 2);
+                        logGuidAllowed = liveLogGuid == derivedFromMinus1 || liveLogGuid == derivedFromMinus2;
+                    }
+                    if (!logGuidAllowed)
+                    {
+                        errorMessage =
+                            $"Refusing to replay Stage 1 undo journal '{journalPath}' onto '{targetPath}': VHDX LogGuid ({liveLogGuid}) at SequenceNumber {liveSeq} " +
+                            "does not match any allowed or transaction-derived LogGuid (SR-02).";
                         return false;
                     }
                 }
@@ -842,6 +943,7 @@ public sealed class UndoJournal : IDisposable
         if (!CheckTargetStreamGeneration(
                 journalPath,
                 targetPath,
+                hdr.TransactionId,
                 hdr.JournalKind,
                 hdr.OriginalLength,
                 hdr.PreSequenceNumber,
@@ -849,7 +951,9 @@ public sealed class UndoJournal : IDisposable
                 hdr.PreDataWriteGuid,
                 hdr.PreLogGuid,
                 hdr.ExpectedPostFileWriteGuid,
+                hdr.ExpectedPostDataWriteGuid,
                 hdr.ExpectedBatchLogGuid,
+                hdr.AllowedMaxSequenceNumber,
                 targetStream,
                 out var genError))
         {
@@ -1126,7 +1230,9 @@ public sealed class UndoJournal : IDisposable
         Guid PreDataWriteGuid,
         Guid PreLogGuid,
         Guid ExpectedPostFileWriteGuid,
+        Guid ExpectedPostDataWriteGuid,
         Guid ExpectedBatchLogGuid,
+        ulong AllowedMaxSequenceNumber,
         bool RequiresCompletionSeal);
 
     private static ParsedHeader ReadHeader(Stream jfs)
@@ -1153,7 +1259,7 @@ public sealed class UndoJournal : IDisposable
                 return default;
             }
             var origLen = BinaryPrimitives.ReadUInt64LittleEndian(fullV1.Slice(8, 8));
-            return new ParsedHeader(true, origLen, null, null, DateTimeOffset.MinValue, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, false);
+            return new ParsedHeader(true, origLen, null, null, DateTimeOffset.MinValue, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, 0, false);
         }
 
         if (magic.SequenceEqual(MagicV2))
@@ -1188,7 +1294,7 @@ public sealed class UndoJournal : IDisposable
             var created = ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks
                 ? new DateTimeOffset(ticks, TimeSpan.Zero)
                 : DateTimeOffset.MinValue;
-            return new ParsedHeader(true, origLen, targetPath, targetPath, created, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, false);
+            return new ParsedHeader(true, origLen, targetPath, targetPath, created, Guid.Empty, UndoJournalKind.Stage1Undo, 0, default, 0, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, Guid.Empty, 0, false);
         }
 
         if (magic.SequenceEqual(MagicV3))
@@ -1249,6 +1355,8 @@ public sealed class UndoJournal : IDisposable
                 Guid.Empty,
                 Guid.Empty,
                 Guid.Empty,
+                Guid.Empty,
+                0,
                 false);
         }
 
@@ -1316,7 +1424,81 @@ public sealed class UndoJournal : IDisposable
                 preDataGuid,
                 preLogGuid,
                 expPostFileGuid,
+                Guid.Empty,
                 expBatchLogGuid,
+                0,
+                (hdrFlags & HeaderFlagRequireCompletionSeal) != 0);
+        }
+
+        if (magic.SequenceEqual(MagicV5))
+        {
+            if (jfs.Length < 200)
+            {
+                return default;
+            }
+            Span<byte> fixedRest = stackalloc byte[188]; // offsets [8..195]
+            ReadExact(jfs, fixedRest);
+            var origLen = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(0, 8));
+            var ticks = BinaryPrimitives.ReadInt64LittleEndian(fixedRest.Slice(8, 8));
+            var txId = new Guid(fixedRest.Slice(16, 16));
+            var kind = (UndoJournalKind)BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(32, 4));
+            var batchNum = (int)BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(36, 4));
+            var volSerial = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(40, 8));
+            var fidLow = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(48, 8));
+            var fidHigh = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(56, 8));
+            var preSeq = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(64, 8));
+            var preFileGuid = new Guid(fixedRest.Slice(72, 16));
+            var preDataGuid = new Guid(fixedRest.Slice(88, 16));
+            var preLogGuid = new Guid(fixedRest.Slice(104, 16));
+            var expPostFileGuid = new Guid(fixedRest.Slice(120, 16));
+            var expBatchLogGuid = new Guid(fixedRest.Slice(136, 16));
+            var expPostDataGuid = new Guid(fixedRest.Slice(152, 16));
+            var allowedMaxSeq = BinaryPrimitives.ReadUInt64LittleEndian(fixedRest.Slice(168, 8));
+            var hdrFlags = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(176, 4));
+            var pathLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(180, 4));
+            var origPathLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedRest.Slice(184, 4));
+
+            if (pathLen > 65536 || origPathLen > 65536 || jfs.Length < 200L + pathLen + origPathLen)
+            {
+                return default;
+            }
+
+            var varLen = (int)(pathLen + origPathLen);
+            var headerBuf = new byte[196 + varLen + 4];
+            magic.CopyTo(headerBuf.AsSpan(0, 8));
+            fixedRest.CopyTo(headerBuf.AsSpan(8, 188));
+            ReadExact(jfs, headerBuf.AsSpan(196, varLen + 4));
+
+            var stored = BinaryPrimitives.ReadUInt32LittleEndian(headerBuf.AsSpan(196 + varLen, 4));
+            var computed = VhdxChecksums.ComputeCrc32C(headerBuf.AsSpan(0, 196 + varLen));
+            if (stored != computed)
+            {
+                return default;
+            }
+
+            var targetPath = pathLen > 0 ? Encoding.UTF8.GetString(headerBuf, 196, (int)pathLen) : null;
+            var origPath = origPathLen > 0 ? Encoding.UTF8.GetString(headerBuf, 196 + (int)pathLen, (int)origPathLen) : targetPath;
+            var created = ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks
+                ? new DateTimeOffset(ticks, TimeSpan.Zero)
+                : DateTimeOffset.MinValue;
+            return new ParsedHeader(
+                true,
+                origLen,
+                targetPath,
+                origPath,
+                created,
+                txId,
+                kind,
+                batchNum,
+                new FileIdentityInfo(volSerial, fidLow, fidHigh),
+                preSeq,
+                preFileGuid,
+                preDataGuid,
+                preLogGuid,
+                expPostFileGuid,
+                expPostDataGuid,
+                expBatchLogGuid,
+                allowedMaxSeq,
                 (hdrFlags & HeaderFlagRequireCompletionSeal) != 0);
         }
 

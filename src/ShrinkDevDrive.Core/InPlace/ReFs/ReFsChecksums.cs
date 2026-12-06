@@ -131,7 +131,7 @@ public static class ReFsChecksums
         {
             ulong acc = crc;
             ref var dataRef = ref MemoryMarshal.GetReference(data);
-            while (offset + 32 <= len)
+            while (len - offset >= 32)
             {
                 acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset)));
                 acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 8)));
@@ -139,7 +139,7 @@ public static class ReFsChecksums
                 acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 24)));
                 offset += 32;
             }
-            while (offset + 8 <= len)
+            while (len - offset >= 8)
             {
                 acc = Sse42.X64.Crc32(acc, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset)));
                 offset += 8;
@@ -149,7 +149,7 @@ public static class ReFsChecksums
 
         if (Sse42.IsSupported)
         {
-            while (offset + 4 <= len)
+            while (len - offset >= 4)
             {
                 crc = Sse42.Crc32(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)));
                 offset += 4;
@@ -163,12 +163,12 @@ public static class ReFsChecksums
 
         if (Crc32.Arm64.IsSupported)
         {
-            while (offset + 8 <= len)
+            while (len - offset >= 8)
             {
                 crc = Crc32.Arm64.ComputeCrc32C(crc, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8)));
                 offset += 8;
             }
-            while (offset + 4 <= len)
+            while (len - offset >= 4)
             {
                 crc = Crc32.ComputeCrc32C(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)));
                 offset += 4;
@@ -190,7 +190,7 @@ public static class ReFsChecksums
         ref var t = ref MemoryMarshal.GetArrayDataReference(Crc32CTables);
         ref var dataRef = ref MemoryMarshal.GetReference(data);
 
-        while (offset + 8 <= len)
+        while (len - offset >= 8)
         {
             uint low = BitConverter.IsLittleEndian
                 ? crc ^ Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dataRef, offset))
@@ -254,7 +254,7 @@ public static class ReFsChecksums
 
         if (BitConverter.IsLittleEndian)
         {
-            while (offset + 16 <= len)
+            while (len - offset >= 16)
             {
                 var low = crc ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset));
                 var high = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset + 8));
@@ -280,7 +280,7 @@ public static class ReFsChecksums
                 offset += 16;
             }
 
-            while (offset + 8 <= len)
+            while (len - offset >= 8)
             {
                 var x = crc ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref dataRef, offset));
                 var a = Unsafe.Add(ref t, (7 * 256) + (int)(byte)x)
@@ -297,7 +297,7 @@ public static class ReFsChecksums
         }
         else
         {
-            while (offset + 8 <= len)
+            while (len - offset >= 8)
             {
                 var x = crc ^ BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8));
                 crc = ((Unsafe.Add(ref t, (7 * 256) + (int)(byte)x) ^ Unsafe.Add(ref t, (6 * 256) + (int)(byte)(x >> 8)))
@@ -342,7 +342,7 @@ public static class ReFsChecksums
     {
         var hasExclude = excludeOffset.HasValue && excludeLength > 0;
         var exOff = excludeOffset ?? 0;
-        if (hasExclude && (exOff < 0 || exOff + excludeLength > page.Length))
+        if (hasExclude && (exOff < 0 || excludeLength < 0 || exOff > page.Length || excludeLength > page.Length - exOff))
         {
             throw new ArgumentOutOfRangeException(nameof(excludeOffset), "Exclude range outside page bounds.");
         }

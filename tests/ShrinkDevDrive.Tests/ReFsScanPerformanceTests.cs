@@ -388,7 +388,9 @@ public sealed class ReFsScanPerformanceTests : IDisposable
             }
         }
 
-        // 3. Detached ShrinkOrchestrator.Shrink must scan ONCE pre-write and reuse that verified strict 13-tree audit inside ShrinkVhdx!
+        // 3. Detached ShrinkOrchestrator.Shrink: per R3-03, cross-handle shared read-only preparedAudit MUST NOT
+        //    bypass exclusive content re-audit inside ShrinkVhdx (PreWriteAuditReuseCount == 0), while direct
+        //    ShrinkVhdx execution still scans ONCE under its exclusive FileShare.None handle!
         var shrinkCopyPath = Path.Combine(_tempDir, "synthetic-refs314-shrink.vhdx");
         File.Copy(vhdxPath, shrinkCopyPath);
         var shrinkerForExec = new ReFsInPlaceShrinker();
@@ -407,8 +409,8 @@ public sealed class ReFsScanPerformanceTests : IDisposable
 
         Assert.Equal(ShrinkStrategy.ReFsInPlace, execResult.ExecutedStrategy);
         Assert.Equal(targetVirtualSize, execResult.VirtualSizeAfterBytes);
-        Assert.Equal(1L, shrinkerForExec.ReadSnapshotInvocations);
-        Assert.Equal(1L, shrinkerForExec.PreWriteAuditReuseCount);
+        Assert.Equal(0L, shrinkerForExec.PreWriteAuditReuseCount);
+        Assert.Equal(2L, shrinkerForExec.ReadSnapshotInvocations); // 1 shared pre-check + 1 authoritative exclusive audit inside ShrinkVhdx
 
         // Verify the shrunk VHDX passes strict reopened 13-tree Merkle checksum verification with 0 failures!
         using var verifyRo = VhdxRawDisk.OpenReadOnly(shrinkCopyPath);

@@ -383,9 +383,15 @@ public sealed record ReFsVolumeSnapshot(
         && ContainerTablesMatch
         && AllSuperblocksConsistent
         && AllCheckpointsStructurallyValid
+        && (StandbyTrees is null || !StandbyTrees.Any(t => t.Completeness != ReFsAuditCompleteness.ValidComplete))
+        && (ClusterOwnerMap is null || (!ClusterOwnerMap.BudgetExceeded && ClusterOwnerMap.OwnershipConflicts.Count == 0))
+        && (NonTreeExtentAuditErrors is null || NonTreeExtentAuditErrors.Count == 0)
         && (RebuiltToNonRebuiltClusterConflicts is null || RebuiltToNonRebuiltClusterConflicts.Count == 0)
         && (CrossBandSegmentedPageErrors is null || CrossBandSegmentedPageErrors.Count == 0);
 
+    public IReadOnlyList<ReFsTreeAudit>? StandbyTrees { get; init; }
+    internal ReFsPhysicalClusterOwnerMap? ClusterOwnerMap { get; init; }
+    internal IReadOnlyList<string>? NonTreeExtentAuditErrors { get; init; }
     internal List<ReFsCompactContainerEntry>? CompactContainerTable7 { get; init; }
     internal bool CompactContainerTable7SortedByCid { get; init; }
     internal Dictionary<ulong, (byte[] RawKey, byte[] RawValue)>? RetainedRawContainerRows { get; init; }

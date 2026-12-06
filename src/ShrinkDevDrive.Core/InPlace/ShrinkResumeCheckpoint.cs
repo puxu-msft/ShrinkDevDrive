@@ -188,7 +188,10 @@ public sealed record ShrinkResumeCheckpoint(
     string? PendingCleanupJournalPath = null,
     Guid PendingFileWriteGuid = default,
     ulong PendingSequenceNumber = 0,
-    long RequiredUndoJournalLengthBytes = 0)
+    long RequiredUndoJournalLengthBytes = 0,
+    Guid AllowedTxFileWriteGuid = default,
+    Guid AllowedTxDataWriteGuid = default,
+    ulong AllowedMaxSequenceNumber = 0)
 {
     public const int CurrentVersion = 1;
     public const string DefaultFileExtension = ".shrink-resume.json";
@@ -268,11 +271,11 @@ public sealed record ShrinkResumeCheckpoint(
 
         File.Move(tmpPath, fullPath, overwrite: true);
 
-        // SR-03: Flush parent directory metadata (best-effort on Windows) and verify the replaced
-        // directory entry is immediately visible and readable before any caller deletes a superseded WAL.
+        // SR-03: Strictly flush parent directory metadata via FlushFileBuffers and propagate failure
+        // so callers NEVER delete a superseded WAL when directory-entry durability is unproven.
         if (!string.IsNullOrEmpty(dir))
         {
-            FileIdentityHelper.TryFlushDirectoryMetadata(dir);
+            FileIdentityHelper.FlushDirectoryMetadataOrThrow(dir);
         }
 
         using var verifyFs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -280,6 +283,23 @@ public sealed record ShrinkResumeCheckpoint(
         {
             throw new IOException(
                 $"Persisted resume checkpoint '{fullPath}' verification failed (length={verifyFs.Length}, expected={jsonBytes.Length}).");
+        }
+
+        var readBack = new byte[jsonBytes.Length];
+        var readTotal = 0;
+        while (readTotal < readBack.Length)
+        {
+            var n = verifyFs.Read(readBack, readTotal, readBack.Length - readTotal);
+            if (n == 0)
+            {
+                break;
+            }
+            readTotal += n;
+        }
+        if (readTotal != jsonBytes.Length || !readBack.AsSpan().SequenceEqual(jsonBytes))
+        {
+            throw new IOException(
+                $"Persisted resume checkpoint '{fullPath}' byte verification failed after atomic replace (SR-03).");
         }
     }
 

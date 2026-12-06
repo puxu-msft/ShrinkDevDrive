@@ -919,13 +919,14 @@ public sealed class Round2TrackBFixTests : IDisposable
             Assert.Empty(GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev)));
         }
 
-        // Standard PMBR with SizeInLba == 0xFFFFFFFF also passes
+        // SR-09 (UEFI 2.10): On small disks (LastLba < 0xFFFFFFFF), SizeInLba == 0xFFFFFFFF MUST be rejected!
         var maxSizeBuf = (byte[])validBuf.Clone();
         BinaryPrimitives.WriteUInt32LittleEndian(maxSizeBuf.AsSpan(446 + 12, 4), 0xFFFF_FFFFu);
         using (var dev = new MemoryBlockDevice((ulong)maxSizeBuf.Length, 512, 4096))
         {
             dev.Write(0, maxSizeBuf);
-            Assert.Empty(GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev)));
+            var errs = GptDiskParser.ValidateForWrite(GptDiskParser.Parse(dev));
+            Assert.Contains(errs, e => e.Contains("SizeInLba", StringComparison.OrdinalIgnoreCase));
         }
 
         // 1. Hybrid MBR: additional 0x07 NTFS entry in MBR slot 1 -> REJECTED!

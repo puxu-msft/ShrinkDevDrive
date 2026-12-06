@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Native;
@@ -27,6 +28,30 @@ public readonly record struct FileIdentityInfo(
 
     public override string ToString() =>
         $"Vol=0x{VolumeSerialNumber:X16},FileId=0x{FileIdHigh:X16}{FileIdLow:X16}";
+}
+
+/// <summary>
+/// Persistent FileId-keyed active transaction record stored under %LOCALAPPDATA%\ShrinkDevDrive\active-tx\
+/// so an unfinished transaction blocks concurrent or re-entrant shrink attempts even across different
+/// StagingDirectories or path aliases after process exit/pause (SR-01).
+/// </summary>
+public sealed record ActiveFileTransactionRecord(
+    int Version,
+    Guid TransactionId,
+    ulong VolumeSerialNumber,
+    ulong FileIdLow,
+    ulong FileIdHigh,
+    string OriginalVhdxPath,
+    string WorkingVhdxPath,
+    string CheckpointPath,
+    string UndoJournalPath,
+    string? MiniUndoJournalPath,
+    DateTimeOffset CreatedUtc,
+    DateTimeOffset UpdatedUtc)
+{
+    public const int CurrentVersion = 1;
+
+    public FileIdentityInfo TargetFileIdentity => new(VolumeSerialNumber, FileIdLow, FileIdHigh);
 }
 
 /// <summary>
@@ -331,9 +356,79 @@ public static class FileIdentityHelper
         }
     }
 
+    private static readonly JsonSerializerOptions ActiveTxJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly AsyncLocal<string?> ActiveTransactionIndexDirectoryOverrideLocal = new();
+    private static readonly AsyncLocal<Func<string, bool>?> DirectoryFlushOverrideLocal = new();
+
+    internal static string? ActiveTransactionIndexDirectoryOverrideForTest
+    {
+        get => ActiveTransactionIndexDirectoryOverrideLocal.Value;
+        set => ActiveTransactionIndexDirectoryOverrideLocal.Value = value;
+    }
+
+    internal static Func<string, bool>? DirectoryFlushOverrideForTest
+    {
+        get => DirectoryFlushOverrideLocal.Value;
+        set => DirectoryFlushOverrideLocal.Value = value;
+    }
+
+    /// <summary>
+    /// Durable flush of a directory's metadata/entries via FlushFileBuffers on an open directory handle (SR-03).
+    /// Throws <see cref="IOException"/> if the directory cannot be opened for write-flush or FlushFileBuffers fails.
+    /// </summary>
+    public static void FlushDirectoryMetadataOrThrow(string directoryPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        var fullDir = Path.GetFullPath(directoryPath);
+        if (!Directory.Exists(fullDir))
+        {
+            throw new DirectoryNotFoundException($"Cannot flush metadata for non-existent directory '{fullDir}' (SR-03).");
+        }
+
+        if (DirectoryFlushOverrideForTest is { } testOverride)
+        {
+            if (!testOverride(fullDir))
+            {
+                throw new IOException($"Directory metadata FlushFileBuffers failed for '{fullDir}' (injected test failure, SR-03).");
+            }
+            return;
+        }
+
+        using var dirHandle = Kernel32Native.CreateFileW(
+            fullDir,
+            Kernel32Native.GenericWrite,
+            Kernel32Native.FileShareAll,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            Kernel32Native.FileFlagBackupSemantics,
+            nint.Zero);
+        if (dirHandle.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                $"Failed to open directory '{fullDir}' for durable metadata FlushFileBuffers (Win32Error={err}, SR-03).",
+                Marshal.GetHRForLastWin32Error());
+        }
+
+        if (!Kernel32Native.FlushFileBuffers(dirHandle))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                $"FlushFileBuffers failed for directory '{fullDir}' (Win32Error={err}, SR-03).",
+                Marshal.GetHRForLastWin32Error());
+        }
+    }
+
     /// <summary>
     /// Best-effort durable flush of a directory's metadata/entries via FlushFileBuffers on an open directory handle (SR-03).
-    /// Returns true if the OS flushed the directory handle; returns false only when access rights prevent opening the directory for flush.
+    /// Returns true if the OS flushed the directory handle; returns false if opening or flushing failed.
+    /// Prefer <see cref="FlushDirectoryMetadataOrThrow"/> in transactional commit/recovery paths.
     /// </summary>
     public static bool TryFlushDirectoryMetadata(string directoryPath)
     {
@@ -344,23 +439,219 @@ public static class FileIdentityHelper
 
         try
         {
-            using var dirHandle = Kernel32Native.CreateFileW(
-                Path.GetFullPath(directoryPath),
-                Kernel32Native.GenericWrite,
-                Kernel32Native.FileShareAll,
-                nint.Zero,
-                Kernel32Native.OpenExisting,
-                Kernel32Native.FileFlagBackupSemantics,
-                nint.Zero);
-            if (dirHandle.IsInvalid)
-            {
-                return false;
-            }
-            return Kernel32Native.FlushFileBuffers(dirHandle);
+            FlushDirectoryMetadataOrThrow(directoryPath);
+            return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Returns the persistent directory storing FileId-keyed active transaction index records (SR-01).
+    /// Defaults to %LOCALAPPDATA%\ShrinkDevDrive\active-tx and supports isolated test injection.
+    /// </summary>
+    public static string GetActiveTransactionIndexDirectory()
+    {
+        if (!string.IsNullOrWhiteSpace(ActiveTransactionIndexDirectoryOverrideForTest))
+        {
+            return Path.GetFullPath(ActiveTransactionIndexDirectoryOverrideForTest);
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            localAppData = Path.GetTempPath();
+        }
+        return Path.Combine(localAppData, "ShrinkDevDrive", "active-tx");
+    }
+
+    public static string GetActiveTransactionIndexPath(FileIdentityInfo identity)
+    {
+        var hash = ComputeFullIdentityHash(identity);
+        return Path.Combine(GetActiveTransactionIndexDirectory(), $"tx-{hash}.json");
+    }
+
+    /// <summary>
+    /// Reads the persistent FileId-keyed active transaction record if present (SR-01).
+    /// Fail-closed: if the index file exists but is unreadable, corrupt, or bound to a different FileId,
+    /// returns true with a non-null <paramref name="error"/> so callers refuse to start a new transaction.
+    /// </summary>
+    public static bool TryGetActiveTransaction(
+        FileIdentityInfo identity,
+        out ActiveFileTransactionRecord? record,
+        out string? error)
+    {
+        record = null;
+        error = null;
+        if (!identity.IsValid)
+        {
+            return false;
+        }
+
+        var indexPath = GetActiveTransactionIndexPath(identity);
+        if (!File.Exists(indexPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(indexPath);
+            var parsed = JsonSerializer.Deserialize<ActiveFileTransactionRecord>(json, ActiveTxJsonOptions);
+            if (parsed is null || parsed.Version != ActiveFileTransactionRecord.CurrentVersion || parsed.TransactionId == Guid.Empty)
+            {
+                error = $"Persistent active-transaction index '{indexPath}' is corrupted or has an unsupported version.";
+                return true;
+            }
+            if (!parsed.TargetFileIdentity.Matches(identity))
+            {
+                error = $"Persistent active-transaction index '{indexPath}' FileId ({parsed.TargetFileIdentity}) does not match queried identity ({identity}).";
+                return true;
+            }
+            record = parsed;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Failed to read persistent active-transaction index '{indexPath}': {ex.Message}";
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Verifies whether any transaction artifact recorded in <paramref name="record"/> still exists or resides
+    /// in an currently inaccessible directory (fail-closed against offline external staging volumes, SR-01).
+    /// </summary>
+    public static bool HasUnresolvedArtifactsForActiveTransaction(
+        ActiveFileTransactionRecord record,
+        out IReadOnlyList<string> remainingArtifacts,
+        out string? inaccessibleReason)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var remaining = new List<string>();
+        string? inaccessible = null;
+
+        void ProbeArtifact(string? path, bool checkParentAccessibility)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+            var full = Path.GetFullPath(path);
+            if (File.Exists(full))
+            {
+                remaining.Add(full);
+                return;
+            }
+            if (checkParentAccessibility)
+            {
+                var dir = Path.GetDirectoryName(full);
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                {
+                    inaccessible ??= $"Staging/artifact directory '{dir ?? full}' for prior transaction {record.TransactionId} is inaccessible; refusing to assume cleanup completed (SR-01).";
+                }
+            }
+        }
+
+        ProbeArtifact(record.CheckpointPath, checkParentAccessibility: true);
+        ProbeArtifact(record.UndoJournalPath, checkParentAccessibility: true);
+        ProbeArtifact(record.MiniUndoJournalPath, checkParentAccessibility: true);
+        if (!string.IsNullOrWhiteSpace(record.WorkingVhdxPath)
+            && !string.Equals(Path.GetFullPath(record.WorkingVhdxPath), Path.GetFullPath(record.OriginalVhdxPath), StringComparison.OrdinalIgnoreCase))
+        {
+            ProbeArtifact(record.WorkingVhdxPath, checkParentAccessibility: true);
+        }
+
+        inaccessibleReason = inaccessible;
+        remainingArtifacts = remaining;
+        return remaining.Count > 0 || inaccessibleReason is not null;
+    }
+
+    /// <summary>
+    /// Atomically persists or updates the FileId-keyed active transaction index entry (SR-01).
+    /// Refuses to overwrite a live or corrupted index entry belonging to a different transaction.
+    /// </summary>
+    public static void RegisterActiveTransaction(ActiveFileTransactionRecord record, bool allowSameTransactionUpdate = false)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        if (!record.TargetFileIdentity.IsValid || record.TransactionId == Guid.Empty)
+        {
+            throw new InvalidOperationException("Cannot register active transaction without valid TargetFileIdentity and TransactionId (SR-01).");
+        }
+
+        if (TryGetActiveTransaction(record.TargetFileIdentity, out var existing, out var readErr))
+        {
+            if (readErr is not null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to start transaction {record.TransactionId}: {readErr} Inspect and resolve manually before starting a new shrink (SR-01).");
+            }
+            if (existing is not null && existing.TransactionId != record.TransactionId)
+            {
+                if (HasUnresolvedArtifactsForActiveTransaction(existing, out var artifacts, out var inaccessible))
+                {
+                    var detail = inaccessible ?? $"remaining artifact(s): {string.Join(", ", artifacts)}";
+                    throw new InvalidOperationException(
+                        $"Refusing to start a new shrink on '{record.OriginalVhdxPath}': persistent FileId index ({record.TargetFileIdentity}) " +
+                        $"records an unfinished transaction {existing.TransactionId} ({detail}). " +
+                        $"Use '--resume' with '{existing.CheckpointPath}' or 'recover' before starting a new shrink (SR-01).");
+                }
+            }
+            else if (existing is not null && existing.TransactionId == record.TransactionId && !allowSameTransactionUpdate)
+            {
+                throw new InvalidOperationException(
+                    $"Active transaction {record.TransactionId} is already registered for {record.TargetFileIdentity}.");
+            }
+        }
+
+        var indexPath = GetActiveTransactionIndexPath(record.TargetFileIdentity);
+        var dir = Path.GetDirectoryName(indexPath)!;
+        Directory.CreateDirectory(dir);
+
+        var tmpPath = $"{indexPath}.{record.TransactionId:N}.tmp";
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(record, ActiveTxJsonOptions);
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            fs.Write(bytes);
+            fs.Flush(flushToDisk: true);
+        }
+
+        File.Move(tmpPath, indexPath, overwrite: true);
+        FlushDirectoryMetadataOrThrow(dir);
+    }
+
+    /// <summary>
+    /// Removes the FileId-keyed active transaction index entry only when it belongs to <paramref name="expectedTransactionId"/> (SR-01).
+    /// </summary>
+    public static void UnregisterActiveTransaction(FileIdentityInfo identity, Guid expectedTransactionId)
+    {
+        if (!identity.IsValid)
+        {
+            return;
+        }
+
+        var indexPath = GetActiveTransactionIndexPath(identity);
+        if (!File.Exists(indexPath))
+        {
+            return;
+        }
+
+        if (expectedTransactionId != Guid.Empty
+            && TryGetActiveTransaction(identity, out var existing, out var err))
+        {
+            if (err is not null || (existing is not null && existing.TransactionId != expectedTransactionId))
+            {
+                return;
+            }
+        }
+
+        File.Delete(indexPath);
+        var dir = Path.GetDirectoryName(indexPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            TryFlushDirectoryMetadata(dir);
         }
     }
 
@@ -438,35 +729,63 @@ public static class FileIdentityHelper
     }
 
     /// <summary>
-    /// Determines whether two paths reside on the same physical/logical Windows volume using open OS handles
-    /// (penetrating directory mount points and junctions) rather than string-only Path.GetPathRoot comparison (SR-11).
-    /// Falls back to Path.GetPathRoot only when one or both paths do not exist on disk (e.g., pure unit-test mocks).
+    /// Strictly determines whether two paths reside on the same physical/logical Windows volume using open OS handles
+    /// (penetrating directory mount points, NTFS junctions, and symlinks) without EVER falling back to string-only
+    /// Path.GetPathRoot heuristics (SR-11).
     /// </summary>
-    public static bool AreSameVolumeByHandle(string pathA, string pathB)
+    public static bool TryAreSameVolumeByHandle(string pathA, string pathB, out bool areSameVolume, out string? error)
     {
+        areSameVolume = false;
+        error = null;
         if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB))
         {
+            error = "Both paths must be non-empty to verify underlying volume ownership by handle (SR-11).";
             return false;
         }
 
         var okA = TryGetUnderlyingVolumeIdentity(pathA, out var volA, out var serialA);
-        var okB = TryGetUnderlyingVolumeIdentity(pathB, out var volB, out var serialB);
-        if (okA && okB)
+        if (!okA)
         {
-            if (!string.IsNullOrEmpty(volA) && !string.IsNullOrEmpty(volB))
-            {
-                return string.Equals(volA, volB, StringComparison.OrdinalIgnoreCase)
-                    && (serialA == 0 || serialB == 0 || serialA == serialB);
-            }
-            if (serialA != 0 && serialB != 0)
-            {
-                return serialA == serialB;
-            }
+            error = $"Failed to resolve underlying OS volume identity by handle for '{pathA}' (SR-11).";
+            return false;
         }
 
-        var rootA = Path.GetPathRoot(Path.GetFullPath(pathA));
-        var rootB = Path.GetPathRoot(Path.GetFullPath(pathB));
-        return string.Equals(rootA, rootB, StringComparison.OrdinalIgnoreCase);
+        var okB = TryGetUnderlyingVolumeIdentity(pathB, out var volB, out var serialB);
+        if (!okB)
+        {
+            error = $"Failed to resolve underlying OS volume identity by handle for '{pathB}' (SR-11).";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(volA) && !string.IsNullOrEmpty(volB))
+        {
+            areSameVolume = string.Equals(volA, volB, StringComparison.OrdinalIgnoreCase)
+                && (serialA == 0 || serialB == 0 || serialA == serialB);
+            return true;
+        }
+
+        if (serialA != 0 && serialB != 0)
+        {
+            areSameVolume = serialA == serialB;
+            return true;
+        }
+
+        error = $"Underlying OS volume identities for '{pathA}' and '{pathB}' could not be conclusively compared (SR-11).";
+        return false;
+    }
+
+    /// <summary>
+    /// Determines whether two paths reside on the same physical/logical Windows volume using open OS handles
+    /// (penetrating directory mount points and junctions). Fails closed with <see cref="IOException"/> instead
+    /// of guessing via Path.GetPathRoot when handle-based volume resolution fails (SR-11).
+    /// </summary>
+    public static bool AreSameVolumeByHandle(string pathA, string pathB)
+    {
+        if (!TryAreSameVolumeByHandle(pathA, pathB, out var sameVolume, out var error))
+        {
+            throw new IOException(error ?? $"Failed to verify underlying volume ownership by handle for '{pathA}' and '{pathB}' (SR-11).");
+        }
+        return sameVolume;
     }
 
     /// <summary>

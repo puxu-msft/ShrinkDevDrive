@@ -93,9 +93,12 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
     private bool _batDirty;
     private bool _preWriteGuidBarrierApplied;
     private ulong _nextVhdxLogSequenceNumber = 1;
+    private uint _ringWriteOffset;
+    private bool _metadataTableHeaderReservedNonZero;
     private bool _disposed;
 
     internal Action<int, ulong, Guid, Guid, Guid>? OnHeaderSlotFlushedForTest { get; set; }
+    internal Action<uint, uint, ulong, Guid>? OnLogEntryWrittenForTest { get; set; }
     internal long PlanHostCompactionCallCount => _planHostCompactionCallCount;
 
     public string FilePath { get; private set; }
@@ -523,12 +526,19 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         }
 
         // SR-10: Strict [MS-VHDX] 2.6 Metadata Table audit:
+        //   0) Metadata Table Header Reserved/Reserved2 bytes MUST all be 0;
         //   1) Non-empty unique ItemId GUIDs;
-        //   2) Zero-length entries must have RelativeOffset == 0;
-        //   3) Non-zero entries must have RelativeOffset >= 65536, Length <= 1 MiB, and fit inside Metadata Region;
-        //   4) Non-zero entries must be strictly pairwise disjoint (no overlap with VirtualDiskSize or any other item);
-        //   5) No unknown required metadata items;
-        //   6) All 5 [MS-VHDX] required metadata items must exist with exact canonical byte lengths.
+        //   2) Metadata Table Entry RawFlags reserved bits (3..31) and Reserved2 (u32) MUST be 0;
+        //   3) Zero-length entries must have RelativeOffset == 0;
+        //   4) Non-zero entries must have RelativeOffset >= 65536, Length <= 1 MiB, and fit inside Metadata Region;
+        //   5) Non-zero entries must be strictly pairwise disjoint (no overlap with VirtualDiskSize or any other item);
+        //   6) No unknown required metadata items;
+        //   7) All 5 [MS-VHDX] required metadata items must exist with exact canonical byte lengths.
+        if (_metadataTableHeaderReservedNonZero)
+        {
+            errors.Add("VHDX metadata table header contains non-zero reserved bytes (must be 0 per [MS-VHDX] 2.6.1, SR-10).");
+        }
+
         var seenMetaIds = new HashSet<Guid>();
         var metaRanges = new List<(Guid ItemId, ulong Start, ulong End)>(_metadataEntries.Count);
         var metaByGuid = new Dictionary<Guid, VhdxMetadataEntry>(_metadataEntries.Count);
@@ -539,6 +549,12 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             {
                 errors.Add("VHDX metadata table contains an empty ItemId GUID.");
                 continue;
+            }
+            if ((item.RawFlags & ~0x7u) != 0 || item.Reserved2 != 0)
+            {
+                errors.Add(
+                    $"VHDX metadata table entry {item.ItemId} has non-zero reserved fields " +
+                    $"(RawFlags=0x{item.RawFlags:X8}, Reserved2=0x{item.Reserved2:X8}; bits 3..31 and Reserved2 must be 0 per [MS-VHDX] 2.6.2, SR-10).");
             }
             if (!seenMetaIds.Add(item.ItemId))
             {
@@ -1001,7 +1017,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         IReadOnlyCollection<ulong>? lowPayloadBlocksToUnmap = null,
         Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
         Action? onWalBarrier = null,
-        Action<string>? faultInjectionHook = null)
+        Action<string>? faultInjectionHook = null,
+        Guid? explicitFileWriteGuid = null,
+        Guid? explicitDataWriteGuid = null,
+        Func<ulong, Guid>? logGuidProvider = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
@@ -1074,7 +1093,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             newVirtualDiskSizeBytes,
             onBeforeRawFileOverwrite,
             onWalBarrier,
-            faultInjectionHook);
+            faultInjectionHook,
+            explicitFileWriteGuid,
+            explicitDataWriteGuid,
+            logGuidProvider);
 
         return new VhdxLogicalShrinkResult(
             OldVirtualDiskSizeBytes: oldVirtualSize,
@@ -1322,7 +1344,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Action? onWalBarrier = null,
         Action<string>? faultInjectionHook = null,
         Guid? explicitFileWriteGuid = null,
-        Guid? explicitLogGuid = null)
+        Guid? explicitLogGuid = null,
+        bool requireSingleLogTransaction = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
@@ -1340,7 +1363,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             rotateDataWriteGuid: false,
             faultInjectionHook: faultInjectionHook,
             explicitFileWriteGuid: explicitFileWriteGuid,
-            explicitLogGuid: explicitLogGuid);
+            explicitLogGuid: explicitLogGuid,
+            requireSingleLogTransaction: requireSingleLogTransaction);
     }
 
     /// <summary>
@@ -1455,6 +1479,16 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         var totalBytesAll = effectiveTotalBlocks * BlockSizeBytes;
 
         var copyBuf = new byte[Math.Min(BlockSizeBytes, 16 * 1024 * 1024)];
+        // R3-02: Bound every Stage 2 batch by the exact number of DISTINCT 4 KiB BAT sectors that fit in a
+        // SINGLE [MS-VHDX] redo log transaction (<= min(ComputeMaxDataSectorsForLogLength, 250)) so a sealed
+        // mini-WAL NEVER collides with a second log sub-transaction!
+        var maxDataSectorsForLog = ComputeMaxDataSectorsForLogLength(_activeHeader.LogLength);
+        if (maxDataSectorsForLog < 1)
+        {
+            throw new InvalidDataException($"VHDX Log Region length ({_activeHeader.LogLength:N0} B) is too small for Stage 2 compaction redo logging.");
+        }
+        var maxDistinctBatSectorsPerBatch = Math.Max(1, Math.Min(maxDataSectorsForLog, 250));
+
         ulong movedThisRun = 0;
         ulong bytesMovedThisRun = 0;
         var batchesCommitted = 0;
@@ -1479,11 +1513,21 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
 
             var remainingMoves = allMoves.Count - moveCursor;
-            var takeCount = Math.Min(batchSizeBlocks, remainingMoves);
-            var batchMoves = new List<VhdxHostBlockMove>(takeCount);
-            for (var m = 0; m < takeCount; m++)
+            var maxTake = Math.Min(batchSizeBlocks, remainingMoves);
+            var batchMoves = new List<VhdxHostBlockMove>(Math.Min(maxTake, 256));
+            var distinctBatSectors = new HashSet<int>();
+            for (var m = 0; m < maxTake; m++)
             {
-                batchMoves.Add(allMoves[moveCursor + m]);
+                var candidate = allMoves[moveCursor + m];
+                var batSectorIdx = (candidate.BatEntryIndex * 8) / LogSectorSize;
+                if (!distinctBatSectors.Contains(batSectorIdx)
+                    && distinctBatSectors.Count >= maxDistinctBatSectorsPerBatch
+                    && batchMoves.Count > 0)
+                {
+                    break;
+                }
+                distinctBatSectors.Add(batSectorIdx);
+                batchMoves.Add(candidate);
             }
 
             // R2-01 & [MS-VHDX] 2.2.2: Anchor FileWriteGuid rotation in checkpoint BEFORE rotating headers
@@ -1579,7 +1623,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                         overwriteExisting: false,
                         preLogGuid: _activeHeader.LogGuid,
                         expectedPostFileWriteGuid: batchFileWriteGuid,
-                        expectedBatchLogGuid: batchLogGuid);
+                        expectedBatchLogGuid: batchLogGuid,
+                        requireCompletionSeal: true,
+                        expectedPostDataWriteGuid: _activeHeader.DataWriteGuid,
+                        allowedMaxSequenceNumber: checked(_activeHeader.SequenceNumber + 4));
                 }
 
                 ApplyCompactionBatAndHeaders(
@@ -1588,7 +1635,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                     onWalBarrier: () => miniBatJournal.SealAndFlush(),
                     faultInjectionHook: faultInjectionHook,
                     explicitFileWriteGuid: batchFileWriteGuid,
-                    explicitLogGuid: batchLogGuid);
+                    explicitLogGuid: batchLogGuid,
+                    requireSingleLogTransaction: true);
 
                 // Ensure sealed mini-journal is flushed & closed (kept on disk until checkpoint is durably persisted!)
                 if (!miniBatJournal.IsSealed)
@@ -1888,11 +1936,23 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         InvalidateAllReadCache();
     }
 
-    public void FlushWithJournal(Action<ulong, byte[]>? onBeforeRawFileOverwrite, Action? onWalBarrier = null)
+    public void FlushWithJournal(
+        Action<ulong, byte[]>? onBeforeRawFileOverwrite,
+        Action? onWalBarrier = null,
+        Guid? explicitFileWriteGuid = null,
+        Guid? explicitDataWriteGuid = null,
+        Func<ulong, Guid>? logGuidProvider = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
-        FlushBatAndHeaders(onBeforeRawFileOverwrite, onWalBarrier);
+        FlushBatAndHeaders(
+            onBeforeRawFileOverwrite,
+            onWalBarrier,
+            rotateDataWriteGuid: true,
+            faultInjectionHook: null,
+            explicitFileWriteGuid: explicitFileWriteGuid,
+            explicitDataWriteGuid: explicitDataWriteGuid,
+            logGuidProvider: logGuidProvider);
         InvalidateAllReadCache();
     }
 
@@ -1912,7 +1972,8 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Action<ulong, byte[]>? onBeforeRawFileOverwrite = null,
         Action? onWalBarrier = null,
         Guid? explicitFileWriteGuid = null,
-        Action<string>? faultInjectionHook = null)
+        Action<string>? faultInjectionHook = null,
+        Guid? explicitDataWriteGuid = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureWritable();
@@ -1935,7 +1996,9 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         }
 
         var newFileWriteGuid = explicitFileWriteGuid is { } g && g != Guid.Empty ? g : Guid.NewGuid();
-        var newDataWriteGuid = dataContentChanging ? Guid.NewGuid() : _activeHeader.DataWriteGuid;
+        var newDataWriteGuid = dataContentChanging
+            ? (explicitDataWriteGuid is { } dg && dg != Guid.Empty ? dg : Guid.NewGuid())
+            : _activeHeader.DataWriteGuid;
         WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty, faultInjectionHook);
         _preWriteGuidBarrierApplied = true;
     }
@@ -1944,7 +2007,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         ulong newVirtualDiskSizeBytes,
         Action<ulong, byte[]>? onBeforeRawFileOverwrite,
         Action? onWalBarrier,
-        Action<string>? faultInjectionHook = null)
+        Action<string>? faultInjectionHook = null,
+        Guid? explicitFileWriteGuid = null,
+        Guid? explicitDataWriteGuid = null,
+        Func<ulong, Guid>? logGuidProvider = null)
     {
         var dirtySectors = CollectDirtyBatSectors();
 
@@ -1964,7 +2030,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             rotateDataWriteGuid: true,
             onBeforeRawFileOverwrite,
             onWalBarrier,
-            faultInjectionHook);
+            faultInjectionHook,
+            explicitFileWriteGuid: explicitFileWriteGuid,
+            explicitDataWriteGuid: explicitDataWriteGuid,
+            logGuidProvider: logGuidProvider);
 
         _virtualDiskSizeBytes = newVirtualDiskSizeBytes;
         _batDirty = false;
@@ -1977,7 +2046,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         bool rotateDataWriteGuid = true,
         Action<string>? faultInjectionHook = null,
         Guid? explicitFileWriteGuid = null,
-        Guid? explicitLogGuid = null)
+        Guid? explicitLogGuid = null,
+        Guid? explicitDataWriteGuid = null,
+        Func<ulong, Guid>? logGuidProvider = null,
+        bool requireSingleLogTransaction = false)
     {
         var dirtySectors = CollectDirtyBatSectors();
         if (dirtySectors.Count > 0)
@@ -1989,7 +2061,10 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 onWalBarrier,
                 faultInjectionHook,
                 explicitFileWriteGuid,
-                explicitLogGuid);
+                explicitLogGuid,
+                explicitDataWriteGuid,
+                logGuidProvider,
+                requireSingleLogTransaction);
             _batDirty = false;
             _dirtyBatSectors.Clear();
             InvalidateAllReadCache();
@@ -2011,7 +2086,9 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         }
 
         var newFileWriteGuid = explicitFileWriteGuid is { } g && g != Guid.Empty ? g : Guid.NewGuid();
-        var newDataWriteGuid = rotateDataWriteGuid ? Guid.NewGuid() : _activeHeader.DataWriteGuid;
+        var newDataWriteGuid = rotateDataWriteGuid
+            ? (explicitDataWriteGuid is { } dg && dg != Guid.Empty ? dg : Guid.NewGuid())
+            : _activeHeader.DataWriteGuid;
         WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty, faultInjectionHook);
         InvalidateAllReadCache();
     }
@@ -2049,11 +2126,26 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
     }
 
     /// <summary>
-    /// Commits a set of 4 KiB metadata/BAT sector updates using a compliant [MS-VHDX] Log Region
-    /// Redo Log transaction ("loge" + "desc" + "data" + CRC-32C + two-step single-slot flushed
-    /// Header.LogGuid activation &amp; retirement), ensuring that even on abrupt power loss at ANY
-    /// single disk write boundary at least one valid Header survives and Windows vhdmp.sys can
-    /// deterministically recover without corruption (SR-08).
+    /// Commits a set of 4 KiB metadata/BAT sector updates using a compliant [MS-VHDX] circular ring-buffer
+    /// Redo Log protocol ("loge" + "desc" + "data" + CRC-32C + two-step single-slot flushed Header.LogGuid
+    /// activation &amp; retirement), advancing <see cref="_ringWriteOffset"/> around the Log Region so consecutive
+    /// transactions in one open session NEVER overwrite the just-used slot at offset 0 (SR-08 &amp; R3-02).
+    ///
+    /// Protocol safety proof across every single power-loss cut point:
+    ///   Precondition: ActiveHeader.LogGuid == Guid.Empty (per [MS-VHDX] 2.5.2, LogGuid == 0 means the log is
+    ///   empty and MUST NOT be replayed on open; any previously retired entries have already flushed their targets).
+    ///   1) Write the complete CRC-32C entry + trailing 4 KiB zero terminator into the next non-overlapping ring
+    ///      slot (<see cref="_ringWriteOffset"/>, Tail == entryRingOff) with a fresh non-zero txLogGuid, then Flush(true).
+    ///      Writing the valid entry while Header.LogGuid is still Empty is REQUIRED so that activating txLogGuid in
+    ///      Step 2 NEVER exposes an empty active log sequence (which [MS-VHDX] 2.5.2 / vhdmp.sys rejects as corrupt).
+    ///      Power loss here leaves Header.LogGuid == Empty (100% clean pre-tx disk).
+    ///   2) Activate txLogGuid via two independent single-slot header flushes (inactive slot seq+1 + Flush, then
+    ///      former active slot seq+2 + Flush). Power loss after slot 1 or slot 2 exposes a complete valid ring entry
+    ///      matching txLogGuid that native Windows vhdmp.sys and ReplayPendingVhdxLog deterministically replay.
+    ///   3) Write all destination 4 KiB sectors and Flush(true).
+    ///   4) Retire txLogGuid -> Guid.Empty via two independent single-slot header flushes, then advance
+    ///      <see cref="_ringWriteOffset"/> past the retired entry (wrapping cleanly modulo LogLength only after
+    ///      prior slots are retired and flushed).
     /// </summary>
     private void CommitSectorsThroughVhdxLog(
         IReadOnlyList<VhdxLogSectorUpdate> allUpdates,
@@ -2062,14 +2154,25 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         Action? onWalBarrier,
         Action<string>? faultInjectionHook = null,
         Guid? explicitFileWriteGuid = null,
-        Guid? explicitLogGuid = null)
+        Guid? explicitLogGuid = null,
+        Guid? explicitDataWriteGuid = null,
+        Func<ulong, Guid>? logGuidProvider = null,
+        bool requireSingleLogTransaction = false)
     {
         if (allUpdates.Count == 0)
         {
             return;
         }
 
-        // SR-08 precondition: host file length MUST already be 1 MiB aligned so FlushedFileOffset == HostFileSizeBytes.
+        // SR-08 precondition 1: Refuse to write into the Log Region if an unretired active log is present!
+        if (_activeHeader.LogGuid != Guid.Empty)
+        {
+            throw new InvalidOperationException(
+                $"Cannot start a new [MS-VHDX] redo log transaction while ActiveHeader.LogGuid ({_activeHeader.LogGuid}) is non-zero; " +
+                "replay and retire the pending log first (SR-08).");
+        }
+
+        // SR-08 precondition 2: host file length MUST already be 1 MiB aligned so FlushedFileOffset == HostFileSizeBytes.
         var currentHostLen = HostFileSizeBytes;
         if (currentHostLen < OneMiB || currentHostLen % OneMiB != 0)
         {
@@ -2077,10 +2180,18 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 $"Cannot commit [MS-VHDX] redo log: host file length 0x{currentHostLen:X} is not 1 MiB aligned.");
         }
 
-        var maxDataSectorsPerTx = ComputeMaxDataSectorsForLogLength(_activeHeader.LogLength);
+        var logLength = _activeHeader.LogLength;
+        var maxDataSectorsPerTx = ComputeMaxDataSectorsForLogLength(logLength);
         if (maxDataSectorsPerTx < 1)
         {
-            throw new InvalidDataException($"VHDX Log Region length ({_activeHeader.LogLength:N0} B) is too small for redo logging.");
+            throw new InvalidDataException($"VHDX Log Region length ({logLength:N0} B) is too small for redo logging.");
+        }
+
+        if (requireSingleLogTransaction && allUpdates.Count > maxDataSectorsPerTx)
+        {
+            throw new InvalidOperationException(
+                $"Single-transaction [MS-VHDX] redo log batch contains {allUpdates.Count} distinct 4 KiB sectors, " +
+                $"exceeding log capacity {maxDataSectorsPerTx} for LogLength={logLength:N0} B (R3-02).");
         }
 
         var subBatchIdx = 0;
@@ -2095,22 +2206,46 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
             offset += count;
 
-            var txLogGuid = (subBatchIdx == 0 && explicitLogGuid is { } eg && eg != Guid.Empty)
-                ? eg
-                : Guid.NewGuid();
+            var preHeaderSeq = _activeHeader.SequenceNumber;
+            Guid txLogGuid;
+            if (subBatchIdx == 0 && explicitLogGuid is { } eg && eg != Guid.Empty)
+            {
+                txLogGuid = eg;
+            }
+            else if (logGuidProvider is not null)
+            {
+                txLogGuid = logGuidProvider(preHeaderSeq);
+                if (txLogGuid == Guid.Empty)
+                {
+                    throw new InvalidOperationException("logGuidProvider returned Guid.Empty for [MS-VHDX] redo log activation.");
+                }
+            }
+            else
+            {
+                txLogGuid = Guid.NewGuid();
+            }
+
             var logSeq = _nextVhdxLogSequenceNumber++;
             var flushedOff = HostFileSizeBytes;
             var lastOff = HostFileSizeBytes;
-            var logEntryBytes = BuildVhdxLogEntry(txLogGuid, logSeq, flushedOff, lastOff, batch);
-            var terminatorOffset = checked(_activeHeader.LogOffset + ((ulong)logEntryBytes.Length % _activeHeader.LogLength));
+            var entryRingOff = _ringWriteOffset % logLength;
+            var logEntryBytes = BuildVhdxLogEntry(
+                txLogGuid,
+                logSeq,
+                flushedOff,
+                lastOff,
+                batch,
+                zeroRanges: null,
+                tailOffsetInLogRegion: entryRingOff);
+            var entryLen = (uint)logEntryBytes.Length;
+            var terminatorRingOff = (uint)(((ulong)entryRingOff + entryLen) % logLength);
 
             // 1. Pre-journal all affected host bytes into external UndoJournal (if active) BEFORE mutating disk
             if (onBeforeRawFileOverwrite is not null)
             {
-                var preLogLen = Math.Min((ulong)logEntryBytes.Length + LogSectorSize, _activeHeader.LogLength);
-                var oldLog = new byte[preLogLen];
-                ReadExactFile(_activeHeader.LogOffset, oldLog);
-                onBeforeRawFileOverwrite(_activeHeader.LogOffset, oldLog);
+                // Pre-journal exact circular ring span [entryRingOff .. entryRingOff + entryLen + LogSectorSize) modulo logLength
+                var ringPreLen = (uint)Math.Min((ulong)entryLen + LogSectorSize, logLength);
+                PreJournalRingSpan(entryRingOff, ringPreLen, logLength, onBeforeRawFileOverwrite);
 
                 var oldH1 = new byte[HeaderChecksummedSize];
                 ReadExactFile(Header1Offset, oldH1);
@@ -2130,17 +2265,20 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 onWalBarrier?.Invoke();
             }
 
-            // 2. Write compliant [MS-VHDX] Log Entry + zero trailing terminator sector, then Flush(true)
-            //    while headers STILL carry LogGuid == Guid.Empty (power loss here leaves pre-tx disk 100% clean!)
-            WriteExactFile(_activeHeader.LogOffset, logEntryBytes);
+            // 2. Write compliant [MS-VHDX] circular-ring Log Entry + trailing zero terminator sector, then Flush(true)
+            //    while headers STILL carry LogGuid == Guid.Empty (power loss here leaves pre-tx disk 100% clean!).
+            WriteRingBytes(entryRingOff, logEntryBytes, logLength);
             var zeroTerm = new byte[LogSectorSize];
-            WriteExactFile(terminatorOffset, zeroTerm);
+            WriteExactFile(checked(_activeHeader.LogOffset + terminatorRingOff), zeroTerm);
             _stream.Flush(flushToDisk: true);
+            OnLogEntryWrittenForTest?.Invoke(entryRingOff, entryLen, logSeq, txLogGuid);
 
             // 3. Activate txLogGuid via two-step single-slot independent flush barriers:
             //    inactive slot (seq+1) + Flush(true), THEN old active slot (seq+2) + Flush(true)!
             var newFileWriteGuid = explicitFileWriteGuid is { } efg && efg != Guid.Empty ? efg : Guid.NewGuid();
-            var newDataWriteGuid = rotateDataWriteGuid ? Guid.NewGuid() : _activeHeader.DataWriteGuid;
+            var newDataWriteGuid = rotateDataWriteGuid
+                ? (explicitDataWriteGuid is { } edg && edg != Guid.Empty ? edg : Guid.NewGuid())
+                : _activeHeader.DataWriteGuid;
             WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, txLogGuid, faultInjectionHook);
 
             faultInjectionHook?.Invoke("AfterVhdxLogHeaderActivated");
@@ -2152,10 +2290,41 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             }
             _stream.Flush(flushToDisk: true);
 
-            // 5. Retire txLogGuid via two-step single-slot independent flush barriers:
-            //    inactive slot (seq+1, LogGuid=Empty) + Flush(true), THEN old active slot (seq+2, LogGuid=Empty) + Flush(true)!
+            // 5. Retire txLogGuid via two-step single-slot independent flush barriers and advance circular ring cursor!
             WriteDualHeaders(newFileWriteGuid, newDataWriteGuid, Guid.Empty, faultInjectionHook);
+            _ringWriteOffset = terminatorRingOff;
             subBatchIdx++;
+        }
+    }
+
+    private void PreJournalRingSpan(uint ringStart, uint totalBytes, uint logLength, Action<ulong, byte[]> onBeforeRawFileOverwrite)
+    {
+        var firstPart = (uint)Math.Min((ulong)totalBytes, logLength - ringStart);
+        if (firstPart > 0)
+        {
+            var buf1 = new byte[firstPart];
+            ReadExactFile(checked(_activeHeader.LogOffset + ringStart), buf1);
+            onBeforeRawFileOverwrite(checked(_activeHeader.LogOffset + ringStart), buf1);
+        }
+        var secondPart = totalBytes - firstPart;
+        if (secondPart > 0)
+        {
+            var buf2 = new byte[secondPart];
+            ReadExactFile(_activeHeader.LogOffset, buf2);
+            onBeforeRawFileOverwrite(_activeHeader.LogOffset, buf2);
+        }
+    }
+
+    private void WriteRingBytes(uint ringStart, ReadOnlySpan<byte> data, uint logLength)
+    {
+        var firstPart = (int)Math.Min((ulong)data.Length, logLength - ringStart);
+        if (firstPart > 0)
+        {
+            WriteExactFile(checked(_activeHeader.LogOffset + ringStart), data.Slice(0, firstPart));
+        }
+        if (firstPart < data.Length)
+        {
+            WriteExactFile(_activeHeader.LogOffset, data.Slice(firstPart));
         }
     }
 
@@ -2212,6 +2381,33 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         IReadOnlyList<VhdxLogZeroRange>? zeroRanges,
         uint tailOffsetInLogRegion = 0u)
     {
+        var dataList = sectors ?? Array.Empty<VhdxLogSectorUpdate>();
+        var zeroList = zeroRanges ?? Array.Empty<VhdxLogZeroRange>();
+        var ordered = new List<VhdxLogDescriptor>(dataList.Count + zeroList.Count);
+        foreach (var s in dataList)
+        {
+            ordered.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Data, s.FileOffset, LogSectorSize, s.Sector4K));
+        }
+        foreach (var z in zeroList)
+        {
+            ordered.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Zero, z.FileOffset, z.ZeroLength, null));
+        }
+        return BuildVhdxLogEntry(logGuid, logSequenceNumber, flushedFileOffset, lastFileOffset, ordered, tailOffsetInLogRegion);
+    }
+
+    /// <summary>
+    /// Encodes a [MS-VHDX] 2.3 compliant Log Entry preserving the exact caller-supplied descriptor ordering
+    /// for interleaved Data ("desc") and Zero ("zero") descriptors (R3-01).
+    /// </summary>
+    public static byte[] BuildVhdxLogEntry(
+        Guid logGuid,
+        ulong logSequenceNumber,
+        ulong flushedFileOffset,
+        ulong lastFileOffset,
+        IReadOnlyList<VhdxLogDescriptor> orderedDescriptors,
+        uint tailOffsetInLogRegion = 0u)
+    {
+        ArgumentNullException.ThrowIfNull(orderedDescriptors);
         if (logGuid == Guid.Empty) throw new ArgumentException("LogGuid must be non-zero.", nameof(logGuid));
         if (logSequenceNumber == 0) throw new ArgumentOutOfRangeException(nameof(logSequenceNumber), "Log sequence number must be >= 1.");
         if ((tailOffsetInLogRegion & (LogSectorSize - 1)) != 0)
@@ -2223,16 +2419,22 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             throw new ArgumentOutOfRangeException(nameof(flushedFileOffset), "FlushedFileOffset and LastFileOffset must be 1 MiB aligned with FlushedFileOffset <= LastFileOffset.");
         }
 
-        var dataList = sectors ?? Array.Empty<VhdxLogSectorUpdate>();
-        var zeroList = zeroRanges ?? Array.Empty<VhdxLogZeroRange>();
-        var totalDescCount = checked(dataList.Count + zeroList.Count);
+        var totalDescCount = orderedDescriptors.Count;
+        var dataCount = 0;
+        for (var i = 0; i < totalDescCount; i++)
+        {
+            if (orderedDescriptors[i].Kind == VhdxLogDescriptorKind.Data)
+            {
+                dataCount++;
+            }
+        }
+
         var descSectors = (64 + 32 * totalDescCount + LogSectorSize - 1) / LogSectorSize;
-        var totalEntryBytes = checked((descSectors + dataList.Count) * LogSectorSize);
+        var totalEntryBytes = checked((descSectors + dataCount) * LogSectorSize);
         var buf = new byte[totalEntryBytes];
 
         // 1. VHDX_LOG_ENTRY_HEADER (64 bytes)
         LogEntrySignature.CopyTo(buf.AsSpan(0, 4));
-        // Checksum at offset 4 computed last
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(8, 4), (uint)totalEntryBytes);
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), tailOffsetInLogRegion);
         BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(16, 8), logSequenceNumber);
@@ -2245,47 +2447,52 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         var seqHigh = (uint)(logSequenceNumber >> 32);
         var seqLow = (uint)(logSequenceNumber & 0xFFFF_FFFFu);
 
-        // 2. Data Descriptors ("desc") + Data Sectors ("data")
-        var descIdx = 0;
-        for (var i = 0; i < dataList.Count; i++, descIdx++)
+        // 2. Emit descriptors in EXACT caller order while appending Data Sectors sequentially
+        var dataIdx = 0;
+        for (var i = 0; i < totalDescCount; i++)
         {
-            var upd = dataList[i];
-            if (upd.Sector4K.Length != LogSectorSize || (upd.FileOffset & (LogSectorSize - 1)) != 0)
+            var desc = orderedDescriptors[i];
+            var descOff = 64 + i * 32;
+            if (desc.Kind == VhdxLogDescriptorKind.Data)
             {
-                throw new ArgumentException($"Log sector {i} must be 4096 bytes at a 4096-byte aligned FileOffset (got len={upd.Sector4K.Length}, off=0x{upd.FileOffset:X}).");
+                if (desc.Sector4K is null || desc.Sector4K.Length != LogSectorSize || desc.ByteLength != LogSectorSize || (desc.FileOffset & (LogSectorSize - 1)) != 0)
+                {
+                    throw new ArgumentException($"Log data descriptor {i} must be 4096 bytes at a 4096-byte aligned FileOffset (got len={desc.Sector4K?.Length ?? 0}, off=0x{desc.FileOffset:X}).");
+                }
+
+                LogDescSignature.CopyTo(buf.AsSpan(descOff + 0, 4));
+                desc.Sector4K.AsSpan(4092, 4).CopyTo(buf.AsSpan(descOff + 4, 4)); // TrailingBytes
+                desc.Sector4K.AsSpan(0, 8).CopyTo(buf.AsSpan(descOff + 8, 8));    // LeadingBytes
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 16, 8), desc.FileOffset);
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 24, 8), logSequenceNumber);
+
+                var dataOff = (descSectors + dataIdx) * LogSectorSize;
+                LogDataSignature.CopyTo(buf.AsSpan(dataOff + 0, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(dataOff + 4, 4), seqHigh);
+                desc.Sector4K.AsSpan(8, 4084).CopyTo(buf.AsSpan(dataOff + 8, 4084));
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(dataOff + 4092, 4), seqLow);
+                dataIdx++;
             }
+            else if (desc.Kind == VhdxLogDescriptorKind.Zero)
+            {
+                if (desc.ByteLength == 0 || (desc.ByteLength & (LogSectorSize - 1)) != 0 || (desc.FileOffset & (LogSectorSize - 1)) != 0)
+                {
+                    throw new ArgumentException($"Log zero descriptor {i} must have positive 4096-byte aligned offset and length.");
+                }
 
-            var descOff = 64 + descIdx * 32;
-            LogDescSignature.CopyTo(buf.AsSpan(descOff + 0, 4));
-            upd.Sector4K.AsSpan(4092, 4).CopyTo(buf.AsSpan(descOff + 4, 4)); // TrailingBytes
-            upd.Sector4K.AsSpan(0, 8).CopyTo(buf.AsSpan(descOff + 8, 8));    // LeadingBytes
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 16, 8), upd.FileOffset);
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 24, 8), logSequenceNumber);
-
-            var dataOff = (descSectors + i) * LogSectorSize;
-            LogDataSignature.CopyTo(buf.AsSpan(dataOff + 0, 4));
-            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(dataOff + 4, 4), seqHigh);
-            upd.Sector4K.AsSpan(8, 4084).CopyTo(buf.AsSpan(dataOff + 8, 4084));
-            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(dataOff + 4092, 4), seqLow);
+                LogZeroSignature.CopyTo(buf.AsSpan(descOff + 0, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(descOff + 4, 4), 0u); // Reserved
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 8, 8), desc.ByteLength);
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 16, 8), desc.FileOffset);
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 24, 8), logSequenceNumber);
+            }
+            else
+            {
+                throw new ArgumentOutOfRangeException(nameof(orderedDescriptors), $"Unsupported log descriptor kind {desc.Kind}.");
+            }
         }
 
-        // 3. Zero Descriptors ("zero") — consume no "data" sectors
-        for (var i = 0; i < zeroList.Count; i++, descIdx++)
-        {
-            var zr = zeroList[i];
-            if (zr.ZeroLength == 0 || (zr.ZeroLength & (LogSectorSize - 1)) != 0 || (zr.FileOffset & (LogSectorSize - 1)) != 0)
-            {
-                throw new ArgumentException($"Log zero descriptor {i} must have positive 4096-byte aligned offset and length.");
-            }
-            var descOff = 64 + descIdx * 32;
-            LogZeroSignature.CopyTo(buf.AsSpan(descOff + 0, 4));
-            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(descOff + 4, 4), 0u); // Reserved
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 8, 8), zr.ZeroLength);
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 16, 8), zr.FileOffset);
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(descOff + 24, 8), logSequenceNumber);
-        }
-
-        // 4. Full-entry CRC-32C checksum over totalEntryBytes (with checksum field at [4..7] zeroed)
+        // 3. Full-entry CRC-32C checksum over totalEntryBytes (with checksum field at [4..7] zeroed)
         var crc = VhdxChecksums.ComputeStructureChecksum(buf);
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), crc);
         return buf;
@@ -2451,6 +2658,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         var seqLow = (uint)(seq & 0xFFFF_FFFFu);
         var sectors = new List<VhdxLogSectorUpdate>();
         var zeroRanges = new List<VhdxLogZeroRange>();
+        var descriptors = new List<VhdxLogDescriptor>((int)descCount);
         var dataSectorIndex = 0;
 
         for (var i = 0; i < (int)descCount; i++)
@@ -2479,7 +2687,7 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 }
 
                 var targetOff = BinaryPrimitives.ReadUInt64LittleEndian(entryBuf.AsSpan(dOff + 16, 8));
-                if ((targetOff & (LogSectorSize - 1)) != 0)
+                if ((targetOff & (LogSectorSize - 1)) != 0 || targetOff > ulong.MaxValue - LogSectorSize)
                 {
                     return false;
                 }
@@ -2489,17 +2697,20 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 dataSpan.Slice(8, 4084).CopyTo(reconstructed.AsSpan(8, 4084));
                 entryBuf.AsSpan(dOff + 4, 4).CopyTo(reconstructed.AsSpan(4092, 4));
                 sectors.Add(new VhdxLogSectorUpdate(targetOff, reconstructed));
+                descriptors.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Data, targetOff, LogSectorSize, reconstructed));
                 dataSectorIndex++;
             }
             else if (dSig.SequenceEqual(LogZeroSignature))
             {
+                var reservedZero = BinaryPrimitives.ReadUInt32LittleEndian(entryBuf.AsSpan(dOff + 4, 4));
                 var zeroLen = BinaryPrimitives.ReadUInt64LittleEndian(entryBuf.AsSpan(dOff + 8, 8));
                 var targetOff = BinaryPrimitives.ReadUInt64LittleEndian(entryBuf.AsSpan(dOff + 16, 8));
-                if (zeroLen == 0 || (zeroLen & (LogSectorSize - 1)) != 0 || (targetOff & (LogSectorSize - 1)) != 0)
+                if (reservedZero != 0 || zeroLen == 0 || (zeroLen & (LogSectorSize - 1)) != 0 || (targetOff & (LogSectorSize - 1)) != 0 || zeroLen > ulong.MaxValue - targetOff)
                 {
                     return false;
                 }
                 zeroRanges.Add(new VhdxLogZeroRange(targetOff, zeroLen));
+                descriptors.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Zero, targetOff, zeroLen, null));
             }
             else
             {
@@ -2522,13 +2733,15 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             LastFileOffset: lastOff,
             IsChecksumValid: true,
             Sectors: sectors,
-            ZeroRanges: zeroRanges);
+            ZeroRanges: zeroRanges,
+            Descriptors: descriptors);
         return true;
     }
 
     /// <summary>
     /// Independently parses and replays an active [MS-VHDX] Redo Log (when ActiveHeader.LogGuid != 0),
-    /// enforcing ring-buffer Tail selection, Data/Zero descriptors, FlushedFileOffset/LastFileOffset
+    /// enforcing ring-buffer Tail selection, strict descriptor-order replay for interleaved Data/Zero descriptors,
+    /// rejection of overlapping target ranges within an entry (R3-01), FlushedFileOffset/LastFileOffset
     /// file-length invariants, and two-step single-slot flushed LogGuid retirement (SR-08).
     /// </summary>
     public static int ReplayPendingVhdxLog(string vhdxPath)
@@ -2567,23 +2780,37 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
                 throw new InvalidDataException(
                     $"VHDX '{fullPath}' redo log entry seq={entry.SequenceNumber} has file offsets exceeding replay ceiling 0x{replayFileCeiling:X}.");
             }
-            foreach (var sec in entry.Sectors)
+
+            var entryDescs = GetOrderedDescriptors(entry);
+            var ranges = new List<(ulong Start, ulong End)>(entryDescs.Count);
+            foreach (var desc in entryDescs)
             {
-                if (sec.FileOffset < OneMiB || sec.FileOffset > replayFileCeiling || LogSectorSize > replayFileCeiling - sec.FileOffset)
+                if (desc.ByteLength == 0
+                    || (desc.ByteLength & (LogSectorSize - 1)) != 0
+                    || (desc.FileOffset & (LogSectorSize - 1)) != 0
+                    || desc.FileOffset < OneMiB
+                    || desc.FileOffset > replayFileCeiling
+                    || desc.ByteLength > replayFileCeiling - desc.FileOffset)
                 {
                     throw new InvalidDataException(
-                        $"VHDX '{fullPath}' redo log data descriptor offset 0x{sec.FileOffset:X} lies outside valid replay bounds [0x{OneMiB:X}..0x{replayFileCeiling:X}].");
+                        $"VHDX '{fullPath}' redo log {desc.Kind} descriptor [0x{desc.FileOffset:X}+0x{desc.ByteLength:X}] lies outside valid replay bounds [0x{OneMiB:X}..0x{replayFileCeiling:X}].");
                 }
+                ranges.Add((desc.FileOffset, checked(desc.FileOffset + desc.ByteLength)));
             }
-            if (entry.ZeroRanges is not null)
+
+            // R3-01: Reject overlapping target ranges within a single log entry BEFORE mutating any byte on disk!
+            ranges.Sort((a, b) =>
             {
-                foreach (var zr in entry.ZeroRanges)
+                var cmp = a.Start.CompareTo(b.Start);
+                return cmp != 0 ? cmp : a.End.CompareTo(b.End);
+            });
+            for (var i = 1; i < ranges.Count; i++)
+            {
+                if (ranges[i - 1].End > ranges[i].Start)
                 {
-                    if (zr.FileOffset < OneMiB || zr.FileOffset > replayFileCeiling || zr.ZeroLength > replayFileCeiling - zr.FileOffset)
-                    {
-                        throw new InvalidDataException(
-                            $"VHDX '{fullPath}' redo log zero descriptor [0x{zr.FileOffset:X}+0x{zr.ZeroLength:X}] lies outside valid replay bounds [0x{OneMiB:X}..0x{replayFileCeiling:X}].");
-                    }
+                    throw new InvalidDataException(
+                        $"VHDX '{fullPath}' redo log entry seq={entry.SequenceNumber} contains overlapping descriptor target ranges " +
+                        $"[0x{ranges[i - 1].Start:X}..0x{ranges[i - 1].End:X}) and [0x{ranges[i].Start:X}..0x{ranges[i].End:X}); refusing unsafe replay (R3-01).");
                 }
             }
         }
@@ -2594,25 +2821,26 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             stream.SetLength(checked((long)replayFileCeiling));
         }
 
+        // R3-01: Replay descriptors in EXACT original entry order (never regroup Data before Zero!).
         var replayedOps = 0;
         byte[]? zeroBuf = null;
         foreach (var entry in ordered)
         {
-            foreach (var sec in entry.Sectors)
+            foreach (var desc in GetOrderedDescriptors(entry))
             {
-                disk.WriteExactFile(sec.FileOffset, sec.Sector4K);
-                replayedOps++;
-            }
-            if (entry.ZeroRanges is { Count: > 0 })
-            {
-                zeroBuf ??= new byte[64 * 1024];
-                foreach (var zr in entry.ZeroRanges)
+                if (desc.Kind == VhdxLogDescriptorKind.Data)
                 {
+                    disk.WriteExactFile(desc.FileOffset, desc.Sector4K!);
+                    replayedOps++;
+                }
+                else
+                {
+                    zeroBuf ??= new byte[64 * 1024];
                     ulong written = 0;
-                    while (written < zr.ZeroLength)
+                    while (written < desc.ByteLength)
                     {
-                        var chunk = (int)Math.Min((ulong)zeroBuf.Length, zr.ZeroLength - written);
-                        disk.WriteExactFile(zr.FileOffset + written, zeroBuf.AsSpan(0, chunk));
+                        var chunk = (int)Math.Min((ulong)zeroBuf.Length, desc.ByteLength - written);
+                        disk.WriteExactFile(desc.FileOffset + written, zeroBuf.AsSpan(0, chunk));
                         written += (ulong)chunk;
                     }
                     replayedOps++;
@@ -2624,6 +2852,28 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         // Two-step single-slot flushed retirement of LogGuid -> Guid.Empty
         disk.WriteDualHeaders(disk.ActiveHeader.FileWriteGuid, disk.ActiveHeader.DataWriteGuid, Guid.Empty);
         return replayedOps;
+    }
+
+    private static IReadOnlyList<VhdxLogDescriptor> GetOrderedDescriptors(VhdxParsedLogEntry entry)
+    {
+        if (entry.Descriptors is not null)
+        {
+            return entry.Descriptors;
+        }
+
+        var fallback = new List<VhdxLogDescriptor>(entry.Sectors.Count + (entry.ZeroRanges?.Count ?? 0));
+        foreach (var s in entry.Sectors)
+        {
+            fallback.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Data, s.FileOffset, LogSectorSize, s.Sector4K));
+        }
+        if (entry.ZeroRanges is not null)
+        {
+            foreach (var z in entry.ZeroRanges)
+            {
+                fallback.Add(new VhdxLogDescriptor(VhdxLogDescriptorKind.Zero, z.FileOffset, z.ZeroLength, null));
+            }
+        }
+        return fallback;
     }
 
     /// <summary>
@@ -2822,6 +3072,17 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             throw new InvalidDataException($"Invalid VHDX metadata entry count: {entryCount}.");
         }
 
+        // SR-10: [MS-VHDX] 2.6.1 Metadata Table Header reserved bytes [8..9] and [12..31] MUST be 0.
+        var headerReservedNonZero = tableBuf[8] != 0 || tableBuf[9] != 0;
+        for (var r = 12; !headerReservedNonZero && r < 32; r++)
+        {
+            if (tableBuf[r] != 0)
+            {
+                headerReservedNonZero = true;
+            }
+        }
+        _metadataTableHeaderReservedNonZero = headerReservedNonZero;
+
         var list = new List<VhdxMetadataEntry>(entryCount);
         for (var i = 0; i < entryCount; i++)
         {
@@ -2830,13 +3091,16 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
             var relOff = BinaryPrimitives.ReadUInt32LittleEndian(tableBuf.AsSpan(off + 16, 4));
             var length = BinaryPrimitives.ReadUInt32LittleEndian(tableBuf.AsSpan(off + 20, 4));
             var flags = BinaryPrimitives.ReadUInt32LittleEndian(tableBuf.AsSpan(off + 24, 4));
+            var reserved2 = BinaryPrimitives.ReadUInt32LittleEndian(tableBuf.AsSpan(off + 28, 4));
             list.Add(new VhdxMetadataEntry(
                 ItemId: itemId,
                 RelativeOffset: relOff,
                 Length: length,
                 IsUser: (flags & 0x1u) != 0,
                 IsVirtualDisk: (flags & 0x2u) != 0,
-                IsRequired: (flags & 0x4u) != 0));
+                IsRequired: (flags & 0x4u) != 0,
+                RawFlags: flags,
+                Reserved2: reserved2));
         }
         return list;
     }

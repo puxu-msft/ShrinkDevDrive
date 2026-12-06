@@ -47,7 +47,9 @@ public sealed record VhdxMetadataEntry(
     uint Length,
     bool IsUser,
     bool IsVirtualDisk,
-    bool IsRequired);
+    bool IsRequired,
+    uint RawFlags = 0,
+    uint Reserved2 = 0);
 
 public sealed record VhdxBatBlockMapping(
     ulong PayloadBlockIndex,
@@ -138,6 +140,21 @@ public sealed record VhdxLogZeroRange(
     ulong FileOffset,
     ulong ZeroLength);
 
+public enum VhdxLogDescriptorKind
+{
+    Data = 1,
+    Zero = 2
+}
+
+/// <summary>
+/// Ordered [MS-VHDX] 2.3.2 log descriptor preserving exact on-disk sequence of Data ("desc") and Zero ("zero") operations (R3-01).
+/// </summary>
+public sealed record VhdxLogDescriptor(
+    VhdxLogDescriptorKind Kind,
+    ulong FileOffset,
+    ulong ByteLength,
+    byte[]? Sector4K = null);
+
 public sealed record VhdxParsedLogEntry(
     ulong LogRegionOffset,
     uint EntryLength,
@@ -148,4 +165,5 @@ public sealed record VhdxParsedLogEntry(
     ulong LastFileOffset,
     bool IsChecksumValid,
     IReadOnlyList<VhdxLogSectorUpdate> Sectors,
-    IReadOnlyList<VhdxLogZeroRange>? ZeroRanges = null);
+    IReadOnlyList<VhdxLogZeroRange>? ZeroRanges = null,
+    IReadOnlyList<VhdxLogDescriptor>? Descriptors = null);

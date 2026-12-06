@@ -34,10 +34,11 @@ public static class VhdxChecksums
     public static uint UpdateCrc32C(uint crc, ReadOnlySpan<byte> data)
     {
         var offset = 0;
+        var len = data.Length;
         if (Sse42.X64.IsSupported)
         {
             ulong acc = crc;
-            while (offset + 8 <= data.Length)
+            while (len - offset >= 8)
             {
                 acc = Sse42.X64.Crc32(acc, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8)));
                 offset += 8;
@@ -47,19 +48,19 @@ public static class VhdxChecksums
 
         if (Sse42.IsSupported)
         {
-            while (offset + 4 <= data.Length)
+            while (len - offset >= 4)
             {
                 crc = Sse42.Crc32(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)));
                 offset += 4;
             }
-            while (offset < data.Length)
+            while (offset < len)
             {
                 crc = Sse42.Crc32(crc, data[offset++]);
             }
             return crc;
         }
 
-        for (; offset < data.Length; offset++)
+        for (; offset < len; offset++)
         {
             crc = Table[(crc ^ data[offset]) & 0xFF] ^ (crc >> 8);
         }

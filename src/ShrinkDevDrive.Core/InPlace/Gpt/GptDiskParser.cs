@@ -151,10 +151,12 @@ public static class GptDiskParser
             var expectedPmbrSize = layout.TotalSectors > 0
                 ? (uint)Math.Min(0xFFFF_FFFFUL, layout.TotalSectors - 1)
                 : 0u;
-            if (pmbr.SizeInLba == 0 || (pmbr.SizeInLba != expectedPmbrSize && pmbr.SizeInLba != 0xFFFF_FFFFu))
+            // SR-09: Per UEFI 2.10 PMBR specification, SizeInLba MUST be exact min(LastLba, 0xFFFFFFFF);
+            // small disks (< 2 TiB) MUST NOT use 0xFFFFFFFF!
+            if (pmbr.SizeInLba == 0 || pmbr.SizeInLba != expectedPmbrSize)
             {
                 errors.Add(
-                    $"Invalid Protective MBR SizeInLba 0x{pmbr.SizeInLba:X8} (expected 0x{expectedPmbrSize:X8} covering disk or 0xFFFFFFFF per UEFI GPT specification, SR-09).");
+                    $"Invalid Protective MBR SizeInLba 0x{pmbr.SizeInLba:X8} (expected exact 0x{expectedPmbrSize:X8} = min(LastLba, 0xFFFFFFFF) per UEFI 2.10 specification, SR-09).");
             }
         }
 
