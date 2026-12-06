@@ -2077,12 +2077,26 @@ public sealed class ReFsInPlaceShrinker
 
                     if (File.Exists(journalPath))
                     {
+                        var expectedIsoWalMinLen = Math.Max(resumeCheckpoint.UndoJournalValidLengthBytes, resumeCheckpoint.RequiredUndoJournalLengthBytes);
                         journal = UndoJournal.OpenForAppend(
                             journalPath,
                             workingVhdxPath,
-                            expectedValidLength: resumeCheckpoint.UndoJournalValidLengthBytes,
+                            expectedValidLength: expectedIsoWalMinLen,
                             expectedTargetFileIdentity: targetFileIdentity,
-                            expectedTransactionId: resumeCheckpoint.TransactionId);
+                            expectedTransactionId: resumeCheckpoint.TransactionId,
+                            onBeforeUnsealPauseSeal: unsealedLen =>
+                            {
+                                var baseCp = activeCheckpoint ?? resumeCheckpoint;
+                                var unsealedCp = baseCp with
+                                {
+                                    UndoJournalValidLengthBytes = unsealedLen,
+                                    RequiredUndoJournalLengthBytes = unsealedLen,
+                                    UpdatedUtc = DateTimeOffset.UtcNow
+                                };
+                                ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, unsealedCp);
+                                activeCheckpoint = unsealedCp;
+                                walWatermarkTracker.ResetAfterUnseal(unsealedLen);
+                            });
                         if (journal.ExpectedPostFileWriteGuid != Guid.Empty) allowedTxFileWriteGuid = journal.ExpectedPostFileWriteGuid;
                         if (journal.ExpectedPostDataWriteGuid != Guid.Empty) allowedTxDataWriteGuid = journal.ExpectedPostDataWriteGuid;
                         if (journal.AllowedMaxSequenceNumber > 0) allowedMaxSequenceNumber = journal.AllowedMaxSequenceNumber;
@@ -2130,7 +2144,20 @@ public sealed class ReFsInPlaceShrinker
                         workingVhdxPath,
                         expectedValidLength: expectedWalMinLen,
                         expectedTargetFileIdentity: targetFileIdentity,
-                        expectedTransactionId: resumeCheckpoint.TransactionId);
+                        expectedTransactionId: resumeCheckpoint.TransactionId,
+                        onBeforeUnsealPauseSeal: unsealedLen =>
+                        {
+                            var baseCp = activeCheckpoint ?? resumeCheckpoint;
+                            var unsealedCp = baseCp with
+                            {
+                                UndoJournalValidLengthBytes = unsealedLen,
+                                RequiredUndoJournalLengthBytes = unsealedLen,
+                                UpdatedUtc = DateTimeOffset.UtcNow
+                            };
+                            ShrinkResumeCheckpoint.SaveAtomic(checkpointPath, unsealedCp);
+                            activeCheckpoint = unsealedCp;
+                            walWatermarkTracker.ResetAfterUnseal(unsealedLen);
+                        });
                     if (journal.ExpectedPostFileWriteGuid != Guid.Empty) allowedTxFileWriteGuid = journal.ExpectedPostFileWriteGuid;
                     if (journal.ExpectedPostDataWriteGuid != Guid.Empty) allowedTxDataWriteGuid = journal.ExpectedPostDataWriteGuid;
                     if (journal.AllowedMaxSequenceNumber > 0) allowedMaxSequenceNumber = journal.AllowedMaxSequenceNumber;
@@ -2314,7 +2341,7 @@ public sealed class ReFsInPlaceShrinker
                         originalVirtualDiskSizeBytes: resumeCheckpoint?.OriginalVirtualDiskSizeBytes ?? vhdx.VirtualDiskSizeBytes,
                         originalHostFileSizeBytes: originalHostSize,
                         createdUtc: createdUtc,
-                        resumeCheckpoint: resumeCheckpoint,
+                        resumeCheckpoint: activeCheckpoint ?? resumeCheckpoint,
                         checkpointIntervalOverride: stage1CheckpointIntervalContainers,
                         pauseToken: pauseToken,
                         cancellationToken: ct,
@@ -3365,6 +3392,11 @@ public sealed class ReFsInPlaceShrinker
                 if (requiredBytes <= cur) return;
             }
             while (Interlocked.CompareExchange(ref _maxRequiredWalBytes, requiredBytes, cur) != cur);
+        }
+
+        public void ResetAfterUnseal(long unsealedPayloadBytes)
+        {
+            Volatile.Write(ref _maxRequiredWalBytes, Math.Max(0L, unsealedPayloadBytes));
         }
     }
 

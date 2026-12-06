@@ -347,7 +347,8 @@ public sealed class UndoJournal : IDisposable
         string expectedTargetVhdxPath,
         long? expectedValidLength = null,
         FileIdentityInfo expectedTargetFileIdentity = default,
-        Guid expectedTransactionId = default)
+        Guid expectedTransactionId = default,
+        Action<long>? onBeforeUnsealPauseSeal = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedTargetVhdxPath);
@@ -415,6 +416,12 @@ public sealed class UndoJournal : IDisposable
                 ? scan.SealStartOffset.Value
                 : scan.LastValidOffset;
             var hadIncompleteTail = !scan.IsSealed && scan.LastValidOffset < stream.Length;
+            if (scan.IsSealed && scan.SealStartOffset.HasValue)
+            {
+                // Persist lowered unsealed payload watermark BEFORE stripping the 28-byte pause SDDEND seal
+                // so a crash or pre-write rollback between unseal and next WAL append remains consistent (SR-22).
+                onBeforeUnsealPauseSeal?.Invoke(resumeAppendOffset);
+            }
             if (resumeAppendOffset < stream.Length)
             {
                 // Safely remove either an incomplete trailing frame OR a Stage 1 pause SDDEND seal before appending

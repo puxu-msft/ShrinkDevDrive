@@ -2746,6 +2746,16 @@ public sealed class RecoveryService : IRecoveryService
                     $"RestoreIsolatedCheckpoint verification failed for '{originalPath}': restored file identity ({restoredId}) does not match anchor identity ({cp.TargetFileIdentity}). Anchor preserved.");
             }
         }
+        else if (!string.IsNullOrWhiteSpace(cp.IsolatedWorkingVhdxPath))
+        {
+            // R4-01: File may already be at originalPath after an earlier rename whose parent directory flush failed;
+            // durably flush parent directory metadata BEFORE deleting the preserved Stage1IsolatingTarget anchor!
+            var originalDir = Path.GetDirectoryName(originalPath);
+            if (!string.IsNullOrEmpty(originalDir))
+            {
+                FileIdentityHelper.FlushDirectoryMetadataOrThrow(originalDir);
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(cp.UndoJournalPath) && File.Exists(cp.UndoJournalPath))
         {

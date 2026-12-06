@@ -2202,6 +2202,17 @@ public sealed class VhdxRawDisk : IVirtualBlockDevice, IHostOffsetResolvableDevi
         {
             throw new ArgumentException("LogGuid must be non-zero.", nameof(logGuid));
         }
+        var zeros = new byte[Math.Min(_activeHeader.LogLength, 64u * 1024u)];
+        ulong remaining = _activeHeader.LogLength;
+        ulong offset = _activeHeader.LogOffset;
+        while (remaining > 0)
+        {
+            var chunk = (int)Math.Min((ulong)zeros.Length, remaining);
+            WriteExactFile(offset, zeros.AsSpan(0, chunk));
+            offset += (ulong)chunk;
+            remaining -= (ulong)chunk;
+        }
+        _stream.Flush(flushToDisk: true);
         WriteDualHeaders(_activeHeader.FileWriteGuid, _activeHeader.DataWriteGuid, logGuid);
     }
 

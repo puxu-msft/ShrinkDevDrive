@@ -2804,7 +2804,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             {
                 try
                 {
-                    mountedDisks = QueryMountedFileBackedVirtualDisksNative();
+                    try
+                    {
+                        mountedDisks = QueryMountedFileBackedVirtualDisksNative();
+                    }
+                    catch
+                    {
+                        // Retry WMI COM once on transient Storage WMI refresh contention before falling back to CIM.
+                        Thread.Sleep(150);
+                        mountedDisks = QueryMountedFileBackedVirtualDisksNative();
+                    }
                 }
                 catch (Exception wmiEx)
                 {
@@ -2885,6 +2894,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     while (true)
                     {
                         hr = enumerator.Next(nextTimeoutMs, 1, objects, out var returned);
+                        if (hr == 0x00040004) // WBEM_S_TIMEDOUT
+                        {
+                            throw new TimeoutException("WMI MSFT_Disk enumeration timed out.");
+                        }
                         if (hr != wbemNoError && hr != wbemFalse)
                         {
                             Marshal.ThrowExceptionForHR(hr);
@@ -3317,29 +3330,36 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 candidatePath = Path.GetFullPath(trimmed);
             }
 
-            // Walk upward to the nearest existing file or ancestor directory (supports uncreated staging dirs!)
+            // Walk upward to the nearest existing file or ancestor directory (supports uncreated staging dirs and
+            // avoids TOCTOU failures if a concurrent non-reparse file vanishes or enters STATUS_DELETE_PENDING
+            // between GetFileAttributesW and CreateFileW while keeping dangling reparse points strictly fail-closed!).
             var existingProbe = candidatePath;
-            uint probeAttrs = Kernel32Native.GetFileAttributesW(LongPathHelper.ToExtendedPath(existingProbe));
-            while (probeAttrs == uint.MaxValue)
+            for (var depth = 0; depth < 64; depth++)
             {
-                if (stopRoot is not null && string.Equals(EnsureTrailingBackslash(existingProbe), stopRoot, StringComparison.OrdinalIgnoreCase))
+                uint probeAttrs = Kernel32Native.GetFileAttributesW(LongPathHelper.ToExtendedPath(existingProbe));
+                while (probeAttrs == uint.MaxValue)
+                {
+                    if (stopRoot is not null && string.Equals(EnsureTrailingBackslash(existingProbe), stopRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+
+                    var parent = GetParentDirectoryPreservingVolumePrefix(existingProbe, stopRoot);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, existingProbe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+
+                    existingProbe = parent;
+                    probeAttrs = Kernel32Native.GetFileAttributesW(LongPathHelper.ToExtendedPath(existingProbe));
+                }
+
+                if (probeAttrs == uint.MaxValue)
                 {
                     break;
                 }
 
-                var parent = GetParentDirectoryPreservingVolumePrefix(existingProbe, stopRoot);
-                if (string.IsNullOrEmpty(parent) || string.Equals(parent, existingProbe, StringComparison.OrdinalIgnoreCase))
-                {
-                    break;
-                }
-
-                existingProbe = parent;
-                probeAttrs = Kernel32Native.GetFileAttributesW(LongPathHelper.ToExtendedPath(existingProbe));
-            }
-
-            // 1. Authoritative handle-based resolution via GetFinalPathNameByHandleW(VOLUME_NAME_GUID)
-            if (probeAttrs != uint.MaxValue)
-            {
+                // 1. Authoritative handle-based resolution via GetFinalPathNameByHandleW(VOLUME_NAME_GUID)
                 var extendedProbe = LongPathHelper.ToExtendedPath(existingProbe);
                 using var handle = Kernel32Native.CreateFileW(
                     extendedProbe,
@@ -3367,7 +3387,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 else if ((probeAttrs & Kernel32Native.FileAttributeReparsePoint) != 0)
                 {
                     // SR-17: Dangling or unreadable reparse point / junction — DO NOT fall back to GetVolumePathNameW
-                    // which would report the link's own host volume instead of the unresolved target!
+                    // or parent directory which would report the link's own host volume instead of the unresolved target!
                     var err = Marshal.GetLastWin32Error();
                     return new UnderlyingVolumeResolution(
                         false,
@@ -3396,6 +3416,26 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                         }
                     }
                 }
+
+                // 3. Regular non-reparse file/dir vanished or entered STATUS_DELETE_PENDING mid-probe:
+                //    A non-reparse entry cannot cross volume boundaries, so stepping up to its parent directory is exact.
+                if ((probeAttrs & Kernel32Native.FileAttributeReparsePoint) != 0)
+                {
+                    break;
+                }
+
+                if (stopRoot is not null && string.Equals(EnsureTrailingBackslash(existingProbe), stopRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                var nextParent = GetParentDirectoryPreservingVolumePrefix(existingProbe, stopRoot);
+                if (string.IsNullOrEmpty(nextParent) || string.Equals(nextParent, existingProbe, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                existingProbe = nextParent;
             }
 
             return new UnderlyingVolumeResolution(false, null, null, $"Could not resolve underlying volume GUID for '{path}'.");

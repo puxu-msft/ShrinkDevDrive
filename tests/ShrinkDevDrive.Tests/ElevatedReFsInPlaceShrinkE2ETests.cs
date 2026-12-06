@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -13,12 +14,14 @@ using ShrinkDevDrive.Core.VirtualDisk;
 using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Core.Workflows;
 using ShrinkDevDrive.Tests.Infrastructure;
+using Xunit.Abstractions;
 
 namespace ShrinkDevDrive.Tests;
 
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
-public sealed class ElevatedReFsInPlaceShrinkE2ETests
+public sealed class ElevatedReFsInPlaceShrinkE2ETests(ITestOutputHelper output)
 {
+    private readonly ITestOutputHelper _output = output;
     private const ulong MiB = 1024UL * 1024UL;
     private const ulong GiB = 1024UL * MiB;
     private const ulong TiB = 1024UL * GiB;
@@ -670,6 +673,250 @@ public sealed class ElevatedReFsInPlaceShrinkE2ETests
             FileIdentityHelper.ActiveTransactionIndexDirectoryOverrideForTest = prevActiveTxOverride;
         }
     }
+
+    [ElevatedFact]
+    public void VhdxRedoLog_MultiCommitRingAndNativeVhdmpVerification_SucceedsEndToEnd()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-Vhdmp-MultiCommitRing");
+        var vhdxPath = sandbox.GetVhdxPath("refs-2g-ring-multi.vhdx");
+        var mountInit = sandbox.CreateFolderMountPoint("mnt-ring-init");
+        var testStartUtc = DateTime.UtcNow;
+
+        string hashA;
+        string hashB;
+
+        // Part 1: Real 2 GiB ReFS 3.14 VHDX — multi-commit single-session circular [MS-VHDX] redo log
+        // with simulated power loss right after 2nd ring entry is flushed (before target sector write),
+        // then direct replay by native Windows 11 vhdmp.sys + RW refs.sys verification!
+        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2 * GiB, Dynamic: true));
+        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false,
+            NoDriveLetter: true,
+            PermanentLifetime: true));
+
+        try
+        {
+            var diskNum = sandbox.WaitForDiskReady(phys);
+            var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
+                DiskNumber: diskNum,
+                FileSystemKind: TargetFileSystemKind.ReFs,
+                Label: "RingLog",
+                AllocationUnitSizeBytes: 4096,
+                AssignDriveLetter: false));
+            sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
+
+            hashA = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "ring_oracle_a.bin"), (int)(16 * MiB), seed: 8201);
+            hashB = ReFsInPlaceE2EHelpers.WriteDeterministicFile(Path.Combine(mountInit, "ring_oracle_b.bin"), (int)(16 * MiB), seed: 8202);
+
+            sandbox.VolumeService.RemoveMountPoint(mountInit);
+            sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
+        }
+        finally
+        {
+            sandbox.DetachAndWait(vhdxPath);
+        }
+
+        // Locate two 4 KiB sectors in the unallocated post-GPT-table gap inside Payload Block 0
+        // (virtual 0x10000 and 0x11000 — strictly past LBA 33 and well before Partition 1 >= 1 MiB)
+        const ulong gapVirtOff1 = 0x10000UL;
+        const ulong gapVirtOff2 = 0x11000UL;
+        ulong hostOff1;
+        ulong hostOff2;
+        var origSector2 = new byte[4096];
+        var commit1Sector1 = new byte[4096];
+        var commit2Sector1 = new byte[4096];
+        var commit2Sector2 = new byte[4096];
+        Array.Fill(commit1Sector1, (byte)0x31);
+        "SDDRING1"u8.CopyTo(commit1Sector1);
+        Array.Fill(commit2Sector1, (byte)0x32);
+        "SDDRING2"u8.CopyTo(commit2Sector1);
+        Array.Fill(commit2Sector2, (byte)0x42);
+        "SDDRINGB"u8.CopyTo(commit2Sector2);
+
+        var sessionGuid = Guid.NewGuid();
+        var writtenLogRecords = new List<(uint RingOff, uint Len, ulong Seq, Guid LogGuid)>();
+        var hitSecondRingCutPoint = false;
+
+        using (var rw = VhdxRawDisk.OpenReadWrite(vhdxPath))
+        {
+            var gpt = GptDiskParser.Parse(rw);
+            var dataPart = gpt.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+            var dataPartitionStart = dataPart.StartingOffsetBytes(gpt.LogicalSectorSizeBytes);
+            Assert.True(dataPartitionStart >= MiB, $"Expected ReFS Basic Data Partition >= 1 MiB, actual=0x{dataPartitionStart:X}.");
+            Assert.True(gapVirtOff2 + 4096UL <= dataPartitionStart);
+            Assert.True(rw.TryGetHostFileOffset(gapVirtOff1, out hostOff1));
+            Assert.True(rw.TryGetHostFileOffset(gapVirtOff2, out hostOff2));
+            Assert.Equal(0UL, hostOff1 % 4096UL);
+            Assert.Equal(0UL, hostOff2 % 4096UL);
+            rw.ReadRawHostFile(hostOff2, origSector2);
+
+            rw.OnLogEntryWrittenForTest = (off, len, seq, guid) => writtenLogRecords.Add((off, len, seq, guid));
+
+            // Commit #1 in persistent single session (activates sessionGuid, writes slot #1 at ringOff=0, applies commit1Sector1)
+            rw.CommitSectorUpdatesForTest(
+                [new VhdxLogSectorUpdate(hostOff1, commit1Sector1)],
+                keepLogSessionActive: true,
+                explicitLogGuid: sessionGuid);
+
+            Assert.True(rw.HasActiveSessionLog);
+            Assert.Equal(sessionGuid, rw.ActiveSessionLogGuid);
+            Assert.Equal(sessionGuid, rw.ActiveHeader.LogGuid);
+            Assert.Single(writtenLogRecords);
+            Assert.Equal(0u, writtenLogRecords[0].RingOff);
+            Assert.Equal(1UL, writtenLogRecords[0].Seq);
+            Assert.True(rw.LogWriteCursor >= writtenLogRecords[0].Len);
+
+            // Commit #2 in SAME session (advances ring cursor without overwriting slot #1, then simulates power loss
+            // immediately after 2nd ring entry + trailing zero terminator flush — BEFORE target sectors are updated!)
+            Assert.Throws<SimulatedProcessCrashException>(() => rw.CommitSectorUpdatesForTest(
+                [
+                    new VhdxLogSectorUpdate(hostOff1, commit2Sector1),
+                    new VhdxLogSectorUpdate(hostOff2, commit2Sector2)
+                ],
+                keepLogSessionActive: true,
+                explicitLogGuid: sessionGuid,
+                faultInjectionHook: stage =>
+                {
+                    if (stage == "VhdxLogAfterSubsequentRingAdvance")
+                    {
+                        hitSecondRingCutPoint = true;
+                        throw new SimulatedProcessCrashException("Simulated power loss right after 2nd circular ring entry flush.");
+                    }
+                }));
+        }
+
+        Assert.True(hitSecondRingCutPoint);
+        Assert.Equal(2, writtenLogRecords.Count);
+        Assert.Equal(sessionGuid, writtenLogRecords[0].LogGuid);
+        Assert.Equal(sessionGuid, writtenLogRecords[1].LogGuid);
+        Assert.Equal(1UL, writtenLogRecords[0].Seq);
+        Assert.Equal(2UL, writtenLogRecords[1].Seq);
+        Assert.Equal(writtenLogRecords[0].Len, writtenLogRecords[1].RingOff);
+
+        // Offline pre-replay assertions: HasPendingLog == true, slot #1 intact ("loge"),
+        // slot #2 intact ("loge"), and target sectors STILL hold pre-Commit-#2 contents!
+        using (var roBefore = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            Assert.True(roBefore.HasPendingLog);
+            Assert.Equal(sessionGuid, roBefore.ActiveHeader.LogGuid);
+
+            var slot1Sig = new byte[4];
+            var slot2Sig = new byte[4];
+            roBefore.ReadRawHostFile(roBefore.ActiveHeader.LogOffset + writtenLogRecords[0].RingOff, slot1Sig);
+            roBefore.ReadRawHostFile(roBefore.ActiveHeader.LogOffset + writtenLogRecords[1].RingOff, slot2Sig);
+            Assert.Equal("loge"u8.ToArray(), slot1Sig);
+            Assert.Equal("loge"u8.ToArray(), slot2Sig);
+
+            var preTarget1 = new byte[4096];
+            var preTarget2 = new byte[4096];
+            roBefore.ReadRawHostFile(hostOff1, preTarget1);
+            roBefore.ReadRawHostFile(hostOff2, preTarget2);
+            Assert.Equal(commit1Sector1, preTarget1);
+            Assert.Equal(origSector2, preTarget2);
+        }
+
+        // Hand directly to real Windows 11 vhdmp.sys (AttachVirtualDisk RW) + verify refs.sys mount & SHA-256!
+        var mountAfter = sandbox.CreateFolderMountPoint("mnt-ring-after");
+        var volAfter = sandbox.AttachAndWaitForVolume(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false,
+            NoDriveLetter: true,
+            PermanentLifetime: true), queryDevDrive: false);
+        try
+        {
+            Assert.Equal("ReFS", volAfter.FileSystem);
+            Assert.Equal("RingLog", volAfter.Label);
+
+            sandbox.AddMountPointAndWait(mountAfter, volAfter.VolumeGuidPath);
+            Assert.Equal(hashA, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "ring_oracle_a.bin")));
+            Assert.Equal(hashB, ReFsInPlaceE2EHelpers.ComputeFileSha256(Path.Combine(mountAfter, "ring_oracle_b.bin")));
+
+            var postPath = Path.Combine(mountAfter, "post_ring_replay.bin");
+            var postHash = ReFsInPlaceE2EHelpers.WriteDeterministicFile(postPath, (int)(8 * MiB), seed: 8299);
+            Assert.Equal(postHash, ReFsInPlaceE2EHelpers.ComputeFileSha256(postPath));
+
+            sandbox.VolumeService.RemoveMountPoint(mountAfter);
+            sandbox.VolumeService.FlushAndDismountVolume(volAfter.VolumeGuidPath);
+        }
+        finally
+        {
+            sandbox.DetachAndWait(vhdxPath);
+        }
+
+        // Offline post-detach assertions: vhdmp.sys retired LogGuid == Empty, ACTUALLY replayed 2nd ring entry
+        // onto both target host sectors, and 13-tree ReFS Merkle checksum audit passes with 0 failures!
+        using (var roAfter = VhdxRawDisk.OpenReadOnly(vhdxPath))
+        {
+            Assert.False(roAfter.HasPendingLog);
+            Assert.Equal(Guid.Empty, roAfter.ActiveHeader.LogGuid);
+
+            var postTarget1 = new byte[4096];
+            var postTarget2 = new byte[4096];
+            roAfter.ReadRawHostFile(hostOff1, postTarget1);
+            roAfter.ReadRawHostFile(hostOff2, postTarget2);
+            Assert.Equal(commit2Sector1, postTarget1);
+            Assert.Equal(commit2Sector2, postTarget2);
+
+            var gptAfter = GptDiskParser.Parse(roAfter);
+            Assert.Empty(GptDiskParser.ValidateForWrite(gptAfter));
+            var partAfter = gptAfter.Partitions.First(p => p.PartitionTypeGuid == GptDiskLayout.BasicDataPartitionTypeGuid);
+            var snapAfter = new ReFsVolumeReader(
+                roAfter,
+                partAfter.StartingOffsetBytes(gptAfter.LogicalSectorSizeBytes),
+                partAfter.LengthBytes(gptAfter.LogicalSectorSizeBytes)).ReadSnapshot(traverseAllTrees: true, strictChecksumMode: true);
+            Assert.True(snapAfter.IsValidAndComplete);
+            Assert.Equal(0, snapAfter.TotalChecksumsFailed);
+            Assert.True(snapAfter.ContainerTablesMatch);
+        }
+
+        var refsErrors = ReFsInPlaceE2EHelpers.QueryRecentReFsErrorEvents(testStartUtc);
+        Assert.True(string.IsNullOrWhiteSpace(refsErrors), $"Unexpected ReFS driver errors logged:\n{refsErrors}");
+
+        // Part 2 (Control Experiment): Write non-zero Header.LogGuid with an EMPTY Log Region (zero matching entries)
+        // and observe real Windows 11 vhdmp.sys behavior cleanly without brittle driver assumptions.
+        var probeVhdxPath = sandbox.GetVhdxPath("vhdmp-control-nonzero-guid-empty-log.vhdx");
+        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(probeVhdxPath, 128 * MiB, Dynamic: true));
+        var probeGuid = Guid.NewGuid();
+        using (var probeRw = VhdxRawDisk.OpenReadWrite(probeVhdxPath))
+        {
+            probeRw.WriteNonZeroLogGuidWithEmptyLogRegionForVhdmpProbeOnly(probeGuid);
+        }
+
+        using (var probeRoBefore = VhdxRawDisk.OpenReadOnly(probeVhdxPath))
+        {
+            Assert.True(probeRoBefore.HasPendingLog);
+            Assert.Equal(probeGuid, probeRoBefore.ActiveHeader.LogGuid);
+            var logStart = new byte[4];
+            probeRoBefore.ReadRawHostFile(probeRoBefore.ActiveHeader.LogOffset, logStart);
+            Assert.Equal(new byte[4], logStart);
+        }
+
+        string controlOutcome;
+        try
+        {
+            var probePhys = sandbox.VhdxService.Attach(probeVhdxPath, new VirtualDiskAttachOptions(
+                ReadOnly: false,
+                NoDriveLetter: true,
+                PermanentLifetime: true));
+            sandbox.DetachAndWait(probeVhdxPath);
+            using var probeRoAfter = VhdxRawDisk.OpenReadOnly(probeVhdxPath);
+            controlOutcome = $"ACCEPTED_BY_VHDMP (phys={probePhys}, postDetachHasPendingLog={probeRoAfter.HasPendingLog}, postLogGuid={probeRoAfter.ActiveHeader.LogGuid})";
+        }
+        catch (Exception ex)
+        {
+            var win32Code = (ex as Win32Exception)?.NativeErrorCode
+                ?? (ex.InnerException as Win32Exception)?.NativeErrorCode;
+            controlOutcome = $"REJECTED_BY_VHDMP (exception={ex.GetType().Name}, win32={win32Code?.ToString() ?? "n/a"}, message={ex.Message})";
+        }
+        finally
+        {
+            sandbox.TryDetachAndWait(probeVhdxPath);
+        }
+
+        Assert.Null(sandbox.VhdxService.TryGetPhysicalPath(probeVhdxPath));
+        var diagLine = $"[VHDMP-CONTROL-EXPERIMENT] NonZeroLogGuid+EmptyLogRegion => {controlOutcome}";
+        _output.WriteLine(diagLine);
+        Console.WriteLine(diagLine);
+    }
 }
 
 [Trait(TestLayers.TraitName, TestLayers.ElevatedE2E)]
@@ -993,10 +1240,10 @@ public sealed class ElevatedReFsInPlaceResilienceE2ETests
                 AssignDriveLetter: false));
             sandbox.AddMountPointAndWait(mountInit, vol.VolumeGuidPath);
 
-            // Fill first ~1.625 GiB with temporary filler files (keeping peak utilization ~55% so refs.sys
-            // never spills user data into tail FlagSystemFixed band 62) so retained files land in high region (>= 2 GiB).
+            // Fill first ~1.75 GiB with temporary filler files (keeping peak utilization ~60% so refs.sys
+            // never spills user data into tail FlagSystemFixed band 62) so all 4 retained files land in high region (>= 2 GiB).
             var fillers = new List<string>();
-            for (var i = 0; i < 26; i++)
+            for (var i = 0; i < 28; i++)
             {
                 var fp = Path.Combine(mountInit, $"filler_{i:D2}.bin");
                 ReFsInPlaceE2EHelpers.WriteDeterministicFile(fp, (int)(64 * MiB), seed: 5100 + i);

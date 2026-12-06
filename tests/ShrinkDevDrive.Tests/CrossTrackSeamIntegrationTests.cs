@@ -1024,6 +1024,218 @@ public sealed class CrossTrackSeamIntegrationTests : IDisposable
         Assert.Contains(volGuid, capturedWorkerDetach.BoundVolumeGuidPaths!);
     }
 
+    [Fact]
+    [Trait(TestLayers.TraitName, TestLayers.Integration)]
+    public void Seam7_Round4CrossTrack_PreGuidRejectPauseUnsealWatermarkAndR401RestoreDirFlush()
+    {
+        // 1. Track B RecoveryService MUST fail closed (Scan + pre-detach RollbackUndoJournal) on Track A's missing pre-GUID Stage 1 WAL!
+        var vhdxPreGuid = Path.Combine(_tempDir, "seam7-missing-preguid.vhdx");
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPreGuid, 128UL * 1024 * 1024, Dynamic: true));
+        var origBytes = File.ReadAllBytes(vhdxPreGuid);
+        var fidPreGuid = FileIdentityHelper.GetRequiredFromPath(vhdxPreGuid);
+        var walPreGuid = vhdxPreGuid + UndoJournal.DefaultFileExtension;
+        using (var j = UndoJournal.Create(
+            walPreGuid,
+            (ulong)origBytes.Length,
+            targetVhdxPath: vhdxPreGuid,
+            targetFileIdentity: fidPreGuid,
+            preFileWriteGuid: Guid.Empty,
+            preDataWriteGuid: Guid.Empty,
+            autoCapturePreGeneration: false))
+        {
+            j.RecordPreImage(4096, origBytes.AsSpan(4096, 512));
+            j.Flush();
+        }
+
+        var attachedPreGuidStub = new AttachedTrackingVirtualDiskService(vhdxPreGuid);
+        var recPreGuid = new RecoveryService(vhdx: attachedPreGuidStub);
+        var scanPreGuid = recPreGuid.Scan(walPreGuid);
+        var discPreGuid = Assert.Single(scanPreGuid.UndoJournalsOrEmpty);
+        Assert.True(discPreGuid.NeedsManualReview);
+        Assert.False(discPreGuid.NeedsRollback);
+        Assert.Throws<InvalidOperationException>(() => recPreGuid.RollbackUndoJournal(walPreGuid));
+        Assert.Equal(0, attachedPreGuidStub.DetachCallCount);
+
+        // 2. Pause SDDEND seal -> OpenForAppend unseals via onBeforeUnsealPauseSeal callback -> checkpoint watermark
+        //    lowers atomically BEFORE stripping 28-byte seal so RecoveryService & WalWatermarkTracker stay consistent!
+        var vhdxPause = Path.Combine(_tempDir, "seam7-pause-unseal.vhdx");
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(vhdxPause, 128UL * 1024 * 1024, Dynamic: true));
+        var pauseOrigBytes = File.ReadAllBytes(vhdxPause);
+        var pauseFid = FileIdentityHelper.GetRequiredFromPath(vhdxPause);
+        var pauseTxId = Guid.NewGuid();
+        var pauseWal = vhdxPause + UndoJournal.DefaultFileExtension;
+        var pauseCpPath = ShrinkResumeCheckpoint.GetDefaultPath(vhdxPause);
+        long payloadEnd;
+        long sealedLen;
+        ulong pauseSeq;
+        Guid pauseFileGuid;
+        Guid pauseDataGuid;
+        using (var ro = VhdxRawDisk.OpenReadOnly(vhdxPause))
+        {
+            pauseSeq = ro.ActiveHeader.SequenceNumber;
+            pauseFileGuid = ro.ActiveHeader.FileWriteGuid;
+            pauseDataGuid = ro.ActiveHeader.DataWriteGuid;
+        }
+        using (var j = UndoJournal.Create(
+            pauseWal,
+            (ulong)pauseOrigBytes.Length,
+            targetVhdxPath: vhdxPause,
+            transactionId: pauseTxId,
+            targetFileIdentity: pauseFid))
+        {
+            j.RecordPreImage(4096, pauseOrigBytes.AsSpan(4096, 512));
+            payloadEnd = j.CurrentValidLengthBytes;
+            j.SealAndFlush();
+            sealedLen = j.CurrentValidLengthBytes;
+        }
+        Assert.Equal(payloadEnd + 28L, sealedLen);
+
+        var pauseCp = new ShrinkResumeCheckpoint(
+            Version: ShrinkResumeCheckpoint.CurrentVersion,
+            VhdxPath: vhdxPause,
+            TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+            ReclaimExcessMetadataPools: true,
+            ReclaimFreeLowRegionVhdxBlocks: true,
+            CompactHostVhdxFile: false,
+            UndoJournalPath: pauseWal,
+            UndoJournalValidLengthBytes: sealedLen,
+            Phase: ShrinkResumePhase.Stage1RelocatingContainers,
+            ExpectedSequenceNumber: pauseSeq,
+            ExpectedFileWriteGuid: pauseFileGuid,
+            ExpectedDataWriteGuid: pauseDataGuid,
+            ExpectedHostFileLength: (ulong)pauseOrigBytes.Length,
+            RelocationPlan: [],
+            CompletedContainerCount: 0,
+            Stage2TotalBlocksToMove: 0,
+            Stage2CompletedBlocksMoved: 0,
+            WasAlreadyAttached: false,
+            OriginalMountPaths: [],
+            WasAutoAttach: false,
+            WasTrustedDevDrive: false,
+            OriginalVirtualDiskSizeBytes: 128UL * 1024 * 1024,
+            OriginalHostFileSizeBytes: (ulong)pauseOrigBytes.Length,
+            CreatedUtc: DateTimeOffset.UtcNow,
+            UpdatedUtc: DateTimeOffset.UtcNow,
+            TransactionId: pauseTxId,
+            TargetVolumeSerial: pauseFid.VolumeSerialNumber,
+            TargetFileIdLow: pauseFid.FileIdLow,
+            TargetFileIdHigh: pauseFid.FileIdHigh,
+            RequiredUndoJournalLengthBytes: sealedLen);
+        ShrinkResumeCheckpoint.SaveAtomic(pauseCpPath, pauseCp);
+
+        var tracker = new ReFsInPlaceShrinker.WalWatermarkTracker(sealedLen);
+        long? observedCallbackLen = null;
+        using (var reopened = UndoJournal.OpenForAppend(
+            pauseWal,
+            vhdxPause,
+            expectedValidLength: sealedLen,
+            expectedTargetFileIdentity: pauseFid,
+            expectedTransactionId: pauseTxId,
+            onBeforeUnsealPauseSeal: unsealedLen =>
+            {
+                observedCallbackLen = unsealedLen;
+                // WAL still has the 28-byte seal on disk when callback runs (crash-safe ordering!)
+                Assert.Equal(sealedLen, new FileInfo(pauseWal).Length);
+                var updated = pauseCp with
+                {
+                    UndoJournalValidLengthBytes = unsealedLen,
+                    RequiredUndoJournalLengthBytes = unsealedLen,
+                    UpdatedUtc = DateTimeOffset.UtcNow
+                };
+                ShrinkResumeCheckpoint.SaveAtomic(pauseCpPath, updated);
+                tracker.ResetAfterUnseal(unsealedLen);
+            }))
+        {
+            Assert.Equal(payloadEnd, reopened.CurrentValidLengthBytes);
+        }
+        Assert.Equal(payloadEnd, observedCallbackLen);
+        Assert.Equal(payloadEnd, tracker.CurrentRequiredWalBytes);
+
+        // Even if process aborts immediately after unseal before writing any new WAL frame, RecoveryService succeeds!
+        var recPause = new RecoveryService(vhdx: new DetachedStubVirtualDiskService());
+        var scanAfterUnseal = recPause.Scan(pauseWal);
+        var discAfterUnseal = Assert.Single(scanAfterUnseal.UndoJournalsOrEmpty);
+        Assert.False(discAfterUnseal.NeedsManualReview);
+        Assert.True(discAfterUnseal.NeedsRollback);
+        Assert.Equal(1, recPause.RollbackUndoJournal(pauseWal, deleteJournalAfterRollback: true));
+        Assert.False(File.Exists(pauseCpPath));
+
+        // 3. R4-01 seam: Stage1IsolatingTarget anchor preserved after rename-back dir flush failed (file already at
+        //    originalPath while IsolatedWorkingVhdxPath is non-null) -> RestoreIsolatedCheckpoint MUST flush parent
+        //    dir before deleting anchor (preserving anchor if flush still fails)!
+        var r401Dir = Path.Combine(_tempDir, "seam7-r401");
+        Directory.CreateDirectory(r401Dir);
+        var r401Orig = Path.Combine(r401Dir, "r401-orig.vhdx");
+        new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(r401Orig, 128UL * 1024 * 1024, Dynamic: true));
+        var r401Tx = Guid.NewGuid();
+        var r401Iso = FileIdentityHelper.GetIsolatedWorkingPath(r401Orig, r401Tx);
+        var r401CpPath = ShrinkResumeCheckpoint.GetDefaultPath(r401Orig);
+        using (var ro = VhdxRawDisk.OpenReadOnly(r401Orig))
+        {
+            var r401Anchor = new ShrinkResumeCheckpoint(
+                Version: ShrinkResumeCheckpoint.CurrentVersion,
+                VhdxPath: r401Orig,
+                TargetVirtualDiskSizeBytes: 64UL * 1024 * 1024,
+                ReclaimExcessMetadataPools: true,
+                ReclaimFreeLowRegionVhdxBlocks: true,
+                CompactHostVhdxFile: false,
+                UndoJournalPath: r401Orig + UndoJournal.DefaultFileExtension,
+                UndoJournalValidLengthBytes: 0,
+                Phase: ShrinkResumePhase.Stage1IsolatingTarget,
+                ExpectedSequenceNumber: ro.ActiveHeader.SequenceNumber,
+                ExpectedFileWriteGuid: ro.ActiveHeader.FileWriteGuid,
+                ExpectedDataWriteGuid: ro.ActiveHeader.DataWriteGuid,
+                ExpectedHostFileLength: ro.HostFileSizeBytes,
+                RelocationPlan: [],
+                CompletedContainerCount: 0,
+                Stage2TotalBlocksToMove: 0,
+                Stage2CompletedBlocksMoved: 0,
+                WasAlreadyAttached: false,
+                OriginalMountPaths: [],
+                WasAutoAttach: false,
+                WasTrustedDevDrive: false,
+                OriginalVirtualDiskSizeBytes: ro.VirtualDiskSizeBytes,
+                OriginalHostFileSizeBytes: ro.HostFileSizeBytes,
+                CreatedUtc: DateTimeOffset.UtcNow,
+                UpdatedUtc: DateTimeOffset.UtcNow,
+                TransactionId: r401Tx,
+                TargetVolumeSerial: ro.FileIdentity.VolumeSerialNumber,
+                TargetFileIdLow: ro.FileIdentity.FileIdLow,
+                TargetFileIdHigh: ro.FileIdentity.FileIdHigh,
+                IsolatedWorkingVhdxPath: r401Iso);
+            ShrinkResumeCheckpoint.SaveAtomic(r401CpPath, r401Anchor);
+        }
+
+        var prevFlushOverride = FileIdentityHelper.DirectoryFlushOverrideForTest;
+        var flushAttempts = 0;
+        try
+        {
+            FileIdentityHelper.DirectoryFlushOverrideForTest = dir =>
+            {
+                if (string.Equals(Path.GetFullPath(dir), Path.GetFullPath(r401Dir), StringComparison.OrdinalIgnoreCase))
+                {
+                    flushAttempts++;
+                    return flushAttempts > 1; // Fail first flush, succeed second!
+                }
+                return true;
+            };
+
+            var recR401 = new RecoveryService(vhdx: new DetachedStubVirtualDiskService());
+            Assert.Throws<IOException>(() => recR401.RestoreIsolatedCheckpoint(r401CpPath));
+            Assert.Equal(1, flushAttempts);
+            Assert.True(File.Exists(r401CpPath), "Anchor MUST be preserved when R4-01 parent directory flush fails!");
+
+            var restoredR401 = recR401.RestoreIsolatedCheckpoint(r401CpPath);
+            Assert.Equal(Path.GetFullPath(r401Orig), Path.GetFullPath(restoredR401));
+            Assert.Equal(2, flushAttempts);
+            Assert.False(File.Exists(r401CpPath));
+        }
+        finally
+        {
+            FileIdentityHelper.DirectoryFlushOverrideForTest = prevFlushOverride;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Minimal focused test doubles
     // -------------------------------------------------------------------------

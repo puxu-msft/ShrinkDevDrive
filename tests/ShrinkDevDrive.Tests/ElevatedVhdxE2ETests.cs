@@ -534,7 +534,8 @@ public sealed class ElevatedVhdxLocksAndDismountE2ETests
             var root = doc.RootElement;
             Assert.True(root.GetProperty("isAttached").GetBoolean());
             Assert.True(root.GetProperty("anyVolumeInUse").GetBoolean());
-            Assert.True(root.GetProperty("canForceDismount").GetBoolean());
+            Assert.True(root.GetProperty("canForceDismount").GetBoolean(),
+                $"Expected canForceDismount=true. Blockers: {root.GetProperty("forceDismountSafetyBlockers")}\nRaw:\n{locksProc.StdOut}");
 
             var procs = root.GetProperty("occupyingProcesses").EnumerateArray().ToList();
             var match = procs.FirstOrDefault(p => p.GetProperty("processId").GetInt32() == holder.Id);
