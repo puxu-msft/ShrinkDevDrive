@@ -1176,7 +1176,33 @@ public sealed partial class ReFsInPlaceShrinker
             // Relocate high data container, MLog container, live ContainerAlloc container, or other system container
             if (freeLowBands.Count == 0)
             {
-                blockers.Add($"Insufficient free containers below target boundary (band < {newLastBand}) to relocate container 0x{src.ContainerId:X} from band {b}.");
+                string FormatBandDiag(ulong idx, in OldBandState s) =>
+                    $"{idx}:f{s.Flags14:X4}/a{s.AllocatedClusters}/{(s.HasBitmap ? $"bm{s.MedRowType12:X}" : s.ShortRunKind.ToString())}" +
+                    $"{(ownerMap is not null && ownerMap.HasAnyOwnerInBand(idx) ? "/own" : "")}" +
+                    $"{(caBitmaps.ContainsKey(idx * cpc) ? "/ca" : "")}" +
+                    $"{(saBitmaps.ContainsKey(idx * cpc) ? "/sa" : "")}";
+
+                var lowOcc = new List<string>();
+                for (ulong i = 1; i < newLastBand && lowOcc.Count < 32; i++)
+                {
+                    if (oldBands[i].Present && !IsProvenEmptyContainer(i, in oldBands[i]) && !IsProvenReclaimedPoolBand(i, in oldBands[i]))
+                    {
+                        lowOcc.Add(FormatBandDiag(i, in oldBands[i]));
+                    }
+                }
+
+                var highOcc = new List<string>();
+                for (ulong i = newLastBand; i < oldContainers && highOcc.Count < 32; i++)
+                {
+                    if (i != oldLastBand && oldBands[i].Present && !IsProvenEmptyContainer(i, in oldBands[i]) && !IsProvenReclaimedPoolBand(i, in oldBands[i]))
+                    {
+                        highOcc.Add(FormatBandDiag(i, in oldBands[i]));
+                    }
+                }
+
+                blockers.Add(
+                    $"Insufficient free containers below target boundary (band < {newLastBand}) to relocate container 0x{src.ContainerId:X} from band {b} " +
+                    $"(freeLow={rawFreeLowBands.Count}, neededHigh={neededRelocSlots}, lowOcc=[{string.Join(",", lowOcc)}], highOcc=[{string.Join(",", highOcc)}]).");
                 break;
             }
 
