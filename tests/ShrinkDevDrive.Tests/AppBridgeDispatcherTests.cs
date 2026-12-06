@@ -7,6 +7,7 @@ using ShrinkDevDrive.Core.InPlace.Vhdx;
 using ShrinkDevDrive.Core.Ipc;
 using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.VirtualDisk;
+using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Tests.Infrastructure;
 
 namespace ShrinkDevDrive.Tests;
@@ -54,15 +55,7 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         Assert.True(AppBridgeDispatcher.ShouldElevateCompact(reTrimBeforeCompact: true, isCurrentlyAttached: false));
         Assert.True(AppBridgeDispatcher.ShouldElevateCompact(reTrimBeforeCompact: false, isCurrentlyAttached: true));
 
-        // 1b. terminateProcess refuses protected system/self PIDs safely in-process
-        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
-            new BridgeRequest("r-term-self", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(Environment.ProcessId))),
-            IpcFrameCodec.JsonOptions));
-        var termResp = Assert.Single(outbound, m => m.RequestId == "r-term-self");
-        Assert.True(termResp.Ok);
-        Assert.False(termResp.Data!.Value.GetProperty("terminated").GetBoolean());
-
-        // 1c. inspectLocks on detached temp VHDX returns structured report non-elevated
+        // 1b. inspectLocks on detached temp VHDX returns structured report non-elevated
         var detachedVhdx = Path.Combine(_tempDir, "bridge-locks.vhdx");
         new VirtualDiskService().CreateVhdx(new VirtualDiskCreateOptions(detachedVhdx, 64UL * 1024 * 1024, Dynamic: true));
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
@@ -71,6 +64,15 @@ public sealed class AppBridgeDispatcherTests : IDisposable
         var locksResp = Assert.Single(outbound, m => m.RequestId == "r-locks");
         Assert.True(locksResp.Ok, locksResp.ErrorMessage);
         Assert.False(locksResp.Data!.Value.GetProperty("isAttached").GetBoolean());
+
+        // 1c. terminateProcess refuses protected system/self PIDs safely in-process (bound to target + creationTimeFileTime, SR-15)
+        var selfCreation = ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(Environment.ProcessId) ?? 1L;
+        await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(
+            new BridgeRequest("r-term-self", "terminateProcess", IpcFrameCodec.SerializePayloadToElement(new BridgeTerminateProcessPayload(detachedVhdx, Environment.ProcessId, selfCreation))),
+            IpcFrameCodec.JsonOptions));
+        var termResp = Assert.Single(outbound, m => m.RequestId == "r-term-self");
+        Assert.True(termResp.Ok);
+        Assert.False(termResp.Data!.Value.GetProperty("terminated").GetBoolean());
 
         // 2. Native picker + theme actions
         await dispatcher.HandleRawMessageAsync(JsonSerializer.Serialize(new BridgeRequest("r1", "pickVhdxFile"), IpcFrameCodec.JsonOptions));

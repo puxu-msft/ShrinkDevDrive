@@ -156,11 +156,21 @@ public sealed class VirtualDiskService : IVirtualDiskService
 
     public string? TryGetPhysicalPath(string vhdxPath)
     {
+        var status = GetAttachStatus(vhdxPath);
+        return status.State == VirtualDiskAttachQueryState.Attached ? status.PhysicalPath : null;
+    }
+
+    public VirtualDiskAttachStatus GetAttachStatus(string vhdxPath)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
         var fullPath = Path.GetFullPath(vhdxPath);
         if (!File.Exists(fullPath))
         {
-            return null;
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.QueryFailed,
+                null,
+                Win32ExceptionHelper.ErrorFileNotFound,
+                $"Virtual disk file not found: '{fullPath}'.");
         }
 
         try
@@ -171,11 +181,50 @@ public sealed class VirtualDiskService : IVirtualDiskService
                 getInfoOnly: false,
                 readOnly: true);
 
-            return TryGetPhysicalPathFromHandle(handle);
+            var buffer = new char[512];
+            uint byteLen = (uint)(buffer.Length * sizeof(char));
+            var err = VirtDiskNative.GetVirtualDiskPhysicalPath(handle, ref byteLen, buffer);
+            if (err == Win32ExceptionHelper.ErrorSuccess)
+            {
+                return new VirtualDiskAttachStatus(
+                    VirtualDiskAttachQueryState.Attached,
+                    ExtractNullTerminatedString(buffer));
+            }
+
+            // Known Windows VirtDisk error codes that specifically mean "virtual disk is not attached"
+            const uint errorNotReady = 21;
+            const uint errorDevNotExist = 55;
+            const uint errorDeviceNotConnected = 1167;
+            if (err is errorNotReady or errorDevNotExist or errorDeviceNotConnected or Win32ExceptionHelper.ErrorFileNotFound)
+            {
+                return new VirtualDiskAttachStatus(
+                    VirtualDiskAttachQueryState.Detached,
+                    null,
+                    (int)err,
+                    null);
+            }
+
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.QueryFailed,
+                null,
+                (int)err,
+                $"GetVirtualDiskPhysicalPath failed with Win32 error {err} for '{fullPath}'.");
         }
-        catch
+        catch (System.ComponentModel.Win32Exception wex)
         {
-            return null;
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.QueryFailed,
+                null,
+                wex.NativeErrorCode,
+                $"Failed to query virtual disk attach status for '{fullPath}': {wex.Message}");
+        }
+        catch (Exception ex)
+        {
+            return new VirtualDiskAttachStatus(
+                VirtualDiskAttachQueryState.QueryFailed,
+                null,
+                null,
+                $"Failed to query virtual disk attach status for '{fullPath}': {ex.Message}");
         }
     }
 

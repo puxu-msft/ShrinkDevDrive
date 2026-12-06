@@ -60,7 +60,9 @@ public sealed record OccupyingProcessInfo(
     IReadOnlyList<string>? OccupiedPaths = null,
     int TotalMatchedHandles = 0,
     IReadOnlyList<VolumeHandleKind>? HandleKinds = null,
-    IReadOnlyList<string>? ServiceNames = null);
+    IReadOnlyList<string>? ServiceNames = null,
+    long? CreationTimeFileTime = null,
+    string? OwnerSid = null);
 
 public sealed record VolumeOccupancyReport(
     string TargetPath,
@@ -75,10 +77,23 @@ public sealed record VolumeOccupancyReport(
     IReadOnlyList<UninspectableProcessInfo>? UninspectableProcesses = null,
     bool RequiresElevationForFullHandleScan = false,
     bool CanForceDismount = true,
-    IReadOnlyList<string>? ForceDismountSafetyBlockers = null)
+    IReadOnlyList<string>? ForceDismountSafetyBlockers = null,
+    bool IsScanIncomplete = false,
+    string? ScanIncompleteReason = null)
 {
     public bool IsInUse => LockProbeStatus == VolumeLockProbeStatus.InUse || OccupyingProcesses.Count > 0;
 }
+
+public sealed record CheckedProbeResult<T>(
+    bool Succeeded,
+    IReadOnlyList<T> Items,
+    string? ErrorMessage = null);
+
+public sealed record UnderlyingVolumeResolution(
+    bool Succeeded,
+    string? VolumeGuidPath,
+    string? ResolvedTargetPath,
+    string? ErrorMessage = null);
 
 public sealed class VolumeInUseException : InvalidOperationException
 {
@@ -105,43 +120,63 @@ public interface IVolumeLockInspector
     VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume, string? stagingDirectory) =>
         InspectVolumeOccupancy(volume);
 
+    VolumeOccupancyReport InspectVolumeOccupancy(
+        VolumeInfo volume,
+        string? stagingDirectory,
+        bool probeActiveVolumeLock,
+        CancellationToken cancellationToken = default) =>
+        InspectVolumeOccupancy(volume, stagingDirectory);
+
     IReadOnlyList<OccupyingProcessInfo> GetFileLockingProcesses(IReadOnlyList<string> filePaths);
 }
 
 /// <summary>
-/// Kernel-level volume handle & occupancy diagnostic engine.
-/// Combines NtQuerySystemInformation(SystemExtendedHandleInformation = 64), dynamic File ObjectTypeIndex
-/// resolution, deadlock-guarded NtQueryObject(ObjectNameInformation), PEB CurrentDirectory/CommandLine
-/// inspection, loaded module scanning, Restart Manager fallback, Windows SCM service attribution,
-/// and system-level safety guardrails (nested VHDX, active pagefiles, system/boot/self-volume protection).
+/// Kernel-level volume handle &amp; occupancy diagnostic engine.
+/// Combines NtQuerySystemInformation(SystemExtendedHandleInformation = 64) with strict return-length
+/// bounds checking (SR-29), isolated helper process + atomic-ownership bounded queries (SR-16),
+/// WOW64-aware PEB CurrentDirectory/CommandLine inspection, loaded module scanning, Restart Manager
+/// fallback, Windows SCM service attribution, passive read-only defaults (SR-27), and handle-penetrating
+/// fail-closed force-dismount safety guardrails (SR-17).
 /// </summary>
 public sealed class VolumeLockInspector : IVolumeLockInspector
 {
     private const int MaxRepresentativePathsPerProcess = 20;
     private const int MaxUninspectableProcessDetails = 50;
     private const int ObjectNameQueryTimeoutMs = 50;
+    private const int TotalScanTimeBudgetMs = 8000;
+    private const int MaxAbandonedQueryWorkers = 4;
 
     private readonly Func<IReadOnlyList<MountedVirtualDiskRecord>>? _mountedVirtualDisksProvider;
     private readonly Func<IReadOnlyList<string>>? _activePagefilePathsProvider;
     private readonly Func<IReadOnlyDictionary<int, IReadOnlyList<string>>>? _activeServicesProvider;
     private readonly Func<bool> _isAdministratorProvider;
+    private readonly bool _useIsolatedHelperProcess;
 
     public VolumeLockInspector(
         Func<IReadOnlyList<MountedVirtualDiskRecord>>? mountedVirtualDisksProvider = null,
         Func<IReadOnlyList<string>>? activePagefilePathsProvider = null,
         Func<IReadOnlyDictionary<int, IReadOnlyList<string>>>? activeServicesProvider = null,
-        Func<bool>? isAdministratorProvider = null)
+        Func<bool>? isAdministratorProvider = null,
+        bool useIsolatedHelperProcess = true)
     {
         _mountedVirtualDisksProvider = mountedVirtualDisksProvider;
         _activePagefilePathsProvider = activePagefilePathsProvider;
         _activeServicesProvider = activeServicesProvider;
         _isAdministratorProvider = isAdministratorProvider ?? PrivilegeManager.IsAdministrator;
+        _useIsolatedHelperProcess = useIsolatedHelperProcess;
     }
 
     public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume) =>
-        InspectVolumeOccupancy(volume, stagingDirectory: null);
+        InspectVolumeOccupancy(volume, stagingDirectory: null, probeActiveVolumeLock: false, CancellationToken.None);
 
-    public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume, string? stagingDirectory)
+    public VolumeOccupancyReport InspectVolumeOccupancy(VolumeInfo volume, string? stagingDirectory) =>
+        InspectVolumeOccupancy(volume, stagingDirectory, probeActiveVolumeLock: false, CancellationToken.None);
+
+    public VolumeOccupancyReport InspectVolumeOccupancy(
+        VolumeInfo volume,
+        string? stagingDirectory,
+        bool probeActiveVolumeLock,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(volume);
 
@@ -152,27 +187,72 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         var displayRoot = EnsureTrailingBackslash(target);
         var ntDevicePath = TryResolveNtDevicePath(volume);
         var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
-        var activeServices = (_activeServicesProvider ?? ProcessSafetyGuard.QueryActiveServiceProcessMap)();
+        var serviceMapRes = _activeServicesProvider is not null
+            ? new ServiceProcessMapResult(true, _activeServicesProvider())
+            : ProcessSafetyGuard.QueryActiveServiceProcessMapChecked();
+        var activeServices = serviceMapRes.ServicesByPid;
 
         var accumulators = new Dictionary<int, ProcessOccupancyAccumulator>();
         var uninspectableAll = new List<UninspectableProcessInfo>();
         var reasons = new List<VolumeOccupancyReason>();
+        var incompleteReasons = new List<string>();
 
-        // 1. Kernel-wide handle table scan (NtQuerySystemInformation(64)) + PEB CWD/CommandLine inspection.
-        if (!string.IsNullOrEmpty(ntDevicePath))
+        if (!serviceMapRes.Succeeded)
         {
-            ScanKernelHandleTable(
-                ntDevicePath: ntDevicePath,
-                displayRoot: displayRoot,
-                mountPaths: volume.MountPaths,
-                activeServices: activeServices,
-                protectedAncestors: protectedAncestors,
-                accumulators: accumulators,
-                uninspectableOutput: uninspectableAll);
+            incompleteReasons.Add($"SCM service attribution failed: {serviceMapRes.ErrorMessage}");
         }
 
-        // 2. Inspect running processes for executables, loaded DLLs/modules, and PEB CWD on this volume
-        //    (image sections do not always hold a File handle in the handle table).
+        // 1. Kernel-wide handle table scan (isolated helper process preferred for zero-leak isolation, SR-16)
+        if (!string.IsNullOrEmpty(ntDevicePath))
+        {
+            IsolatedHandleScanResult? isolatedResult = null;
+            if (_useIsolatedHelperProcess)
+            {
+                isolatedResult = IsolatedHandleScannerClient.TryRunInIsolatedHelper(
+                    new IsolatedHandleScanRequest(
+                        NtDevicePath: ntDevicePath,
+                        DisplayRoot: displayRoot,
+                        MountPaths: volume.MountPaths,
+                        PerHandleTimeoutMs: ObjectNameQueryTimeoutMs,
+                        TotalBudgetMs: TotalScanTimeBudgetMs,
+                        MaxAbandonedWorkers: MaxAbandonedQueryWorkers),
+                    cancellationToken: cancellationToken);
+            }
+
+            if (isolatedResult is not null)
+            {
+                MergeIsolatedScanResult(isolatedResult, activeServices, protectedAncestors, accumulators, uninspectableAll);
+                if (isolatedResult.IsIncomplete && !string.IsNullOrWhiteSpace(isolatedResult.IncompleteReason))
+                {
+                    incompleteReasons.Add(isolatedResult.IncompleteReason);
+                }
+            }
+            else
+            {
+                var (inProcIncomplete, inProcReason) = ScanKernelHandleTableInProcess(
+                    ntDevicePath: ntDevicePath,
+                    displayRoot: displayRoot,
+                    mountPaths: volume.MountPaths,
+                    activeServices: activeServices,
+                    protectedAncestors: protectedAncestors,
+                    accumulators: accumulators,
+                    uninspectableOutput: uninspectableAll,
+                    perHandleTimeoutMs: ObjectNameQueryTimeoutMs,
+                    totalBudgetMs: TotalScanTimeBudgetMs,
+                    maxAbandonedWorkers: MaxAbandonedQueryWorkers,
+                    cancellationToken: cancellationToken);
+                if (inProcIncomplete && !string.IsNullOrWhiteSpace(inProcReason))
+                {
+                    incompleteReasons.Add(inProcReason);
+                }
+            }
+        }
+        else
+        {
+            incompleteReasons.Add("Unable to resolve NT device path for target volume; kernel handle scan skipped.");
+        }
+
+        // 2. Inspect running processes for executables and loaded DLLs/modules on this volume
         var normalizedMountPrefixes = volume.MountPaths
             .Where(m => !string.IsNullOrWhiteSpace(m))
             .Select(EnsureTrailingBackslash)
@@ -188,8 +268,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 accumulators);
         }
 
-        // 3. Restart Manager complement for top-level files (can sometimes catch locks from processes
-        //    whose handles could not be duplicated when non-elevated).
+        // 3. Restart Manager complement for top-level files
         if (volume.MountPaths.Count > 0)
         {
             var sampleFiles = CollectSampleFilesForRestartManager(volume.MountPaths[0], maxFiles: 64);
@@ -204,7 +283,9 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                         proc.DisplayName,
                         proc.ExecutablePath,
                         activeServices,
-                        protectedAncestors);
+                        protectedAncestors,
+                        proc.CreationTimeFileTime,
+                        proc.OwnerSid);
                     acc.AddSource("RestartManager");
                     acc.AddHandleKind(VolumeHandleKind.OpenFile);
                     if (acc.TotalMatchedHandles == 0)
@@ -215,14 +296,47 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             }
         }
 
-        // 4. Probe FSCTL_LOCK_VOLUME (retry briefly only when no occupying process was identified yet).
-        var (probeStatus, diagnostic) = ProbeVolumeLock(
-            volume.VolumeGuidPath,
-            isAdmin,
-            retryOnTransientDenial: accumulators.Count == 0);
+        // 4. Passive vs explicit active FSCTL_LOCK_VOLUME probe (SR-27):
+        //    Default read-only inspection is strictly passive (never flushes or transiently locks the volume!).
+        VolumeLockProbeStatus probeStatus;
+        string? diagnostic;
+        if (probeActiveVolumeLock)
+        {
+            (probeStatus, diagnostic) = ProbeVolumeLock(
+                volume.VolumeGuidPath,
+                isAdmin,
+                retryOnTransientDenial: accumulators.Count == 0);
+        }
+        else
+        {
+            if (accumulators.Count > 0)
+            {
+                probeStatus = VolumeLockProbeStatus.InUse;
+                diagnostic = null;
+            }
+            else if (!isAdmin && uninspectableAll.Count > 0)
+            {
+                probeStatus = VolumeLockProbeStatus.RequiresElevation;
+                diagnostic = "Passive read-only scan found no user-accessible handles, while elevated/system processes could not be inspected without Administrator privileges (active FSCTL_LOCK_VOLUME probe skipped in passive mode).";
+            }
+            else if (incompleteReasons.Count > 0 || uninspectableAll.Count > 0)
+            {
+                probeStatus = VolumeLockProbeStatus.Unknown;
+                diagnostic = "Passive read-only scan completed with uninspectable or incomplete handle coverage (active FSCTL_LOCK_VOLUME probe skipped in passive mode; pass --probe-lock to actively test volume lock).";
+            }
+            else
+            {
+                probeStatus = VolumeLockProbeStatus.Free;
+                diagnostic = "Passive read-only scan detected no occupying handles (active FSCTL_LOCK_VOLUME probe not run).";
+            }
+        }
 
-        // 5. Evaluate system-level occupancy reasons & force-dismount safety guardrails.
-        var activePagefiles = (_activePagefilePathsProvider ?? QueryActivePagefilePaths)();
+        // 5. Evaluate system-level occupancy reasons & handle-penetrating fail-closed safety guardrails (SR-17).
+        var pagefileProbe = _activePagefilePathsProvider is not null
+            ? new CheckedProbeResult<string>(true, _activePagefilePathsProvider())
+            : QueryActivePagefilePathsChecked();
+
+        var activePagefiles = pagefileProbe.Items.ToList();
         var rootLockedPagefiles = ProbeRootActivePagefiles(volume.MountPaths, volume.VolumeGuidPath);
         if (rootLockedPagefiles.Count > 0)
         {
@@ -232,7 +346,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 .ToList();
         }
 
-        var nestedVhdxPaths = FindNestedMountedVhdxPaths(volume, _mountedVirtualDisksProvider);
+        var nestedVhdxProbe = FindNestedMountedVhdxPathsChecked(volume, _mountedVirtualDisksProvider);
 
         var (canForceDismount, safetyBlockers, safetyReasons) = EvaluateForceDismountSafety(
             volumeGuidPath: volume.VolumeGuidPath,
@@ -242,10 +356,24 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
             stagingDirectory: stagingDirectory,
             activePagefilePaths: activePagefiles,
-            nestedMountedVhdxPaths: nestedVhdxPaths,
-            resolvePathVolumeGuid: TryGetVolumeGuidForPath);
+            nestedMountedVhdxPaths: nestedVhdxProbe.Items,
+            resolvePathVolumeGuid: TryGetVolumeGuidForPath,
+            activePagefilesProbeFailed: !pagefileProbe.Succeeded,
+            nestedVhdxProbeFailed: !nestedVhdxProbe.Succeeded,
+            targetVolumeIdentityUnknown: string.IsNullOrWhiteSpace(NormalizeVolumeGuid(volume.VolumeGuidPath)) && string.IsNullOrWhiteSpace(ntDevicePath));
 
         reasons.AddRange(safetyReasons);
+
+        var isScanIncomplete = incompleteReasons.Count > 0;
+        var scanIncompleteReason = isScanIncomplete ? string.Join("; ", incompleteReasons) : null;
+        if (isScanIncomplete)
+        {
+            reasons.Add(new VolumeOccupancyReason(
+                Code: "HANDLE_SCAN_INCOMPLETE",
+                Title: "句柄扫描未完全覆盖（已按预算/边界安全终止）",
+                Message: scanIncompleteReason!,
+                Severity: VolumeOccupancyReasonSeverity.Warning));
+        }
 
         var occupyingList = accumulators.Values
             .Select(a => a.Build())
@@ -318,7 +446,76 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             UninspectableProcesses: uninspectableDetails,
             RequiresElevationForFullHandleScan: requiresElevationForFullScan,
             CanForceDismount: canForceDismount,
-            ForceDismountSafetyBlockers: safetyBlockers);
+            ForceDismountSafetyBlockers: safetyBlockers,
+            IsScanIncomplete: isScanIncomplete,
+            ScanIncompleteReason: scanIncompleteReason);
+    }
+
+    /// <summary>
+    /// Entry point executed inside the short-lived isolated helper process (<c>shrinkdevdrive.exe --internal-handle-scan</c>).
+    /// </summary>
+    public static IsolatedHandleScanResult ExecuteIsolatedHandleScan(
+        IsolatedHandleScanRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var protectedAncestors = ProcessSafetyGuard.GetCurrentProcessAndAncestors();
+        var activeServices = ProcessSafetyGuard.QueryActiveServiceProcessMap();
+        var accumulators = new Dictionary<int, ProcessOccupancyAccumulator>();
+        var uninspectable = new List<UninspectableProcessInfo>();
+
+        var (isIncomplete, reason) = ScanKernelHandleTableInProcess(
+            ntDevicePath: request.NtDevicePath,
+            displayRoot: request.DisplayRoot,
+            mountPaths: request.MountPaths,
+            activeServices: activeServices,
+            protectedAncestors: protectedAncestors,
+            accumulators: accumulators,
+            uninspectableOutput: uninspectable,
+            perHandleTimeoutMs: request.PerHandleTimeoutMs,
+            totalBudgetMs: request.TotalBudgetMs,
+            maxAbandonedWorkers: request.MaxAbandonedWorkers,
+            cancellationToken: cancellationToken,
+            excludedProcessId: Environment.ProcessId);
+
+        var matched = accumulators.Values.Select(a => a.ToIsolatedDto()).ToList();
+        return new IsolatedHandleScanResult(matched, uninspectable, isIncomplete, reason);
+    }
+
+    private static void MergeIsolatedScanResult(
+        IsolatedHandleScanResult isolatedResult,
+        IReadOnlyDictionary<int, IReadOnlyList<string>> activeServices,
+        IReadOnlySet<int> protectedAncestors,
+        Dictionary<int, ProcessOccupancyAccumulator> accumulators,
+        List<UninspectableProcessInfo> uninspectableOutput)
+    {
+        foreach (var mp in isolatedResult.MatchedProcesses)
+        {
+            var acc = GetOrCreateAccumulator(
+                accumulators,
+                mp.ProcessId,
+                mp.ProcessName,
+                mp.DisplayName,
+                mp.ExecutablePath,
+                activeServices,
+                protectedAncestors,
+                mp.CreationTimeFileTime,
+                mp.OwnerSid);
+            acc.SetCommandLineIfMissing(mp.CommandLine);
+            foreach (var src in mp.Sources)
+            {
+                acc.AddSource(src);
+            }
+            foreach (var entry in mp.MatchedPaths)
+            {
+                acc.AddMatchedPath(entry.Path, entry.Kind, entry.IncrementCount);
+            }
+        }
+
+        foreach (var u in isolatedResult.UninspectableProcesses)
+        {
+            uninspectableOutput.Add(u);
+        }
     }
 
     public IReadOnlyList<OccupyingProcessInfo> GetFileLockingProcesses(IReadOnlyList<string> filePaths)
@@ -378,7 +575,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                             IsSystemOrCritical: ProcessSafetyGuard.IsSystemOrCriticalProcess(pid, resolvedName, null, protectedAncestors),
                             HandleCount: 1,
                             TotalMatchedHandles: 1,
-                            HandleKinds: [VolumeHandleKind.OpenFile]));
+                            HandleKinds: [VolumeHandleKind.OpenFile],
+                            CreationTimeFileTime: ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(pid)));
                     }
                 }
             }
@@ -477,10 +675,13 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     }
 
     /// <summary>
-    /// Pure safety-guardrail evaluation deciding whether force-dismounting the target volume is safe.
-    /// Strictly refuses force dismount on Windows system/boot volumes, the volume hosting the current
-    /// tool executable or staging directory, volumes hosting an active pagefile/swapfile, or volumes
-    /// hosting another currently mounted nested VHDX.
+    /// Pure safety-guardrail evaluation deciding whether force-dismounting the target volume is safe (SR-17).
+    /// When <paramref name="resolvePathVolumeGuid"/> is provided (always in production), the kernel-resolved
+    /// underlying volume GUID is authoritative over text mount prefixes — penetrating symlinks, junctions,
+    /// and NTFS/ReFS directory mount points accurately (preventing both missed junctions and false-positive
+    /// host matches for child volumes mounted under a folder).
+    /// Any safety probe failure (pagefiles, nested VHDX, volume enumeration, or unknown target volume identity)
+    /// causes fail-closed refusal (<c>CanForceDismount = false</c>).
     /// </summary>
     public static (bool CanForceDismount, IReadOnlyList<string> SafetyBlockers, IReadOnlyList<VolumeOccupancyReason> SafetyReasons)
         EvaluateForceDismountSafety(
@@ -492,7 +693,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             string? stagingDirectory,
             IReadOnlyList<string>? activePagefilePaths,
             IReadOnlyList<string>? nestedMountedVhdxPaths,
-            Func<string, string?>? resolvePathVolumeGuid = null)
+            Func<string, string?>? resolvePathVolumeGuid = null,
+            bool activePagefilesProbeFailed = false,
+            bool nestedVhdxProbeFailed = false,
+            bool volumeEnumerationFailed = false,
+            bool targetVolumeIdentityUnknown = false)
     {
         var blockers = new List<string>();
         var reasons = new List<VolumeOccupancyReason>();
@@ -503,16 +708,64 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        bool PathIsOnTargetVolume(string? candidatePath)
+        // Fail-closed checks for incomplete safety probes or missing target identity (SR-17)
+        if (targetVolumeIdentityUnknown)
         {
-            if (string.IsNullOrWhiteSpace(candidatePath)) return false;
+            const string msg = "无法确定目标卷的底层卷标识（Volume GUID / NT 设备路径缺失），按安全原则（fail-closed）拒绝强制卸载。";
+            blockers.Add(msg);
+            reasons.Add(new VolumeOccupancyReason("SAFETY_TARGET_IDENTITY_UNKNOWN", "目标卷标识未知", msg, VolumeOccupancyReasonSeverity.Blocker));
+        }
+
+        if (volumeEnumerationFailed)
+        {
+            const string msg = "枚举虚拟磁盘关联卷失败，无法确认全部受保护依赖，按安全原则（fail-closed）拒绝强制卸载。";
+            blockers.Add(msg);
+            reasons.Add(new VolumeOccupancyReason("SAFETY_VOLUME_ENUM_FAILED", "卷枚举失败", msg, VolumeOccupancyReasonSeverity.Blocker));
+        }
+
+        if (activePagefilesProbeFailed)
+        {
+            const string msg = "无法可靠探测系统活动页面文件配置，按安全原则（fail-closed）拒绝强制卸载。";
+            blockers.Add(msg);
+            reasons.Add(new VolumeOccupancyReason("SAFETY_PAGEFILE_PROBE_FAILED", "活动页面文件探测失败", msg, VolumeOccupancyReasonSeverity.Blocker));
+        }
+
+        if (nestedVhdxProbeFailed)
+        {
+            const string msg = "无法可靠探测系统已挂载的嵌套虚拟磁盘列表，按安全原则（fail-closed）拒绝强制卸载。";
+            blockers.Add(msg);
+            reasons.Add(new VolumeOccupancyReason("SAFETY_NESTED_VHDX_PROBE_FAILED", "嵌套 VHDX 探测失败", msg, VolumeOccupancyReasonSeverity.Blocker));
+        }
+
+        (bool OnTarget, bool Unresolved) EvaluatePathAgainstTarget(string? candidatePath)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath)) return (false, false);
 
             var cleaned = ReparsePointHelper.StripNtPrefix(candidatePath.Trim());
             if (!string.IsNullOrEmpty(ntDevicePath)
                 && (cleaned.Equals(ntDevicePath, StringComparison.OrdinalIgnoreCase)
                     || cleaned.StartsWith(ntDevicePath.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)))
             {
-                return true;
+                return (true, false);
+            }
+
+            // SR-17: When a volume-GUID resolver is supplied and target has a normalized Volume GUID,
+            // the handle-resolved underlying Volume GUID is AUTHORITATIVE over mount-path text prefixes!
+            // This penetrates symlinks/junctions AND avoids falsely matching a child volume mounted under a directory on target.
+            if (normalizedGuid is not null && resolvePathVolumeGuid is not null)
+            {
+                var candidateGuid = NormalizeVolumeGuid(resolvePathVolumeGuid(cleaned));
+                if (candidateGuid is not null)
+                {
+                    return (candidateGuid.Equals(normalizedGuid, StringComparison.OrdinalIgnoreCase), false);
+                }
+
+                // Could not resolve underlying volume GUID: check if textual prefix matches as a conservative fallback,
+                // and flag Unresolved so critical paths (system/tool/staging) can fail closed!
+                var textHit = normalizedMounts.Any(mp =>
+                    cleaned.Equals(mp.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                    || cleaned.StartsWith(mp, StringComparison.OrdinalIgnoreCase));
+                return (textHit, true);
             }
 
             foreach (var mp in normalizedMounts)
@@ -520,30 +773,24 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 if (cleaned.Equals(mp.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
                     || cleaned.StartsWith(mp, StringComparison.OrdinalIgnoreCase))
                 {
-                    return true;
+                    return (true, false);
                 }
             }
 
-            if (normalizedGuid is not null && resolvePathVolumeGuid is not null)
-            {
-                var candidateGuid = NormalizeVolumeGuid(resolvePathVolumeGuid(cleaned));
-                if (candidateGuid is not null && candidateGuid.Equals(normalizedGuid, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return (false, false);
         }
+
+        bool PathIsOnTargetVolume(string? candidatePath) => EvaluatePathAgainstTarget(candidatePath).OnTarget;
 
         // 1. System / Boot volume check
         var sysDriveRoot = !string.IsNullOrWhiteSpace(systemRootPath)
             ? Path.GetPathRoot(systemRootPath)
             : null;
-        if (PathIsOnTargetVolume(systemRootPath)
+        var sysEval = EvaluatePathAgainstTarget(systemRootPath);
+        if (sysEval.OnTarget
             || PathIsOnTargetVolume(sysDriveRoot)
-            || normalizedMounts.Any(m => m.Equals(@"C:\", StringComparison.OrdinalIgnoreCase)
-                && (string.IsNullOrEmpty(sysDriveRoot) || sysDriveRoot.Equals(@"C:\", StringComparison.OrdinalIgnoreCase))))
+            || (resolvePathVolumeGuid is null && normalizedMounts.Any(m => m.Equals(@"C:\", StringComparison.OrdinalIgnoreCase)
+                && (string.IsNullOrEmpty(sysDriveRoot) || sysDriveRoot.Equals(@"C:\", StringComparison.OrdinalIgnoreCase)))))
         {
             const string msg = "目标卷是 Windows 系统/启动卷，严禁执行强制卸载。";
             blockers.Add(msg);
@@ -554,9 +801,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 Severity: VolumeOccupancyReasonSeverity.Blocker,
                 RelatedPaths: string.IsNullOrWhiteSpace(systemRootPath) ? null : [systemRootPath]));
         }
+        else if (sysEval.Unresolved && !string.IsNullOrWhiteSpace(systemRootPath) && normalizedGuid is not null && resolvePathVolumeGuid is not null)
+        {
+            var msg = $"无法解析 Windows 系统目录 '{systemRootPath}' 的底层卷 GUID，按安全原则（fail-closed）拒绝强制卸载。";
+            blockers.Add(msg);
+            reasons.Add(new VolumeOccupancyReason("SAFETY_SYSTEM_PATH_UNRESOLVED", "系统目录底层卷解析失败", msg, VolumeOccupancyReasonSeverity.Blocker, [systemRootPath]));
+        }
 
         // 2. Current process / tool executable volume check
-        if (PathIsOnTargetVolume(currentProcessPath))
+        var procEval = EvaluatePathAgainstTarget(currentProcessPath);
+        if (procEval.OnTarget)
         {
             var msg = $"当前运行中的工具进程位于目标卷上（{currentProcessPath}），严禁对该卷执行强制卸载。";
             blockers.Add(msg);
@@ -567,18 +821,34 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 Severity: VolumeOccupancyReasonSeverity.Blocker,
                 RelatedPaths: string.IsNullOrWhiteSpace(currentProcessPath) ? null : [currentProcessPath]));
         }
-
-        // 3. Staging directory volume check
-        if (!string.IsNullOrWhiteSpace(stagingDirectory) && PathIsOnTargetVolume(stagingDirectory))
+        else if (procEval.Unresolved && !string.IsNullOrWhiteSpace(currentProcessPath) && normalizedGuid is not null && resolvePathVolumeGuid is not null)
         {
-            var msg = $"暂存/日志目录位于目标卷上（{stagingDirectory}），严禁在强制卸载时把暂存卷一并卸载。";
+            var msg = $"无法解析当前工具路径 '{currentProcessPath}' 的底层卷 GUID，按安全原则（fail-closed）拒绝强制卸载。";
             blockers.Add(msg);
-            reasons.Add(new VolumeOccupancyReason(
-                Code: "STAGING_DIRECTORY_VOLUME",
-                Title: "暂存/撤销日志目录位于目标卷上",
-                Message: msg,
-                Severity: VolumeOccupancyReasonSeverity.Blocker,
-                RelatedPaths: [stagingDirectory]));
+            reasons.Add(new VolumeOccupancyReason("SAFETY_TOOL_PATH_UNRESOLVED", "工具路径底层卷解析失败", msg, VolumeOccupancyReasonSeverity.Blocker, [currentProcessPath]));
+        }
+
+        // 3. Staging directory volume check (penetrates junctions/symlinks & nearest existing parent!)
+        if (!string.IsNullOrWhiteSpace(stagingDirectory))
+        {
+            var stagingEval = EvaluatePathAgainstTarget(stagingDirectory);
+            if (stagingEval.OnTarget)
+            {
+                var msg = $"暂存/日志目录位于目标卷上（{stagingDirectory}），严禁在强制卸载时把暂存卷一并卸载。";
+                blockers.Add(msg);
+                reasons.Add(new VolumeOccupancyReason(
+                    Code: "STAGING_DIRECTORY_VOLUME",
+                    Title: "暂存/撤销日志目录位于目标卷上",
+                    Message: msg,
+                    Severity: VolumeOccupancyReasonSeverity.Blocker,
+                    RelatedPaths: [stagingDirectory]));
+            }
+            else if (stagingEval.Unresolved && normalizedGuid is not null && resolvePathVolumeGuid is not null)
+            {
+                var msg = $"无法解析暂存/日志目录 '{stagingDirectory}' 的底层卷 GUID，按安全原则（fail-closed）拒绝强制卸载。";
+                blockers.Add(msg);
+                reasons.Add(new VolumeOccupancyReason("SAFETY_STAGING_PATH_UNRESOLVED", "暂存目录底层卷解析失败", msg, VolumeOccupancyReasonSeverity.Blocker, [stagingDirectory]));
+            }
         }
 
         // 4. Active pagefile / swapfile check
@@ -618,17 +888,20 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return (blockers.Count == 0, blockers, reasons);
     }
 
-    private static void ScanKernelHandleTable(
+    private static (bool IsIncomplete, string? IncompleteReason) ScanKernelHandleTableInProcess(
         string ntDevicePath,
         string displayRoot,
         IReadOnlyList<string> mountPaths,
         IReadOnlyDictionary<int, IReadOnlyList<string>> activeServices,
         IReadOnlySet<int> protectedAncestors,
         Dictionary<int, ProcessOccupancyAccumulator> accumulators,
-        List<UninspectableProcessInfo> uninspectableOutput)
+        List<UninspectableProcessInfo> uninspectableOutput,
+        int perHandleTimeoutMs,
+        int totalBudgetMs,
+        int maxAbandonedWorkers,
+        CancellationToken cancellationToken,
+        int? excludedProcessId = null)
     {
-        // Open a harmless NUL handle in our own process so we can dynamically determine the exact
-        // File ObjectTypeIndex on this Windows kernel build without hardcoding any magic number.
         using var probeFileHandle = Kernel32Native.CreateFileW(
             "NUL",
             Kernel32Native.GenericRead,
@@ -644,10 +917,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         nint snapshotBuffer = nint.Zero;
         try
         {
-            snapshotBuffer = QueryExtendedHandleSnapshot(out var handleCount);
+            snapshotBuffer = QueryExtendedHandleSnapshotValidated(out var handleCount, out var snapshotIncompleteReason);
             if (snapshotBuffer == nint.Zero || handleCount == 0)
             {
-                return;
+                return (true, snapshotIncompleteReason ?? "NtQuerySystemInformation(SystemExtendedHandleInformation) returned no handles.");
             }
 
             var headerSize = nint.Size * 2;
@@ -664,7 +937,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
             if (fileObjectTypeIndex is null)
             {
-                return;
+                return (true, "Unable to dynamically resolve File ObjectTypeIndex from handle snapshot.");
             }
 
             var targetTypeIndex = fileObjectTypeIndex.Value;
@@ -672,7 +945,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
             for (ulong i = 0; i < handleCount; i++)
             {
-                var entryPtr = nint.Add(snapshotBuffer, headerSize + checked((int)(i * (ulong)entrySize)));
+                var entryPtr = nint.Add(snapshotBuffer, checked(headerSize + (int)(i * (ulong)entrySize)));
                 var entry = Marshal.PtrToStructure<NtDllNative.SystemHandleTableEntryInfoEx>(entryPtr);
                 if (entry.ObjectTypeIndex != targetTypeIndex)
                 {
@@ -687,6 +960,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                 var pid = (int)pidRaw;
                 if (pid == currentPid && entry.HandleValue == probeHandleVal)
+                {
+                    continue;
+                }
+                if (excludedProcessId.HasValue && (pid == currentPid || pid == excludedProcessId.Value))
                 {
                     continue;
                 }
@@ -705,11 +982,27 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 .ToList();
 
             var currentProcessPseudoHandle = Kernel32Native.GetCurrentProcess();
-            using var nameQuerier = new SafeObjectNameQuerier(ObjectNameQueryTimeoutMs);
+            var incompleteReasons = new List<string>();
+            if (!string.IsNullOrWhiteSpace(snapshotIncompleteReason))
+            {
+                incompleteReasons.Add(snapshotIncompleteReason);
+            }
+
+            using var nameQuerier = new BoundedAtomicObjectNameQuerier(
+                perHandleTimeoutMs: perHandleTimeoutMs,
+                totalBudgetMs: totalBudgetMs,
+                maxAbandonedWorkers: maxAbandonedWorkers,
+                cancellationToken: cancellationToken);
 
             foreach (var (pid, handleValues) in handlesByPid)
             {
-                // System Idle (0) & kernel System (4) cannot be opened for handle duplication in user mode.
+                if (nameQuerier.IsBudgetExhausted)
+                {
+                    var r = nameQuerier.BudgetExhaustedReason;
+                    if (!string.IsNullOrWhiteSpace(r)) incompleteReasons.Add(r);
+                    break;
+                }
+
                 if (pid <= 4)
                 {
                     activeServices.TryGetValue(pid, out var sysSvcs);
@@ -722,7 +1015,6 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     continue;
                 }
 
-                // Prefer DUP_HANDLE | QUERY_LIMITED | VM_READ so we can inspect both handles and PEB CWD/CommandLine.
                 var hasVmRead = true;
                 var procHandle = Kernel32Native.OpenProcess(
                     Kernel32Native.ProcessDupHandle | Kernel32Native.ProcessQueryLimitedInformation | Kernel32Native.ProcessVmRead,
@@ -741,7 +1033,6 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 if (procHandle == nint.Zero)
                 {
                     var openErr = Marshal.GetLastWin32Error();
-                    // Process may have exited between snapshot and OpenProcess (ERROR_INVALID_PARAMETER = 87).
                     if (openErr == 87)
                     {
                         continue;
@@ -770,6 +1061,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 try
                 {
                     var pebInfo = hasVmRead ? TryReadProcessPebInfo(procHandle) : default;
+                    var procCreationTime = ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(procHandle);
+                    var procOwnerSid = ProcessSafetyGuard.TryGetProcessOwnerSid(procHandle);
                     string? exePath = null;
                     string? procName = null;
 
@@ -790,7 +1083,6 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                         return true;
                     }
 
-                    // Check PEB CurrentDirectory directly first (catches terminals/shells/tools whose CWD is on the volume).
                     if (!string.IsNullOrWhiteSpace(pebInfo.CurrentDirectory)
                         && PathStartsWithAnyMount(pebInfo.CurrentDirectory, normalizedMounts))
                     {
@@ -802,7 +1094,9 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                             displayName: TryGetWindowTitle(pid),
                             exePath,
                             activeServices,
-                            protectedAncestors);
+                            protectedAncestors,
+                            procCreationTime,
+                            procOwnerSid);
                         acc.SetCommandLineIfMissing(pebInfo.CommandLine);
                         acc.AddSource("PebCwd");
                         acc.AddMatchedPath(pebInfo.CurrentDirectory.TrimEnd('\\'), VolumeHandleKind.CurrentWorkingDirectory, incrementCount: false);
@@ -810,6 +1104,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                     foreach (var rawHandle in handleValues)
                     {
+                        if (nameQuerier.IsBudgetExhausted)
+                        {
+                            break;
+                        }
+
                         var dupStatus = NtDllNative.NtDuplicateObject(
                             procHandle,
                             unchecked((nint)rawHandle),
@@ -839,12 +1138,17 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                         var keepHandleOpenForAbandonedWorker = false;
                         try
                         {
-                            var query = nameQuerier.TryQueryObjectName(dupHandle);
+                            var query = nameQuerier.TryQuery(dupHandle);
                             if (query.TimedOut)
                             {
-                                // Do NOT close dupHandle while an abandoned thread still holds it.
+                                // Single atomic ownership: abandoned worker now owns dupHandle and will close it on exit.
                                 keepHandleOpenForAbandonedWorker = true;
                                 continue;
+                            }
+
+                            if (query.BudgetExhausted && !query.Success)
+                            {
+                                break;
                             }
 
                             if (!query.Success || string.IsNullOrEmpty(query.ObjectName))
@@ -864,10 +1168,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
                             EnsureProcessMetaLoaded();
                             var kind = ClassifyHandleKind(
-                                dupHandle,
                                 rawHandle,
                                 translatedPath,
                                 isRawVolumeHandle,
+                                query.IsDirectory,
                                 pebInfo);
 
                             var acc = GetOrCreateAccumulator(
@@ -877,7 +1181,9 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                                 displayName: TryGetWindowTitle(pid),
                                 exePath,
                                 activeServices,
-                                protectedAncestors);
+                                protectedAncestors,
+                                procCreationTime,
+                                procOwnerSid);
                             acc.SetCommandLineIfMissing(pebInfo.CommandLine);
                             acc.AddSource("KernelHandleTable");
                             acc.AddMatchedPath(translatedPath, kind, incrementCount: true);
@@ -896,6 +1202,14 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     Kernel32Native.CloseHandle(procHandle);
                 }
             }
+
+            if (nameQuerier.IsBudgetExhausted && incompleteReasons.Count == 0)
+            {
+                var r = nameQuerier.BudgetExhaustedReason;
+                if (!string.IsNullOrWhiteSpace(r)) incompleteReasons.Add(r);
+            }
+
+            return (incompleteReasons.Count > 0, incompleteReasons.Count > 0 ? string.Join("; ", incompleteReasons) : null);
         }
         finally
         {
@@ -907,10 +1221,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     }
 
     private static VolumeHandleKind ClassifyHandleKind(
-        nint dupHandle,
         nuint rawHandleValue,
         string translatedPath,
         bool isRawVolumeHandle,
+        bool? isDirectoryFromGuardedWorker,
         PebProcessInfo pebInfo)
     {
         if (isRawVolumeHandle)
@@ -932,30 +1246,78 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             return VolumeHandleKind.CurrentWorkingDirectory;
         }
 
-        using var safeDup = new SafeFileHandle(dupHandle, ownsHandle: false);
-        if (Kernel32Native.GetFileInformationByHandleEx(
-                safeDup,
-                Kernel32Native.FileStandardInfoClass,
-                out Kernel32Native.FileStandardInfoNative stdInfo,
-                (uint)Marshal.SizeOf<Kernel32Native.FileStandardInfoNative>()))
+        // SR-16: Use the directory flag obtained INSIDE the timeout-guarded worker rather than issuing
+        // an unguarded synchronous GetFileInformationByHandleEx / GetFileAttributesW call on the scan thread!
+        if (isDirectoryFromGuardedWorker.HasValue)
         {
-            return stdInfo.Directory ? VolumeHandleKind.OpenDirectory : VolumeHandleKind.OpenFile;
-        }
-
-        var attrs = Kernel32Native.GetFileAttributesW(translatedPath);
-        if (attrs != uint.MaxValue && (attrs & Kernel32Native.FileAttributeDirectory) != 0)
-        {
-            return VolumeHandleKind.OpenDirectory;
+            return isDirectoryFromGuardedWorker.Value ? VolumeHandleKind.OpenDirectory : VolumeHandleKind.OpenFile;
         }
 
         return VolumeHandleKind.OpenFile;
     }
 
-    private static nint QueryExtendedHandleSnapshot(out ulong handleCount)
+    /// <summary>
+    /// Validates NtQuerySystemInformation(SystemExtendedHandleInformation) returned buffer bounds
+    /// strictly before computing any entry pointer offset (SR-29).
+    /// </summary>
+    internal static bool TryValidateHandleSnapshotBounds(
+        uint allocatedBufferSize,
+        uint returnLength,
+        int headerSize,
+        int entrySize,
+        ulong reportedHandleCount,
+        out ulong safeHandleCount,
+        out string? errorMessage)
+    {
+        safeHandleCount = 0;
+        errorMessage = null;
+
+        if (headerSize <= 0 || entrySize <= 0)
+        {
+            errorMessage = $"Invalid handle snapshot structure sizes (header={headerSize}, entry={entrySize}).";
+            return false;
+        }
+
+        // Note: on STATUS_SUCCESS, Windows may leave returnLength == 0 on some calls or populate actual bytes written.
+        var effectiveBytes = returnLength > 0 ? Math.Min(allocatedBufferSize, returnLength) : allocatedBufferSize;
+        if (effectiveBytes < (uint)headerSize)
+        {
+            errorMessage = $"Handle snapshot buffer too small for header ({effectiveBytes} < {headerSize}).";
+            return false;
+        }
+
+        var availableEntryBytes = (ulong)(effectiveBytes - (uint)headerSize);
+        var maxEntriesFitting = availableEntryBytes / (ulong)entrySize;
+
+        try
+        {
+            var requiredBytes = checked((ulong)headerSize + checked(reportedHandleCount * (ulong)entrySize));
+            if (requiredBytes > effectiveBytes || reportedHandleCount > maxEntriesFitting || requiredBytes > int.MaxValue)
+            {
+                safeHandleCount = maxEntriesFitting;
+                errorMessage = $"Handle snapshot reported {reportedHandleCount:N0} entries requiring {requiredBytes:N0} B, exceeding valid buffer length {effectiveBytes:N0} B (clamped to {maxEntriesFitting:N0}).";
+                return false;
+            }
+        }
+        catch (OverflowException)
+        {
+            safeHandleCount = maxEntriesFitting;
+            errorMessage = $"Handle snapshot entry byte calculation overflowed for reported count {reportedHandleCount:N0}.";
+            return false;
+        }
+
+        safeHandleCount = reportedHandleCount;
+        return true;
+    }
+
+    private static nint QueryExtendedHandleSnapshotValidated(out ulong handleCount, out string? incompleteReason)
     {
         handleCount = 0;
+        incompleteReason = null;
         uint bufferSize = 4 * 1024 * 1024;
         const uint maxBufferSize = 128 * 1024 * 1024;
+        var headerSize = nint.Size * 2;
+        var entrySize = Marshal.SizeOf<NtDllNative.SystemHandleTableEntryInfoEx>();
 
         while (bufferSize <= maxBufferSize)
         {
@@ -968,7 +1330,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
             if (status == NtDllNative.StatusSuccess)
             {
-                handleCount = (ulong)Marshal.ReadIntPtr(buffer, 0);
+                var reportedCount = unchecked((ulong)Marshal.ReadIntPtr(buffer, 0));
+                if (!TryValidateHandleSnapshotBounds(bufferSize, returnLength, headerSize, entrySize, reportedCount, out handleCount, out var boundsErr))
+                {
+                    incompleteReason = boundsErr;
+                }
                 return buffer;
             }
 
@@ -979,14 +1345,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 || status == NtDllNative.StatusBufferOverflow)
             {
                 var nextSize = Math.Max(bufferSize * 2, returnLength + (1024 * 1024));
-                if (nextSize <= bufferSize)
+                if (nextSize <= bufferSize || nextSize > maxBufferSize)
                 {
+                    incompleteReason = $"System handle table exceeded max snapshot buffer cap ({maxBufferSize:N0} B).";
                     break;
                 }
                 bufferSize = nextSize;
                 continue;
             }
 
+            incompleteReason = $"NtQuerySystemInformation(64) failed with NTSTATUS 0x{status:X8}.";
             return nint.Zero;
         }
 
@@ -1075,7 +1443,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
     private readonly record struct PebProcessInfo(
         string? CurrentDirectory,
         nuint CurrentDirectoryHandle,
-        string? CommandLine);
+        string? CommandLine,
+        bool IsCrossBitness = false);
 
     private static PebProcessInfo TryReadProcessPebInfo(nint processHandle)
     {
@@ -1086,6 +1455,18 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
 
         try
         {
+            // SR-29: Detect target process bitness via IsWow64Process2 BEFORE reading fixed x64 PEB offsets!
+            // Never read x64 offsets out of a 32-bit WOW64 (or mismatched architecture) process!
+            if (!Kernel32Native.IsWow64Process2(processHandle, out var processMachine, out var nativeMachine))
+            {
+                return new PebProcessInfo(null, 0, null, IsCrossBitness: true);
+            }
+            if (nativeMachine != Kernel32Native.ImageFileMachineAmd64
+                || processMachine != Kernel32Native.ImageFileMachineUnknown)
+            {
+                return new PebProcessInfo(null, 0, null, IsCrossBitness: true);
+            }
+
             var status = NtDllNative.NtQueryInformationProcess(
                 processHandle,
                 NtDllNative.ProcessBasicInformationClass,
@@ -1098,7 +1479,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 return default;
             }
 
-            // PEB.ProcessParameters is at offset 0x20 on x64 Windows.
+            // PEB.ProcessParameters is at offset 0x20 on native x64 Windows.
             var ptrBuf = new byte[8];
             if (!Kernel32Native.ReadProcessMemory(processHandle, nint.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out var read) || read < 8)
             {
@@ -1106,12 +1487,11 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             }
 
             var processParamsPtr = (nint)BitConverter.ToInt64(ptrBuf, 0);
-            if (processParamsPtr == nint.Zero)
+            if (!IsValidX64UserPointer(processParamsPtr))
             {
                 return default;
             }
 
-            // Read RTL_USER_PROCESS_PARAMETERS block covering CurrentDirectory (0x38..0x50) and CommandLine (0x70..0x80).
             var paramsBuf = new byte[0x88];
             if (!Kernel32Native.ReadProcessMemory(processHandle, processParamsPtr, paramsBuf, (nuint)paramsBuf.Length, out read) || read < 0x80)
             {
@@ -1122,7 +1502,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             var cwdHandle = (nuint)BitConverter.ToUInt64(paramsBuf, 0x48);
             var cmdLine = ReadRemoteUnicodeString(processHandle, paramsBuf, offset: 0x70);
 
-            return new PebProcessInfo(cwd, cwdHandle, cmdLine);
+            return new PebProcessInfo(cwd, cwdHandle, cmdLine, IsCrossBitness: false);
         }
         catch
         {
@@ -1130,16 +1510,29 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         }
     }
 
+    internal static bool IsValidRemoteUnicodeStringHeader(ushort lengthBytes, ushort maxLengthBytes, nint remoteBufPtr) =>
+        lengthBytes > 0
+        && (lengthBytes & 1) == 0
+        && lengthBytes <= maxLengthBytes
+        && lengthBytes <= 32768
+        && IsValidX64UserPointer(remoteBufPtr);
+
+    private static bool IsValidX64UserPointer(nint ptr)
+    {
+        var addr = unchecked((ulong)ptr);
+        return addr >= 0x10000UL && addr < 0x0000_8000_0000_0000UL;
+    }
+
     private static string? ReadRemoteUnicodeString(nint processHandle, byte[] structBytes, int offset)
     {
-        var lengthBytes = BitConverter.ToUInt16(structBytes, offset);
-        if (lengthBytes == 0 || (lengthBytes & 1) != 0 || lengthBytes > 32768)
+        if (offset < 0 || offset + 16 > structBytes.Length)
         {
             return null;
         }
-
+        var lengthBytes = BitConverter.ToUInt16(structBytes, offset);
+        var maxLengthBytes = BitConverter.ToUInt16(structBytes, offset + 2);
         var remoteBufPtr = (nint)BitConverter.ToInt64(structBytes, offset + 8);
-        if (remoteBufPtr == nint.Zero)
+        if (!IsValidRemoteUnicodeStringHeader(lengthBytes, maxLengthBytes, remoteBufPtr))
         {
             return null;
         }
@@ -1271,7 +1664,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         }
     }
 
-    private static IReadOnlyList<string> QueryActivePagefilePaths()
+    internal static CheckedProbeResult<string> QueryActivePagefilePathsChecked()
     {
         var results = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
@@ -1279,7 +1672,10 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             using var key = Registry.LocalMachine.OpenSubKey(
                 @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
                 writable: false);
-            if (key is null) return Array.Empty<string>();
+            if (key is null)
+            {
+                return new CheckedProbeResult<string>(false, Array.Empty<string>(), "Registry key Memory Management not accessible.");
+            }
 
             foreach (var valueName in new[] { "ExistingPageFiles", "PagingFiles" })
             {
@@ -1289,18 +1685,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                     if (string.IsNullOrWhiteSpace(entry)) continue;
                     var pathPart = entry.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
                     if (string.IsNullOrWhiteSpace(pathPart)) continue;
-                    // Ignore dynamic "?:\pagefile.sys" placeholder in PagingFiles (ExistingPageFiles has actual live paths).
                     if (pathPart.StartsWith("?:", StringComparison.Ordinal)) continue;
                     results.Add(ReparsePointHelper.StripNtPrefix(pathPart));
                 }
             }
+            return new CheckedProbeResult<string>(true, results.ToList());
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort registry read.
+            return new CheckedProbeResult<string>(false, Array.Empty<string>(), ex.Message);
         }
-
-        return results.ToList();
     }
 
     private static IReadOnlyList<string> ProbeRootActivePagefiles(IReadOnlyList<string> mountPaths, string volumeGuidPath)
@@ -1320,7 +1714,7 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             using var testHandle = Kernel32Native.CreateFileW(
                 fullPath,
                 Kernel32Native.GenericRead,
-                0, // FileShare.None — active kernel pagefile returns ERROR_SHARING_VIOLATION (32).
+                0,
                 nint.Zero,
                 Kernel32Native.OpenExisting,
                 0,
@@ -1335,29 +1729,25 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return found;
     }
 
-    private static IReadOnlyList<string> FindNestedMountedVhdxPaths(
-        VolumeInfo volume,
+    internal static CheckedProbeResult<string> FindNestedMountedVhdxPathsChecked(
+        VolumeInfo? volume,
         Func<IReadOnlyList<MountedVirtualDiskRecord>>? provider)
     {
-        if (volume.MountPaths.Count == 0 && provider is null)
-        {
-            return Array.Empty<string>();
-        }
-
         try
         {
             var mountedDisks = provider is not null
                 ? provider()
                 : VhdxDiscoveryService.QueryMountedFileBackedVirtualDisks(CancellationToken.None);
 
-            return mountedDisks
+            var paths = mountedDisks
                 .Where(d => !d.IsOffline && !string.IsNullOrWhiteSpace(d.LocationPath))
                 .Select(d => d.LocationPath)
                 .ToList();
+            return new CheckedProbeResult<string>(true, paths);
         }
-        catch
+        catch (Exception ex)
         {
-            return Array.Empty<string>();
+            return new CheckedProbeResult<string>(false, Array.Empty<string>(), ex.Message);
         }
     }
 
@@ -1418,13 +1808,16 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         string? displayName,
         string? executablePath,
         IReadOnlyDictionary<int, IReadOnlyList<string>> activeServices,
-        IReadOnlySet<int> protectedAncestors)
+        IReadOnlySet<int> protectedAncestors,
+        long? creationTimeFileTime = null,
+        string? ownerSid = null)
     {
         if (!accumulators.TryGetValue(pid, out var acc))
         {
             activeServices.TryGetValue(pid, out var services);
             var sessionId = Kernel32Native.ProcessIdToSessionId((uint)pid, out var sid) ? (int?)sid : null;
             var isCritical = ProcessSafetyGuard.IsSystemOrCriticalProcess(pid, processName, services, protectedAncestors);
+            creationTimeFileTime ??= ProcessSafetyGuard.TryGetProcessCreationTimeFileTime(pid);
 
             acc = new ProcessOccupancyAccumulator(
                 pid,
@@ -1433,12 +1826,14 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 executablePath,
                 sessionId,
                 isCritical,
-                services);
+                services,
+                creationTimeFileTime,
+                ownerSid);
             accumulators[pid] = acc;
         }
         else
         {
-            acc.MergeMetadata(displayName, executablePath);
+            acc.MergeMetadata(displayName, executablePath, creationTimeFileTime, ownerSid);
         }
 
         return acc;
@@ -1527,35 +1922,114 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         return nullIdx > 0 ? new string(buf, 0, nullIdx) : null;
     }
 
-    internal static string? TryGetVolumeGuidForPath(string path)
+    /// <summary>
+    /// Resolves the true underlying Windows Volume GUID (e.g. \\?\Volume{GUID}\) for any path by opening
+    /// a handle to the path (or its nearest existing ancestor directory when uncreated) WITHOUT
+    /// FILE_FLAG_OPEN_REPARSE_POINT and calling GetFinalPathNameByHandleW(..., VOLUME_NAME_GUID),
+    /// penetrating symlinks, junctions, SUBST drives, and NTFS/ReFS directory mount points (SR-17).
+    /// </summary>
+    public static UnderlyingVolumeResolution ResolveUnderlyingVolumeForPath(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return new UnderlyingVolumeResolution(false, null, null, "Path is empty.");
+        }
+
         try
         {
-            var probe = path;
-            if (File.Exists(probe))
+            var trimmed = ReparsePointHelper.StripNtPrefix(path.Trim());
+            if (trimmed.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
             {
-                probe = Path.GetDirectoryName(probe) ?? probe;
+                var endBrace = trimmed.IndexOf('}');
+                if (endBrace > 0)
+                {
+                    var volGuid = EnsureTrailingBackslash(trimmed[..(endBrace + 1)]);
+                    return new UnderlyingVolumeResolution(true, volGuid, trimmed);
+                }
             }
 
-            var root = Path.GetPathRoot(Path.GetFullPath(probe));
-            if (string.IsNullOrWhiteSpace(root))
+            var fullPath = Path.GetFullPath(trimmed);
+
+            // Walk upward to the nearest existing file or ancestor directory (supports uncreated staging dirs!)
+            var existingProbe = fullPath;
+            while (!string.IsNullOrEmpty(existingProbe)
+                   && !File.Exists(existingProbe)
+                   && !Directory.Exists(existingProbe))
             {
-                return null;
+                var parent = Path.GetDirectoryName(existingProbe.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, existingProbe, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                existingProbe = parent;
             }
 
-            var buf = new char[128];
-            if (!Kernel32Native.GetVolumeNameForVolumeMountPointW(EnsureTrailingBackslash(root), buf, (uint)buf.Length))
+            // 1. Authoritative handle-based resolution via GetFinalPathNameByHandleW(VOLUME_NAME_GUID)
+            if (File.Exists(existingProbe) || Directory.Exists(existingProbe))
             {
-                return null;
+                using var handle = Kernel32Native.CreateFileW(
+                    LongPathHelper.ToExtendedPath(existingProbe),
+                    0, // Metadata-only access: works on directories, junctions, and locked system files (e.g. pagefile.sys)
+                    Kernel32Native.FileShareAll,
+                    nint.Zero,
+                    Kernel32Native.OpenExisting,
+                    Kernel32Native.FileFlagBackupSemantics, // Intentionally omit FileFlagOpenReparsePoint -> follow reparse points!
+                    nint.Zero);
+
+                if (!handle.IsInvalid)
+                {
+                    var guidPathBuf = new char[1024];
+                    var chars = Kernel32Native.GetFinalPathNameByHandleW(
+                        handle.DangerousGetHandle(),
+                        guidPathBuf,
+                        (uint)guidPathBuf.Length,
+                        Kernel32Native.VolumeNameGuid);
+                    if (chars > 0 && chars < guidPathBuf.Length)
+                    {
+                        var finalGuidPath = new string(guidPathBuf, 0, (int)chars);
+                        var braceIdx = finalGuidPath.IndexOf('}');
+                        if (finalGuidPath.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase) && braceIdx > 0)
+                        {
+                            var volGuid = EnsureTrailingBackslash(finalGuidPath[..(braceIdx + 1)]);
+                            return new UnderlyingVolumeResolution(true, volGuid, finalGuidPath);
+                        }
+                    }
+                }
             }
 
-            var idx = Array.IndexOf(buf, '\0');
-            return idx > 0 ? new string(buf, 0, idx) : null;
+            // 2. Kernel mount-point-aware fallback: GetVolumePathNameW + GetVolumeNameForVolumeMountPointW
+            //    (unlike Path.GetPathRoot, GetVolumePathNameW penetrates NTFS/ReFS directory mount points!)
+            var mountRootBuf = new char[1024];
+            if (Kernel32Native.GetVolumePathNameW(existingProbe, mountRootBuf, (uint)mountRootBuf.Length))
+            {
+                var mountRootIdx = Array.IndexOf(mountRootBuf, '\0');
+                var mountRoot = mountRootIdx > 0 ? new string(mountRootBuf, 0, mountRootIdx) : string.Empty;
+                if (!string.IsNullOrWhiteSpace(mountRoot))
+                {
+                    var guidBuf = new char[128];
+                    if (Kernel32Native.GetVolumeNameForVolumeMountPointW(EnsureTrailingBackslash(mountRoot), guidBuf, (uint)guidBuf.Length))
+                    {
+                        var idx = Array.IndexOf(guidBuf, '\0');
+                        if (idx > 0)
+                        {
+                            return new UnderlyingVolumeResolution(true, EnsureTrailingBackslash(new string(guidBuf, 0, idx)), mountRoot);
+                        }
+                    }
+                }
+            }
+
+            return new UnderlyingVolumeResolution(false, null, null, $"Could not resolve underlying volume GUID for '{path}'.");
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return new UnderlyingVolumeResolution(false, null, null, ex.Message);
         }
+    }
+
+    internal static string? TryGetVolumeGuidForPath(string path)
+    {
+        var res = ResolveUnderlyingVolumeForPath(path);
+        return res.Succeeded ? res.VolumeGuidPath : null;
     }
 
     private static string? NormalizeVolumeGuid(string? guidPath)
@@ -1619,6 +2093,8 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
         private readonly int? _sessionId;
         private readonly bool _isSystemOrCritical;
         private readonly IReadOnlyList<string>? _serviceNames;
+        private long? _creationTimeFileTime;
+        private string? _ownerSid;
         private readonly HashSet<string> _sources = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<VolumeHandleKind> _kinds = [];
         private readonly Dictionary<string, VolumeHandleKind> _paths = new(StringComparer.OrdinalIgnoreCase);
@@ -1633,7 +2109,9 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             string? executablePath,
             int? sessionId,
             bool isSystemOrCritical,
-            IReadOnlyList<string>? serviceNames)
+            IReadOnlyList<string>? serviceNames,
+            long? creationTimeFileTime = null,
+            string? ownerSid = null)
         {
             _pid = pid;
             _processName = processName;
@@ -1642,9 +2120,15 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             _sessionId = sessionId;
             _isSystemOrCritical = isSystemOrCritical;
             _serviceNames = serviceNames;
+            _creationTimeFileTime = creationTimeFileTime;
+            _ownerSid = ownerSid;
         }
 
-        public void MergeMetadata(string? displayName, string? executablePath)
+        public void MergeMetadata(
+            string? displayName,
+            string? executablePath,
+            long? creationTimeFileTime = null,
+            string? ownerSid = null)
         {
             if (string.IsNullOrWhiteSpace(_displayName) && !string.IsNullOrWhiteSpace(displayName))
             {
@@ -1653,6 +2137,14 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             if (string.IsNullOrWhiteSpace(_executablePath) && !string.IsNullOrWhiteSpace(executablePath))
             {
                 _executablePath = executablePath;
+            }
+            if (!_creationTimeFileTime.HasValue && creationTimeFileTime.HasValue)
+            {
+                _creationTimeFileTime = creationTimeFileTime;
+            }
+            if (string.IsNullOrWhiteSpace(_ownerSid) && !string.IsNullOrWhiteSpace(ownerSid))
+            {
+                _ownerSid = ownerSid;
             }
         }
 
@@ -1694,6 +2186,17 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             }
         }
 
+        public IsolatedHandleMatchedProcess ToIsolatedDto() => new(
+            ProcessId: _pid,
+            ProcessName: _processName,
+            DisplayName: _displayName,
+            ExecutablePath: _executablePath,
+            CommandLine: _commandLine,
+            CreationTimeFileTime: _creationTimeFileTime,
+            OwnerSid: _ownerSid,
+            Sources: _sources.ToList(),
+            MatchedPaths: _paths.Select(kv => new IsolatedMatchedPathEntry(kv.Key, kv.Value, true)).ToList());
+
         public OccupyingProcessInfo Build()
         {
             var orderedPaths = _paths
@@ -1727,7 +2230,9 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
                 OccupiedPaths: orderedPaths,
                 TotalMatchedHandles: effectiveHandles,
                 HandleKinds: orderedKinds,
-                ServiceNames: _serviceNames);
+                ServiceNames: _serviceNames,
+                CreationTimeFileTime: _creationTimeFileTime,
+                OwnerSid: _ownerSid);
         }
 
         private static int GetKindPriority(VolumeHandleKind kind) => kind switch
@@ -1740,204 +2245,6 @@ public sealed class VolumeLockInspector : IVolumeLockInspector
             VolumeHandleKind.LoadedModule => 5,
             _ => 6
         };
-    }
-
-    /// <summary>
-    /// Dedicated background worker thread for NtQueryObject(ObjectNameInformation) with a strict per-handle
-    /// timeout so a stuck filter/pipe IRP can NEVER deadlock handle enumeration.
-    /// </summary>
-    private sealed class SafeObjectNameQuerier : IDisposable
-    {
-        private readonly int _timeoutMs;
-        private WorkerSlot? _worker;
-
-        public SafeObjectNameQuerier(int timeoutMs)
-        {
-            _timeoutMs = timeoutMs;
-            _worker = new WorkerSlot();
-        }
-
-        public (bool Success, string? ObjectName, bool TimedOut) TryQueryObjectName(nint handle)
-        {
-            _worker ??= new WorkerSlot();
-            var result = _worker.Execute(handle, _timeoutMs);
-            if (result.TimedOut)
-            {
-                // Abandon wedged worker thread cleanly (it is IsBackground = true and owns its own buffer).
-                _worker = null;
-            }
-            return result;
-        }
-
-        public void Dispose()
-        {
-            _worker?.Dispose();
-            _worker = null;
-        }
-
-        private sealed class WorkerSlot : IDisposable
-        {
-            private const int InitialBufferBytes = 8192;
-            private readonly ManualResetEventSlim _requestReady = new(false);
-            private readonly ManualResetEventSlim _responseReady = new(false);
-            private readonly Thread _thread;
-            private nint _currentHandle;
-            private volatile bool _stop;
-            private volatile bool _abandoned;
-            private bool _lastSuccess;
-            private string? _lastName;
-
-            public WorkerSlot()
-            {
-                _thread = new Thread(Loop)
-                {
-                    IsBackground = true,
-                    Name = "VolumeLockInspector-NtQueryObject"
-                };
-                _thread.Start();
-            }
-
-            public (bool Success, string? ObjectName, bool TimedOut) Execute(nint handle, int timeoutMs)
-            {
-                _currentHandle = handle;
-                _lastSuccess = false;
-                _lastName = null;
-                _responseReady.Reset();
-                _requestReady.Set();
-
-                if (!_responseReady.Wait(timeoutMs))
-                {
-                    _abandoned = true;
-                    return (false, null, true);
-                }
-
-                return (_lastSuccess, _lastName, false);
-            }
-
-            private void Loop()
-            {
-                var bufferSize = InitialBufferBytes;
-                var buffer = Marshal.AllocHGlobal(bufferSize);
-                try
-                {
-                    while (true)
-                    {
-                        _requestReady.Wait();
-                        _requestReady.Reset();
-                        if (_stop)
-                        {
-                            return;
-                        }
-
-                        var h = _currentHandle;
-                        // Filter non-disk handles inside the timeout-guarded worker thread so even a
-                        // synchronous named pipe that blocks NtQueryVolumeInformationFile cannot stall the scan.
-                        var fileType = Kernel32Native.GetFileType(h);
-                        if (_abandoned)
-                        {
-                            Kernel32Native.CloseHandle(h);
-                            return;
-                        }
-                        if (fileType != Kernel32Native.FileTypeDisk)
-                        {
-                            _responseReady.Set();
-                            continue;
-                        }
-
-                        var status = NtDllNative.NtQueryObject(
-                            h,
-                            NtDllNative.ObjectNameInformation,
-                            buffer,
-                            (uint)bufferSize,
-                            out var requiredLen);
-
-                        if (_abandoned)
-                        {
-                            Kernel32Native.CloseHandle(h);
-                            return;
-                        }
-
-                        if ((status == NtDllNative.StatusInfoLengthMismatch
-                                || status == NtDllNative.StatusBufferTooSmall
-                                || status == NtDllNative.StatusBufferOverflow)
-                            && requiredLen > bufferSize
-                            && requiredLen <= 65536)
-                        {
-                            Marshal.FreeHGlobal(buffer);
-                            bufferSize = (int)requiredLen + 256;
-                            buffer = Marshal.AllocHGlobal(bufferSize);
-                            status = NtDllNative.NtQueryObject(
-                                h,
-                                NtDllNative.ObjectNameInformation,
-                                buffer,
-                                (uint)bufferSize,
-                                out _);
-                        }
-
-                        if (_abandoned)
-                        {
-                            Kernel32Native.CloseHandle(h);
-                            return;
-                        }
-
-                        if (status == NtDllNative.StatusSuccess)
-                        {
-                            var ustr = Marshal.PtrToStructure<NtDllNative.UnicodeString>(buffer);
-                            if (ustr.Length > 0 && ustr.Buffer != nint.Zero)
-                            {
-                                _lastName = Marshal.PtrToStringUni(ustr.Buffer, ustr.Length / 2);
-                                _lastSuccess = !string.IsNullOrEmpty(_lastName);
-                            }
-                        }
-
-                        if (!_lastSuccess)
-                        {
-                            var pathBuf = new char[1024];
-                            var chars = Kernel32Native.GetFinalPathNameByHandleW(h, pathBuf, (uint)pathBuf.Length, Kernel32Native.VolumeNameNt);
-                            if (chars > 0 && chars < pathBuf.Length)
-                            {
-                                _lastName = new string(pathBuf, 0, (int)chars);
-                                _lastSuccess = true;
-                            }
-                        }
-
-                        if (_abandoned)
-                        {
-                            Kernel32Native.CloseHandle(h);
-                            return;
-                        }
-
-                        _responseReady.Set();
-                    }
-                }
-                catch
-                {
-                    if (_abandoned)
-                    {
-                        try { Kernel32Native.CloseHandle(_currentHandle); } catch { /* ignore */ }
-                        return;
-                    }
-                    _lastSuccess = false;
-                    _lastName = null;
-                    _responseReady.Set();
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
-            }
-
-            public void Dispose()
-            {
-                _stop = true;
-                _requestReady.Set();
-                if (_thread.Join(100))
-                {
-                    _requestReady.Dispose();
-                    _responseReady.Dispose();
-                }
-            }
-        }
     }
 }
 

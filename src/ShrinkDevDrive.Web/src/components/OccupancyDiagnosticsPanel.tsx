@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,6 +22,7 @@ import type {
 
 interface OccupancyDiagnosticsPanelProps {
   title?: string;
+  targetPath?: string;
   lockReport?: VhdxLockInspectionReport | null;
   fallbackProcesses?: OccupyingProcessInfo[];
   loading?: boolean;
@@ -31,7 +32,7 @@ interface OccupancyDiagnosticsPanelProps {
   compactLayout?: boolean;
   rescanLabel?: string;
   onRescan: (elevated: boolean) => void;
-  onTerminateProcess?: (processId: number, processName: string) => void;
+  onTerminateProcess?: (processId: number, processName: string, creationTimeFileTime: number) => void;
   onForceDetach?: () => void;
 }
 
@@ -56,6 +57,7 @@ function formatHandleKindBadge(kind: VolumeHandleKind): { label: string; classNa
 
 export function OccupancyDiagnosticsPanel({
   title = '卷占用与句柄诊断',
+  targetPath,
   lockReport,
   fallbackProcesses,
   loading = false,
@@ -73,6 +75,22 @@ export function OccupancyDiagnosticsPanel({
   const [expandedPids, setExpandedPids] = useState<Record<number, boolean>>({});
   const [showUninspectableList, setShowUninspectableList] = useState(false);
 
+  const canForceDismount = lockReport?.canForceDismount ?? true;
+  const isAttached = lockReport?.isAttached ?? true;
+
+  // SR-20: Close open inline confirmations immediately on disk switch, rescan, or guardrail change!
+  useEffect(() => {
+    setConfirmKillPid(null);
+    setConfirmForceDetach(false);
+    setExpandedPids({});
+  }, [targetPath, lockReport?.vhdxPath, lockReport?.inputPath]);
+
+  useEffect(() => {
+    if (loading || !canForceDismount || !isAttached) {
+      setConfirmForceDetach(false);
+    }
+  }, [loading, canForceDismount, isAttached]);
+
   const processes: OccupyingProcessInfo[] =
     lockReport?.occupyingProcesses && lockReport.occupyingProcesses.length > 0
       ? lockReport.occupyingProcesses
@@ -82,8 +100,6 @@ export function OccupancyDiagnosticsPanel({
   const uninspectableCount = lockReport?.uninspectableProcessCount ?? 0;
   const uninspectableProcesses: UninspectableProcessInfo[] = lockReport?.uninspectableProcesses ?? [];
   const requiresElevationScan = lockReport?.requiresElevationForFullHandleScan ?? false;
-  const isAttached = lockReport?.isAttached ?? true;
-  const canForceDismount = lockReport?.canForceDismount ?? true;
   const safetyBlockers = lockReport?.forceDismountSafetyBlockers ?? [];
   const anyVolumeInUse = lockReport?.anyVolumeInUse ?? processes.length > 0;
 
@@ -164,12 +180,17 @@ export function OccupancyDiagnosticsPanel({
       </div>
 
       {/* Inline Force Detach Risk Confirmation */}
-      {confirmForceDetach && onForceDetach && (
+      {confirmForceDetach && onForceDetach && isAttached && canForceDismount && (
         <div className="rounded-lg border border-red-500/45 bg-red-500/10 p-3 space-y-2">
           <div className="font-semibold text-red-700 dark:text-red-300 flex items-center gap-1.5">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             确认强制切断句柄并卸载 VHDX？（将请求 Windows UAC 提权）
           </div>
+          {targetPath && (
+            <div className="font-mono-data text-[11px] text-[var(--text-primary)] break-all">
+              目标磁盘：{targetPath}
+            </div>
+          )}
           <p className="text-[var(--text-secondary)]">
             操作会先执行 <code>FlushFileBuffers</code> 落盘，再调用 <code>FSCTL_DISMOUNT_VOLUME</code> +{' '}
             <code>IOCTL_VOLUME_OFFLINE</code> 使该卷上所有打开的文件/目录句柄立即失效并分离虚拟磁盘（不会杀死宿主机进程）。请确保该盘内没有未保存的编辑器内容；卸载完成后即可免 UAC 直接执行离线原地缩容。
@@ -177,8 +198,9 @@ export function OccupancyDiagnosticsPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={detaching}
+              disabled={detaching || loading || busy || !canForceDismount || !isAttached}
               onClick={() => {
+                if (detaching || loading || busy || !canForceDismount || !isAttached) return;
                 setConfirmForceDetach(false);
                 onForceDetach();
               }}
@@ -305,10 +327,11 @@ export function OccupancyDiagnosticsPanel({
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={isTerminatingThis || busy}
+                            disabled={isTerminatingThis || busy || loading || !proc.creationTimeFileTime}
                             onClick={() => {
+                              if (!proc.creationTimeFileTime) return;
                               setConfirmKillPid(null);
-                              onTerminateProcess(proc.processId, proc.processName);
+                              onTerminateProcess(proc.processId, proc.processName, proc.creationTimeFileTime);
                             }}
                             className="rounded bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
                           >
@@ -325,7 +348,8 @@ export function OccupancyDiagnosticsPanel({
                       ) : (
                         <button
                           type="button"
-                          disabled={isTerminatingThis || busy}
+                          disabled={isTerminatingThis || busy || loading || !proc.creationTimeFileTime}
+                          title={!proc.creationTimeFileTime ? '缺少进程创建时间戳校验，禁止裸 PID 结束' : undefined}
                           onClick={() => setConfirmKillPid(proc.processId)}
                           className="inline-flex items-center gap-1 rounded-md border border-red-500/35 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-700 dark:text-red-300 hover:bg-red-500/20 disabled:opacity-45 cursor-pointer"
                         >

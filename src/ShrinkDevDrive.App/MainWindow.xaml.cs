@@ -17,6 +17,23 @@ public partial class MainWindow : Window
     private readonly AppBridgeDispatcher _bridge;
     private bool _webViewReady;
 
+    public static bool IsTrustedWebMessageSource(string? sourceUri)
+    {
+        if (string.IsNullOrWhiteSpace(sourceUri))
+        {
+            return false;
+        }
+        if (!Uri.TryCreate(sourceUri.Trim(), UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+        return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(uri.Host, VirtualHostName, StringComparison.OrdinalIgnoreCase)
+            && uri.IsDefaultPort
+            && (string.Equals(uri.AbsolutePath, "/", StringComparison.Ordinal)
+                || string.Equals(uri.AbsolutePath, "/index.html", StringComparison.OrdinalIgnoreCase));
+    }
+
     public MainWindow()
     {
         InitializeComponent();
@@ -51,12 +68,17 @@ public partial class MainWindow : Window
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.IsBuiltInErrorPageEnabled = false;
             core.Settings.IsWebMessageEnabled = true;
+            core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            core.Settings.IsSwipeNavigationEnabled = false;
+            core.Settings.IsPinchZoomEnabled = false;
+            core.Settings.IsGeneralAutofillEnabled = false;
+            core.Settings.IsPasswordAutosaveEnabled = false;
 #if !DEBUG
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = false;
 #endif
 
-            // Security guardrail: strictly block any navigation outside the offline virtual host.
+            // SR-28: Strictly block any top-level OR sub-frame navigation outside the offline virtual host.
             core.NavigationStarting += (_, navArgs) =>
             {
                 if (!navArgs.Uri.StartsWith(VirtualOrigin, StringComparison.OrdinalIgnoreCase))
@@ -65,13 +87,26 @@ public partial class MainWindow : Window
                 }
             };
 
+            core.FrameNavigationStarting += (_, frameNavArgs) =>
+            {
+                if (!frameNavArgs.Uri.StartsWith(VirtualOrigin, StringComparison.OrdinalIgnoreCase))
+                {
+                    frameNavArgs.Cancel = true;
+                }
+            };
+
             core.NewWindowRequested += (_, newWinArgs) =>
             {
                 newWinArgs.Handled = true;
             };
 
+            // SR-28: Validate msgArgs.Source matches the exact trusted offline app document URI on EVERY message!
             core.WebMessageReceived += (_, msgArgs) =>
             {
+                if (!IsTrustedWebMessageSource(msgArgs.Source))
+                {
+                    return;
+                }
                 var raw = msgArgs.WebMessageAsJson;
                 _ = Task.Run(() => _bridge.HandleRawMessageAsync(raw));
             };
@@ -105,7 +140,7 @@ public partial class MainWindow : Window
             core.SetVirtualHostNameToFolderMapping(
                 VirtualHostName,
                 wwwroot,
-                CoreWebView2HostResourceAccessKind.Allow);
+                CoreWebView2HostResourceAccessKind.DenyCors);
 
             core.Navigate($"{VirtualOrigin}index.html");
         }
@@ -150,9 +185,10 @@ public partial class MainWindow : Window
     {
         if (App.SmokeExitAfterReadyMs is null && _bridge.HasActiveMutatingOperations)
         {
+            // SR-18: Honest closing prompt — never promise guaranteed rollback before worker confirms terminal state!
             var confirm = MessageBox.Show(
                 this,
-                "当前有正在执行的虚拟磁盘任务。关闭窗口将向后台任务发送取消信号并触发安全回滚。\n\n确定要退出 ShrinkDevDrive 吗？",
+                "当前有正在执行的虚拟磁盘写入/卸载任务。\n\n关闭窗口将向后台任务发送取消信号并短暂等待其到达安全终态；若后台尚未确认终态，事务日志/检查点将被保留，请在下次打开时前往「恢复中心」核验状态。\n\n确定要退出 ShrinkDevDrive 吗？",
                 "确认退出",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning,
@@ -163,11 +199,23 @@ public partial class MainWindow : Window
                 e.Cancel = true;
                 return;
             }
-        }
 
-        if (_bridge.HasActiveOperations)
+            _bridge.CancelAllOperations();
+            var settled = _bridge.WaitForActiveOperationsAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            if (!settled)
+            {
+                MessageBox.Show(
+                    this,
+                    "后台操作在等待窗口内尚未确认终态（状态未知）。相关撤销日志与检查点已保留，请勿在未核验前直接覆盖原盘，下次启动后请打开「恢复中心」检查并处理。",
+                    "后台状态未知（已保留恢复信息）",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+        }
+        else if (_bridge.HasActiveOperations)
         {
             _bridge.CancelAllOperations();
+            _ = _bridge.WaitForActiveOperationsAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
         }
 
         SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
@@ -222,14 +270,16 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private static string? ResolveWwwRootDirectory()
+    internal static string? ResolveWwwRootDirectory()
     {
         var localWwwRoot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
         if (Directory.Exists(localWwwRoot)) return localWwwRoot;
 
-        // Dev fallback when launching from bin\Debug directly while dist exists in sibling project.
+#if DEBUG
+        // Dev-only fallback when launching from bin\Debug directly while dist exists in sibling project (SR-28: forbidden in Release!).
         var devDist = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "ShrinkDevDrive.Web", "dist"));
         if (Directory.Exists(devDist)) return devDist;
+#endif
 
         return null;
     }

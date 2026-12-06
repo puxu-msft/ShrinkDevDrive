@@ -1,14 +1,18 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
+using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.Ipc;
 
 /// <summary>
 /// Cryptographic helpers and strict Windows ACL factories for local Named Pipe IPC
-/// and one-time authentication token files (never passing secrets on process command lines).
+/// and one-time authentication token files with atomic create-time DACL, reparse-point rejection,
+/// single-handle consume/zero/delete, and peer PID/SID verification (SR-26).
 /// </summary>
 public static class PipeSecurityHelper
 {
@@ -25,7 +29,6 @@ public static class PipeSecurityHelper
         var adminGroup = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
         var security = new PipeSecurity();
-        // Disable inheritance so Everyone / Users / Authenticated Users never gain pipe access.
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new PipeAccessRule(currentUser, PipeAccessRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new PipeAccessRule(adminGroup, PipeAccessRights.FullControl, AccessControlType.Allow));
@@ -47,6 +50,66 @@ public static class PipeSecurityHelper
             pipeSecurity: pipeSecurity);
     }
 
+    /// <summary>
+    /// Verifies local client PID immediately on Named Pipe connect (SR-26).
+    /// </summary>
+    public static uint VerifyConnectedPipeClientPid(NamedPipeServerStream server, int? expectedChildPid)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+
+        if (!Kernel32Native.GetNamedPipeClientProcessId(server.SafePipeHandle, out var clientPid) || clientPid == 0)
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"Refusing IPC connection: failed to verify local client PID (Win32 error {err}).");
+        }
+
+        if (expectedChildPid.HasValue && (int)clientPid != expectedChildPid.Value)
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing IPC connection: connected peer PID {clientPid} does not match launched worker PID {expectedChildPid.Value}.");
+        }
+
+        return clientPid;
+    }
+
+    /// <summary>
+    /// Verifies the connected Named Pipe peer user SID AFTER at least one byte (the auth frame) has been
+    /// read from the pipe (Win32 ImpersonateNamedPipeClient requires prior pipe read; error 1368 otherwise) (SR-26).
+    /// </summary>
+    public static void VerifyConnectedPipePeerSid(NamedPipeServerStream server)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+
+        var expectedUserSid = WindowsIdentity.GetCurrent().User;
+        if (!AdvApi32Native.ImpersonateNamedPipeClient(server.SafePipeHandle))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"Refusing IPC connection: ImpersonateNamedPipeClient failed (Win32 error {err}).");
+        }
+
+        try
+        {
+            using var peerIdentity = WindowsIdentity.GetCurrent();
+            var peerSid = peerIdentity.User;
+            var peerPrincipal = new WindowsPrincipal(peerIdentity);
+            var sameUser = expectedUserSid is not null && peerSid is not null && expectedUserSid.Equals(peerSid);
+            var isElevatedAdmin = peerPrincipal.IsInRole(WindowsBuiltInRole.Administrator);
+            if (!sameUser && !isElevatedAdmin)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing IPC connection: peer SID '{peerSid}' does not match host user SID '{expectedUserSid}' and is not an Administrator.");
+            }
+        }
+        finally
+        {
+            _ = AdvApi32Native.RevertToSelf();
+        }
+    }
+
+    /// <summary>
+    /// Creates a one-time IPC token file with an ATOMIC create-time DACL (current user + Administrators only,
+    /// protected against inheritance), rejecting reparse points on both directory and file (SR-26).
+    /// </summary>
     public static string CreateProtectedTokenFile(string authToken, string? directoryOverride = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(authToken);
@@ -59,46 +122,132 @@ public static class PipeSecurityHelper
             : Path.GetFullPath(directoryOverride);
 
         Directory.CreateDirectory(dir);
-        ApplyRestrictedDirectoryAcl(dir);
+        RejectReparsePointPath(dir, "IPC token directory");
+        ApplyRestrictedDirectoryAclOrThrow(dir);
 
-        var tokenPath = Path.Combine(dir, $"tok-{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}.tmp");
-        var bytes = Encoding.UTF8.GetBytes(authToken);
+        var currentUserSid = WindowsIdentity.GetCurrent().User?.Value
+            ?? throw new InvalidOperationException("Unable to determine current Windows user SID for token file DACL.");
+        var sddl = $"D:P(A;;FA;;;{currentUserSid})(A;;FA;;;BA)";
 
-        using (var fs = new FileStream(tokenPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        if (!AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                AdvApi32Native.SddlRevision1,
+                out var secDescPtr,
+                out _))
         {
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
+            Win32ExceptionHelper.ThrowLastWin32Error(nameof(AdvApi32Native.ConvertStringSecurityDescriptorToSecurityDescriptorW), dir);
         }
 
-        ApplyRestrictedFileAcl(tokenPath);
-        return tokenPath;
+        try
+        {
+            var tokenPath = Path.Combine(dir, $"tok-{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}.tmp");
+            var sa = new Kernel32Native.SecurityAttributes
+            {
+                Length = (uint)Marshal.SizeOf<Kernel32Native.SecurityAttributes>(),
+                SecurityDescriptor = secDescPtr,
+                InheritHandle = false
+            };
+
+            var saPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Kernel32Native.SecurityAttributes>());
+            try
+            {
+                Marshal.StructureToPtr(sa, saPtr, false);
+                using var handle = Kernel32Native.CreateFileW(
+                    tokenPath,
+                    Kernel32Native.GenericWrite,
+                    0,
+                    saPtr,
+                    Kernel32Native.CreateNew,
+                    Kernel32Native.FileAttributeNormal | Kernel32Native.FileFlagOpenReparsePoint,
+                    nint.Zero);
+
+                if (handle.IsInvalid)
+                {
+                    Win32ExceptionHelper.ThrowLastWin32Error("CreateFileW(CreateProtectedTokenFile)", tokenPath);
+                }
+
+                VerifyHandleNotReparsePoint(handle, tokenPath);
+
+                var bytes = Encoding.UTF8.GetBytes(authToken);
+                using var fs = new FileStream(handle, FileAccess.Write, bufferSize: 256);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(saPtr);
+            }
+
+            return tokenPath;
+        }
+        finally
+        {
+            if (secDescPtr != nint.Zero)
+            {
+                Kernel32Native.LocalFree(secDescPtr);
+            }
+        }
     }
 
     /// <summary>
-    /// Reads the one-time token file and immediately zeroes and deletes it so it cannot be replayed.
+    /// Opens the one-time token file in a SINGLE exclusive handle (rejecting reparse points),
+    /// reads the token, overwrites the exact same handle with zeros, flushes, and marks it for deletion
+    /// via FileDispositionInfo BEFORE closing — explicitly throwing if cleanup fails (SR-26).
     /// </summary>
     public static string ConsumeTokenFile(string tokenFilePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenFilePath);
         var full = Path.GetFullPath(tokenFilePath);
-        if (!File.Exists(full))
+        var parentDir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(parentDir))
         {
-            throw new UnauthorizedAccessException($"IPC token file not found: '{full}'.");
+            RejectReparsePointPath(parentDir, "IPC token parent directory");
         }
 
-        try
+        using var handle = Kernel32Native.CreateFileW(
+            full,
+            Kernel32Native.GenericRead | Kernel32Native.GenericWrite | Kernel32Native.DeleteAccess,
+            0,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            Kernel32Native.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (handle.IsInvalid)
         {
-            var token = File.ReadAllText(full, Encoding.UTF8).Trim();
-            if (string.IsNullOrWhiteSpace(token))
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"IPC token file could not be opened exclusively ('{full}', Win32 error {err}).");
+        }
+
+        VerifyHandleNotReparsePoint(handle, full);
+
+        string token;
+        using (var fs = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 256))
+        {
+            if (fs.Length <= 0 || fs.Length > 4096)
             {
-                throw new UnauthorizedAccessException("IPC token file was empty.");
+                MarkHandleForDeleteOrThrow(handle, full);
+                throw new UnauthorizedAccessException($"IPC token file has invalid length ({fs.Length} B).");
             }
-            return token;
+
+            var buf = new byte[fs.Length];
+            fs.ReadExactly(buf, 0, buf.Length);
+            token = Encoding.UTF8.GetString(buf).Trim();
+
+            Array.Clear(buf);
+            fs.Seek(0, SeekOrigin.Begin);
+            fs.Write(buf, 0, buf.Length);
+            fs.Flush(flushToDisk: true);
+
+            MarkHandleForDeleteOrThrow(handle, full);
         }
-        finally
+
+        if (string.IsNullOrWhiteSpace(token))
         {
-            SecureDeleteTokenFile(full);
+            throw new UnauthorizedAccessException("IPC token file was empty.");
         }
+
+        return token;
     }
 
     public static void SecureDeleteTokenFile(string? tokenFilePath)
@@ -109,63 +258,100 @@ public static class PipeSecurityHelper
             var full = Path.GetFullPath(tokenFilePath);
             if (!File.Exists(full)) return;
 
-            var len = new FileInfo(full).Length;
-            if (len > 0 && len <= 4096)
+            using var handle = Kernel32Native.CreateFileW(
+                full,
+                Kernel32Native.GenericWrite | Kernel32Native.DeleteAccess,
+                0,
+                nint.Zero,
+                Kernel32Native.OpenExisting,
+                Kernel32Native.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (handle.IsInvalid) return;
+            VerifyHandleNotReparsePoint(handle, full);
+
+            using var fs = new FileStream(handle, FileAccess.Write, bufferSize: 256);
+            if (fs.Length > 0 && fs.Length <= 4096)
             {
-                using var fs = new FileStream(full, FileMode.Open, FileAccess.Write, FileShare.None);
-                var zeros = new byte[len];
+                var zeros = new byte[fs.Length];
                 fs.Write(zeros, 0, zeros.Length);
                 fs.Flush(flushToDisk: true);
             }
-
-            File.Delete(full);
+            var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
+            _ = Kernel32Native.SetFileInformationByHandle(
+                handle,
+                Kernel32Native.FileDispositionInfoClass,
+                ref disp,
+                (uint)Marshal.SizeOf<Kernel32Native.FileDispositionInfoNative>());
         }
         catch
         {
-            // Best-effort cleanup.
+            // Best-effort cleanup when host cleans up after worker already consumed the file.
         }
     }
 
-    private static void ApplyRestrictedFileAcl(string filePath)
+    private static void MarkHandleForDeleteOrThrow(SafeFileHandle handle, string path)
     {
-        var currentUser = WindowsIdentity.GetCurrent().User!;
+        var disp = new Kernel32Native.FileDispositionInfoNative { DeleteFile = true };
+        if (!Kernel32Native.SetFileInformationByHandle(
+                handle,
+                Kernel32Native.FileDispositionInfoClass,
+                ref disp,
+                (uint)Marshal.SizeOf<Kernel32Native.FileDispositionInfoNative>()))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new IOException($"Failed to mark consumed IPC token file '{path}' for deletion (Win32 error {err}).");
+        }
+    }
+
+    private static void RejectReparsePointPath(string path, string label)
+    {
+        var attrs = Kernel32Native.GetFileAttributesW(path);
+        if (attrs != uint.MaxValue && (attrs & Kernel32Native.FileAttributeReparsePoint) != 0)
+        {
+            throw new UnauthorizedAccessException($"Refusing to use reparse point as {label}: '{path}'.");
+        }
+    }
+
+    private static void VerifyHandleNotReparsePoint(SafeFileHandle handle, string path)
+    {
+        if (!Kernel32Native.GetFileInformationByHandleEx(
+                handle,
+                Kernel32Native.FileBasicInfoClass,
+                out Kernel32Native.FileBasicInfoNative basicInfo,
+                (uint)Marshal.SizeOf<Kernel32Native.FileBasicInfoNative>()))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"Failed to verify attributes of IPC token handle '{path}' (Win32 error {err}).");
+        }
+
+        if ((basicInfo.FileAttributes & Kernel32Native.FileAttributeReparsePoint) != 0)
+        {
+            throw new UnauthorizedAccessException($"Refusing to read or write reparse-point IPC token file: '{path}'.");
+        }
+    }
+
+    private static void ApplyRestrictedDirectoryAclOrThrow(string dirPath)
+    {
+        var currentUser = WindowsIdentity.GetCurrent().User
+            ?? throw new InvalidOperationException("Unable to determine current Windows user SID.");
         var adminGroup = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
-        var fileInfo = new FileInfo(filePath);
-        var security = new FileSecurity();
+        var dirInfo = new DirectoryInfo(dirPath);
+        var security = new DirectorySecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(currentUser, FileSystemRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(adminGroup, FileSystemRights.FullControl, AccessControlType.Allow));
-        fileInfo.SetAccessControl(security);
-    }
-
-    private static void ApplyRestrictedDirectoryAcl(string dirPath)
-    {
-        try
-        {
-            var currentUser = WindowsIdentity.GetCurrent().User!;
-            var adminGroup = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-
-            var dirInfo = new DirectoryInfo(dirPath);
-            var security = new DirectorySecurity();
-            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            security.AddAccessRule(new FileSystemAccessRule(
-                currentUser,
-                FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            security.AddAccessRule(new FileSystemAccessRule(
-                adminGroup,
-                FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            dirInfo.SetAccessControl(security);
-        }
-        catch
-        {
-            // Directory ACL is defense-in-depth; file ACL is enforced per token file.
-        }
+        security.AddAccessRule(new FileSystemAccessRule(
+            currentUser,
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            adminGroup,
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        dirInfo.SetAccessControl(security);
     }
 }

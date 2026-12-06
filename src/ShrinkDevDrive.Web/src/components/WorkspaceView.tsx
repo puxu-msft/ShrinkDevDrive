@@ -126,11 +126,50 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   const [reTrimBeforeCompact, setReTrimBeforeCompact] = useState(true);
   const [zeroScan, setZeroScan] = useState(true);
 
-  // Pre-flight plans
+  // Pre-flight plans + SR-20 immutable execution confirmation snapshots + monotonic request epochs
+  interface FrozenShrinkSnapshot {
+    vhdxPath: string;
+    targetSizeInput: string;
+    targetBytes: number;
+    strategy: ShrinkStrategyOption;
+    reclaimExcessMetadataPools: boolean;
+    reclaimFreeLowRegionVhdxBlocks: boolean;
+    verifyContentHashes: boolean;
+    keepBackup: boolean;
+    restoreDriveLetter: boolean;
+    downgradeDevDriveToStandardReFs: boolean;
+    allowOnlineSource: boolean;
+    forceDismount: boolean;
+    stagingDirectory: string | null;
+    confirmationSnapshotId: string | null;
+  }
+
+  interface FrozenCompactSnapshot {
+    vhdxPath: string;
+    reTrimBeforeCompact: boolean;
+    zeroScan: boolean;
+    forceDismount: boolean;
+    confirmationSnapshotId: string | null;
+  }
+
+  const targetEpochRef = useRef(0);
+  const planEpochRef = useRef(0);
   const [planLoading, setPlanLoading] = useState(false);
   const [shrinkPlanEnv, setShrinkPlanEnv] = useState<PlanShrinkEnvelope | null>(null);
+  const [frozenShrinkSnapshot, setFrozenShrinkSnapshot] = useState<FrozenShrinkSnapshot | null>(null);
   const [compactPlan, setCompactPlan] = useState<CompactPlan | null>(null);
+  const [frozenCompactSnapshot, setFrozenCompactSnapshot] = useState<FrozenCompactSnapshot | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
+  const [confirmRollbackBanner, setConfirmRollbackBanner] = useState(false);
+
+  const invalidatePlans = () => {
+    planEpochRef.current += 1;
+    setShrinkPlanEnv(null);
+    setFrozenShrinkSnapshot(null);
+    setCompactPlan(null);
+    setFrozenCompactSnapshot(null);
+    setConfirmExecute(false);
+  };
 
   // Confirmation & Live Execution
   const [confirmExecute, setConfirmExecute] = useState(false);
@@ -154,12 +193,15 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   const [shrinkResult, setShrinkResult] = useState<ShrinkWorkflowResult | null>(null);
   const [compactResult, setCompactResult] = useState<CompactWorkflowResult | null>(null);
 
-  const checkPendingCheckpoint = async () => {
+  const anyMutatingBusy = running || detaching || terminatingPid !== null || rollingBackCheckpoint;
+
+  const checkPendingCheckpoint = async (epoch = targetEpochRef.current) => {
     try {
       const scan = await bridge.invoke<RecoveryScanResult>('recoverScan', {
         path: vhdxPath,
         recursive: false,
       });
+      if (epoch !== targetEpochRef.current) return;
       const list = scan?.resumeCheckpoints;
       if (Array.isArray(list) && list.length > 0) {
         setPendingCheckpoint(list[0]);
@@ -167,11 +209,13 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         setPendingCheckpoint(null);
       }
     } catch {
-      setPendingCheckpoint(null);
+      if (epoch === targetEpochRef.current) {
+        setPendingCheckpoint(null);
+      }
     }
   };
 
-  const loadLockReport = async (useElevatedWorker: boolean, surfaceErrors: boolean) => {
+  const loadLockReport = async (useElevatedWorker: boolean, surfaceErrors: boolean, epoch = targetEpochRef.current) => {
     setLockLoading(true);
     if (surfaceErrors) {
       setLockError(null);
@@ -182,30 +226,41 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         stagingDirectory: stagingDir.trim() || null,
         useElevatedWorker,
       });
+      if (epoch !== targetEpochRef.current) return;
       setLockReport(report);
     } catch (err) {
+      if (epoch !== targetEpochRef.current) return;
       if (surfaceErrors) {
         setLockError((err as Error).message);
       } else {
         setLockReport(null);
       }
     } finally {
-      setLockLoading(false);
+      if (epoch === targetEpochRef.current) {
+        setLockLoading(false);
+      }
     }
   };
 
-  const handleTerminateOccupyingProcess = async (processId: number, processName: string) => {
+  const handleTerminateOccupyingProcess = async (processId: number, processName: string, creationTimeFileTime: number) => {
+    if (anyMutatingBusy || creationTimeFileTime <= 0) return;
+    const epoch = targetEpochRef.current;
     setTerminatingPid(processId);
     setLockError(null);
     setLockNotice(null);
     try {
       const res = await bridge.invoke<TerminatedProcessOutcome>('terminateProcess', {
+        targetVhdxOrVolumePath: vhdxPath,
         processId,
+        creationTimeFileTime,
+        expectedProcessName: processName,
+        stagingDirectory: stagingDir.trim() || null,
         useElevatedWorker: false,
       });
+      if (epoch !== targetEpochRef.current) return;
       if (res.terminated) {
         setLockNotice(`已结束进程 ${res.processName} (PID ${res.processId})，正在重新扫描卷占用...`);
-        await loadLockReport(false, true);
+        await loadLockReport(false, true, epoch);
         if (shrinkPlanEnv) {
           await handlePlanShrink(false, forceDismount);
         } else if (compactPlan) {
@@ -215,13 +270,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         setLockError(res.statusMessage || `无法结束进程 ${processName} (PID ${processId})`);
       }
     } catch (err) {
-      setLockError((err as Error).message);
+      if (epoch === targetEpochRef.current) {
+        setLockError((err as Error).message);
+      }
     } finally {
       setTerminatingPid(null);
     }
   };
 
   const handleForceDetachVhdx = async () => {
+    if (anyMutatingBusy) return;
+    const epoch = targetEpochRef.current;
     setDetaching(true);
     setLockError(null);
     setLockNotice(null);
@@ -230,30 +289,35 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         vhdxPath,
         forceDismount: true,
         terminateUserProcesses: false,
+        stagingDirectory: stagingDir.trim() || null,
       });
+      if (epoch !== targetEpochRef.current) return;
       const disconnectedCount = res.disconnectedProcesses?.length ?? 0;
       setLockNotice(
         `已完成刷盘并强制卸载 VHDX（已断开 ${disconnectedCount} 个占用进程句柄且未杀死宿主进程），现在可直接免 UAC 执行离线 ReFS 原地缩容。`,
       );
       setLockReport(null);
+      setForceDismount(false);
+      invalidatePlans();
       await runInspect(false);
     } catch (err) {
-      setLockError((err as Error).message);
+      if (epoch === targetEpochRef.current) {
+        setLockError((err as Error).message);
+      }
     } finally {
       setDetaching(false);
     }
   };
 
   const runInspect = async (attachReadOnly: boolean) => {
+    const epoch = targetEpochRef.current;
     setInspectLoading(true);
     setInspectError(null);
-    setShrinkPlanEnv(null);
-    setCompactPlan(null);
-    setConfirmExecute(false);
+    invalidatePlans();
     try {
       const res = await bridge.invoke<InspectEnvelope>('inspect', { vhdxPath, attachReadOnly });
+      if (epoch !== targetEpochRef.current) return;
       setInspectEnv(res);
-      // Pre-populate a sensible default target size (half of current virtual size or 50 GiB for Dev Drive)
       const currentVirtual = res.report.diskInfo.virtualSizeBytes;
       const vol = res.report.volumes[0];
       const isDevDrive = vol?.devDrive?.isDevDrive === true;
@@ -268,20 +332,41 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       } else {
         setTargetSizeText('50GiB');
       }
-      await checkPendingCheckpoint();
+      await checkPendingCheckpoint(epoch);
+      if (epoch !== targetEpochRef.current) return;
       if (res.report.wasAlreadyAttached) {
-        await loadLockReport(false, false);
+        await loadLockReport(false, false, epoch);
       } else {
         setLockReport(null);
       }
     } catch (err) {
-      setInspectError((err as Error).message);
+      if (epoch === targetEpochRef.current) {
+        setInspectError((err as Error).message);
+      }
     } finally {
-      setInspectLoading(false);
+      if (epoch === targetEpochRef.current) {
+        setInspectLoading(false);
+      }
     }
   };
 
+  // SR-20: On disk switch, bump monotonic epochs AND immediately clear forceDismount, plans, checkpoints, lockReport, and confirmations!
   useEffect(() => {
+    targetEpochRef.current += 1;
+    planEpochRef.current += 1;
+    setForceDismount(false);
+    setInspectEnv(null);
+    setPendingCheckpoint(null);
+    setConfirmRollbackBanner(false);
+    setLockReport(null);
+    setLockError(null);
+    setLockNotice(null);
+    setShrinkPlanEnv(null);
+    setFrozenShrinkSnapshot(null);
+    setCompactPlan(null);
+    setFrozenCompactSnapshot(null);
+    setPlanError(null);
+    setConfirmExecute(false);
     setShrinkResult(null);
     setCompactResult(null);
     setExecError(null);
@@ -293,9 +378,13 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vhdxPath]);
 
+  // SR-24: Report ALL mutating operations (shrink/compact/resume/detach/terminate/rollback) to global busy guard!
   useEffect(() => {
-    onBusyChange(running);
-  }, [running, onBusyChange]);
+    onBusyChange(anyMutatingBusy);
+    return () => {
+      onBusyChange(false);
+    };
+  }, [anyMutatingBusy, onBusyChange]);
 
   const diskInfo = inspectEnv?.report.diskInfo ?? null;
   const primaryVolume = inspectEnv?.report.volumes[0] ?? null;
@@ -317,78 +406,122 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
 
   const handlePlanShrink = async (useElevatedWorker: boolean, forceDismountOverride?: boolean) => {
     const effectiveForceDismount = forceDismountOverride ?? forceDismount;
+    const tEpoch = targetEpochRef.current;
+    planEpochRef.current += 1;
+    const pEpoch = planEpochRef.current;
+
+    const capturedParams = {
+      vhdxPath,
+      targetSizeInput: targetSizeText,
+      strategy,
+      reclaimExcessMetadataPools: reclaimMetadataPools,
+      reclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
+      verifyContentHashes: verifyHashes,
+      keepBackup,
+      restoreDriveLetter: restoreMounts,
+      downgradeDevDriveToStandardReFs: downgradeDevDrive,
+      allowOnlineSource,
+      forceDismount: effectiveForceDismount,
+      stagingDirectory: stagingDir.trim() || null,
+    };
+
     setPlanLoading(true);
     setPlanError(null);
     setConfirmExecute(false);
     try {
       const res = await bridge.invoke<PlanShrinkEnvelope>('planShrink', {
-        vhdxPath,
-        targetSizeInput: targetSizeText,
-        strategy,
-        reclaimExcessMetadataPools: reclaimMetadataPools,
-        reclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
-        verifyContentHashes: verifyHashes,
-        keepBackup,
-        restoreDriveLetter: restoreMounts,
-        downgradeDevDriveToStandardReFs: downgradeDevDrive,
-        allowOnlineSource,
-        forceDismount: effectiveForceDismount,
-        stagingDirectory: stagingDir.trim() || null,
+        ...capturedParams,
         useElevatedWorker,
       });
+      // SR-20: Discard stale async plan responses if target disk or form parameters changed while in flight!
+      if (tEpoch !== targetEpochRef.current || pEpoch !== planEpochRef.current) return;
       setShrinkPlanEnv(res);
+      setFrozenShrinkSnapshot({
+        ...capturedParams,
+        targetBytes: res.requestedSize.bytes,
+        confirmationSnapshotId: res.confirmationSnapshot?.snapshotId ?? null,
+      });
       if (res.plan.lockReport) {
         setLockReport(res.plan.lockReport);
       }
     } catch (err) {
+      if (tEpoch !== targetEpochRef.current || pEpoch !== planEpochRef.current) return;
       setPlanError((err as Error).message);
       setShrinkPlanEnv(null);
+      setFrozenShrinkSnapshot(null);
     } finally {
-      setPlanLoading(false);
+      if (tEpoch === targetEpochRef.current && pEpoch === planEpochRef.current) {
+        setPlanLoading(false);
+      }
     }
   };
 
   const handlePlanCompact = async (useElevatedWorker: boolean, forceDismountOverride?: boolean) => {
     const effectiveForceDismount = forceDismountOverride ?? forceDismount;
+    const tEpoch = targetEpochRef.current;
+    planEpochRef.current += 1;
+    const pEpoch = planEpochRef.current;
+
+    const capturedParams = {
+      vhdxPath,
+      reTrimBeforeCompact,
+      zeroScan,
+      forceDismount: effectiveForceDismount,
+    };
+
     setPlanLoading(true);
     setPlanError(null);
     setConfirmExecute(false);
     try {
       const res = await bridge.invoke<CompactPlan>('planCompact', {
-        vhdxPath,
-        reTrimBeforeCompact,
-        zeroScan,
-        forceDismount: effectiveForceDismount,
+        ...capturedParams,
         useElevatedWorker,
       });
+      if (tEpoch !== targetEpochRef.current || pEpoch !== planEpochRef.current) return;
       setCompactPlan(res);
+      setFrozenCompactSnapshot({
+        ...capturedParams,
+        confirmationSnapshotId: res.confirmationSnapshot?.snapshotId ?? null,
+      });
       if (res.lockReport) {
         setLockReport(res.lockReport);
       }
     } catch (err) {
+      if (tEpoch !== targetEpochRef.current || pEpoch !== planEpochRef.current) return;
       setPlanError((err as Error).message);
       setCompactPlan(null);
+      setFrozenCompactSnapshot(null);
     } finally {
-      setPlanLoading(false);
+      if (tEpoch === targetEpochRef.current && pEpoch === planEpochRef.current) {
+        setPlanLoading(false);
+      }
     }
   };
 
   const handleToggleForceDismount = (checked: boolean, autoRefreshPlan: boolean) => {
     setForceDismount(checked);
-    setConfirmExecute(false);
+    invalidatePlans();
     if (autoRefreshPlan) {
       if (mode === 'shrink' && parsedTarget) {
         void handlePlanShrink(false, checked);
       } else if (mode === 'compact') {
         void handlePlanCompact(false, checked);
       }
-    } else {
-      setShrinkPlanEnv(null);
-      setCompactPlan(null);
     }
   };
 
   const handleExecuteShrink = async () => {
+    // SR-20: Execute STRICTLY using the immutable frozen confirmation snapshot matching current target!
+    const snapshot = frozenShrinkSnapshot;
+    if (!snapshot || snapshot.vhdxPath !== vhdxPath) {
+      setExecError({
+        code: 'CONFIRMATION_SNAPSHOT_DRIFT',
+        message: '目标磁盘或参数在确认后发生了变化，请重新运行 Dry-Run 预检后再执行。',
+      });
+      invalidatePlans();
+      return;
+    }
+
     const reqId = `shrink-${Date.now()}`;
     activeRequestIdRef.current = reqId;
     setRunning(true);
@@ -407,18 +540,19 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       const res = await bridge.invoke<ShrinkWorkflowResult>(
         'shrink',
         {
-          vhdxPath,
-          targetSizeInput: targetSizeText,
-          strategy,
-          reclaimExcessMetadataPools: reclaimMetadataPools,
-          reclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
-          verifyContentHashes: verifyHashes,
-          keepBackup,
-          restoreDriveLetter: restoreMounts,
-          downgradeDevDriveToStandardReFs: downgradeDevDrive,
-          allowOnlineSource,
-          forceDismount,
-          stagingDirectory: stagingDir.trim() || null,
+          vhdxPath: snapshot.vhdxPath,
+          targetSizeInput: snapshot.targetSizeInput,
+          strategy: snapshot.strategy,
+          reclaimExcessMetadataPools: snapshot.reclaimExcessMetadataPools,
+          reclaimFreeLowRegionVhdxBlocks: snapshot.reclaimFreeLowRegionVhdxBlocks,
+          verifyContentHashes: snapshot.verifyContentHashes,
+          keepBackup: snapshot.keepBackup,
+          restoreDriveLetter: snapshot.restoreDriveLetter,
+          downgradeDevDriveToStandardReFs: snapshot.downgradeDevDriveToStandardReFs,
+          allowOnlineSource: snapshot.allowOnlineSource,
+          forceDismount: snapshot.forceDismount,
+          stagingDirectory: snapshot.stagingDirectory,
+          confirmationSnapshotId: snapshot.confirmationSnapshotId,
         },
         {
           requestId: reqId,
@@ -526,8 +660,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   };
 
   const handleRollbackPendingCheckpoint = async () => {
-    if (!pendingCheckpoint?.undoJournalPath || running || rollingBackCheckpoint) return;
+    if (!pendingCheckpoint?.undoJournalPath || anyMutatingBusy) return;
     setRollingBackCheckpoint(true);
+    setConfirmRollbackBanner(false);
     setExecError(null);
     setPausedSummary(null);
     try {
@@ -537,6 +672,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         rollback: true,
         cleanupStaging: false,
         deleteJournal: true,
+        approvedManifest: {
+          approvedUndoJournalPaths: [pendingCheckpoint.undoJournalPath],
+        },
       });
       const count = res.rolledBackUndoJournals?.length ?? 0;
       setRollbackBannerNotice(
@@ -559,6 +697,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
   };
 
   const handleExecuteCompact = async () => {
+    // SR-20: Execute STRICTLY using frozen compact confirmation snapshot!
+    const snapshot = frozenCompactSnapshot;
+    if (!snapshot || snapshot.vhdxPath !== vhdxPath) {
+      setExecError({
+        code: 'CONFIRMATION_SNAPSHOT_DRIFT',
+        message: '目标磁盘或压缩选项在确认后发生了变化，请重新运行 Dry-Run 压缩预检后再执行。',
+      });
+      invalidatePlans();
+      return;
+    }
+
     const reqId = `compact-${Date.now()}`;
     activeRequestIdRef.current = reqId;
     setRunning(true);
@@ -576,10 +725,11 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       const res = await bridge.invoke<CompactWorkflowResult>(
         'compact',
         {
-          vhdxPath,
-          reTrimBeforeCompact,
-          zeroScan,
-          forceDismount,
+          vhdxPath: snapshot.vhdxPath,
+          reTrimBeforeCompact: snapshot.reTrimBeforeCompact,
+          zeroScan: snapshot.zeroScan,
+          forceDismount: snapshot.forceDismount,
+          confirmationSnapshotId: snapshot.confirmationSnapshotId,
         },
         {
           requestId: reqId,
@@ -632,6 +782,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       const res = await bridge.invoke<{ path: string | null }>('pickDirectory', { initialDirectory: stagingDir || null });
       if (res.path) {
         setStagingDir(res.path);
+        invalidatePlans();
       }
     } catch {
       // Ignore user cancellation
@@ -665,8 +816,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
     [compactPlan],
   );
 
-  const canRunShrink = Boolean(shrinkPlanEnv) && shrinkHardBlockers.length === 0 && !running;
-  const canRunCompact = Boolean(compactPlan) && compactHardBlockers.length === 0 && !running;
+  const canRunShrink = Boolean(shrinkPlanEnv && frozenShrinkSnapshot && frozenShrinkSnapshot.vhdxPath === vhdxPath) && shrinkHardBlockers.length === 0 && !anyMutatingBusy;
+  const canRunCompact = Boolean(compactPlan && frozenCompactSnapshot && frozenCompactSnapshot.vhdxPath === vhdxPath) && compactHardBlockers.length === 0 && !anyMutatingBusy;
 
   return (
     <div className="space-y-4">
@@ -675,7 +826,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
         <button
           type="button"
           onClick={onBack}
-          disabled={running}
+          disabled={anyMutatingBusy}
           className="inline-flex items-center gap-1.5 rounded-md fluent-subtle px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40 cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
@@ -810,13 +961,14 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
       {inspectEnv && (inspectEnv.report.wasAlreadyAttached || lockReport) && (
         <OccupancyDiagnosticsPanel
           title="实时卷占用与句柄诊断"
+          targetPath={vhdxPath}
           lockReport={lockReport}
           loading={lockLoading}
           detaching={detaching}
-          busy={running}
+          busy={anyMutatingBusy}
           terminatingPid={terminatingPid}
           onRescan={(elevated) => void loadLockReport(elevated, true)}
-          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+          onTerminateProcess={(pid, name, ct) => void handleTerminateOccupyingProcess(pid, name, ct)}
           onForceDetach={() => void handleForceDetachVhdx()}
         />
       )}
@@ -894,8 +1046,8 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
             {pendingCheckpoint.canRollback && pendingCheckpoint.undoJournalPath && (
               <button
                 type="button"
-                disabled={running || rollingBackCheckpoint}
-                onClick={handleRollbackPendingCheckpoint}
+                disabled={anyMutatingBusy}
+                onClick={() => setConfirmRollbackBanner(true)}
                 className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
               >
                 {rollingBackCheckpoint ? (
@@ -907,6 +1059,37 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               </button>
             )}
           </div>
+
+          {confirmRollbackBanner && pendingCheckpoint.undoJournalPath && (
+            <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 space-y-2 text-xs">
+              <div className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                二次确认：放弃断点并原子回滚原盘？
+              </div>
+              <div className="font-mono-data text-[11px] space-y-0.5 break-all">
+                <div>目标磁盘：{pendingCheckpoint.vhdxPath}</div>
+                <div>撤销日志：{pendingCheckpoint.undoJournalPath}</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={anyMutatingBusy}
+                  onClick={handleRollbackPendingCheckpoint}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  确认回滚原盘
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmRollbackBanner(false)}
+                  className="rounded-md fluent-card px-2.5 py-1 text-xs cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -965,24 +1148,37 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
               </label>
               <div className="flex flex-wrap items-center gap-1.5">
                 {isDevDrive && (
-                  <PresetChip label="50 GiB (Dev Drive 下限)" onClick={() => setTargetSizeText('50GiB')} />
+                  <PresetChip
+                    label="50 GiB (Dev Drive 下限)"
+                    onClick={() => {
+                      setTargetSizeText('50GiB');
+                      invalidatePlans();
+                    }}
+                  />
                 )}
                 {inspectEnv?.estimatedMinimumSafeVirtualSizeBytes &&
                   inspectEnv.estimatedMinimumSafeVirtualSizeBytes < diskInfo.virtualSizeBytes && (
                     <PresetChip
                       label={`最小安全值 (${Math.ceil(inspectEnv.estimatedMinimumSafeVirtualSizeBytes / GIB)} GiB)`}
-                      onClick={() =>
-                        setTargetSizeText(`${Math.ceil(inspectEnv.estimatedMinimumSafeVirtualSizeBytes! / GIB)}GiB`)
-                      }
+                      onClick={() => {
+                        setTargetSizeText(`${Math.ceil(inspectEnv.estimatedMinimumSafeVirtualSizeBytes! / GIB)}GiB`);
+                        invalidatePlans();
+                      }}
                     />
                   )}
                 <PresetChip
                   label="50%"
-                  onClick={() => setTargetSizeText(`${Math.max(1, Math.round((diskInfo.virtualSizeBytes * 0.5) / GIB))}GiB`)}
+                  onClick={() => {
+                    setTargetSizeText(`${Math.max(1, Math.round((diskInfo.virtualSizeBytes * 0.5) / GIB))}GiB`);
+                    invalidatePlans();
+                  }}
                 />
                 <PresetChip
                   label="75%"
-                  onClick={() => setTargetSizeText(`${Math.max(1, Math.round((diskInfo.virtualSizeBytes * 0.75) / GIB))}GiB`)}
+                  onClick={() => {
+                    setTargetSizeText(`${Math.max(1, Math.round((diskInfo.virtualSizeBytes * 0.75) / GIB))}GiB`);
+                    invalidatePlans();
+                  }}
                 />
               </div>
             </div>
@@ -994,10 +1190,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 value={targetSizeText}
                 onChange={(e) => {
                   setTargetSizeText(e.target.value);
-                  setShrinkPlanEnv(null);
-                  setConfirmExecute(false);
+                  invalidatePlans();
                 }}
-                disabled={running}
+                disabled={anyMutatingBusy}
                 placeholder="例如 50GiB、120G"
                 className="font-mono-data w-44 rounded-md border border-[var(--border-subtle)] bg-transparent px-3 py-1.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
               />
@@ -1012,10 +1207,9 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 onChange={(e) => {
                   const v = Number(e.target.value);
                   setTargetSizeText(`${bytesToGiB(v)}GiB`);
-                  setShrinkPlanEnv(null);
-                  setConfirmExecute(false);
+                  invalidatePlans();
                 }}
-                disabled={running || sliderMaxBytes <= sliderMinBytes}
+                disabled={anyMutatingBusy || sliderMaxBytes <= sliderMinBytes}
                 className="flex-1 min-w-[200px] accent-[var(--accent)]"
               />
             </div>
@@ -1104,7 +1298,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     checked={downgradeDevDrive}
                     onChange={(e) => {
                       setDowngradeDevDrive(e.target.checked);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                   />
                   降级为普通 ReFS 卷（--downgrade-devdrive）
@@ -1134,7 +1328,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     value={strategy}
                     onChange={(e) => {
                       setStrategy(e.target.value as ShrinkStrategyOption);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                     className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1.5 text-xs"
                   >
@@ -1153,7 +1347,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                       value={stagingDir}
                       onChange={(e) => {
                         setStagingDir(e.target.value);
-                        setShrinkPlanEnv(null);
+                        invalidatePlans();
                       }}
                       placeholder="默认与原 VHDX 同目录"
                       className="font-mono-data flex-1 rounded border border-[var(--border-subtle)] bg-transparent px-2.5 py-1 text-xs"
@@ -1174,7 +1368,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     checked={reclaimMetadataPools}
                     onChange={(e) => {
                       setReclaimMetadataPools(e.target.checked);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                   />
                   原地缩容时回收多余的静态空元数据预留池（推荐开启）
@@ -1186,24 +1380,45 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     checked={reclaimLowBlocks}
                     onChange={(e) => {
                       setReclaimLowBlocks(e.target.checked);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                   />
                   原地缩容时回收低区 100% 空闲 Band 的 VHDX 块（深度瘦身，推荐开启）
                 </label>
 
                 <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={keepBackup} onChange={(e) => setKeepBackup(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={keepBackup}
+                    onChange={(e) => {
+                      setKeepBackup(e.target.checked);
+                      invalidatePlans();
+                    }}
+                  />
                   重建迁移成功后保留原 VHDX 备份（Rebuild 模式）
                 </label>
 
                 <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={verifyHashes} onChange={(e) => setVerifyHashes(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={verifyHashes}
+                    onChange={(e) => {
+                      setVerifyHashes(e.target.checked);
+                      invalidatePlans();
+                    }}
+                  />
                   重建迁移后执行全量 SHA-256 内容哈希校验
                 </label>
 
                 <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={restoreMounts} onChange={(e) => setRestoreMounts(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={restoreMounts}
+                    onChange={(e) => {
+                      setRestoreMounts(e.target.checked);
+                      invalidatePlans();
+                    }}
+                  />
                   缩容后自动恢复原盘符 / 文件夹挂载点与信任态
                 </label>
 
@@ -1213,7 +1428,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     checked={downgradeDevDrive}
                     onChange={(e) => {
                       setDowngradeDevDrive(e.target.checked);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                   />
                   允许降级 Dev Drive 为普通 ReFS（需切至重建迁移以突破 50 GiB 限制）
@@ -1234,7 +1449,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                     checked={allowOnlineSource}
                     onChange={(e) => {
                       setAllowOnlineSource(e.target.checked);
-                      setShrinkPlanEnv(null);
+                      invalidatePlans();
                     }}
                   />
                   允许在线源卷模式（仅重建迁移模式；后台并发写入可能导致校验失败）
@@ -1379,16 +1594,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                       {(shrinkPlanEnv.plan.occupyingProcesses.length > 0 || shrinkPlanEnv.plan.lockReport) && (
                         <OccupancyDiagnosticsPanel
                           title="阻塞该卷的占用进程与句柄明细"
+                          targetPath={vhdxPath}
                           lockReport={shrinkPlanEnv.plan.lockReport ?? lockReport}
                           fallbackProcesses={shrinkPlanEnv.plan.occupyingProcesses}
                           loading={planLoading || lockLoading}
                           detaching={detaching}
-                          busy={running}
+                          busy={anyMutatingBusy}
                           terminatingPid={terminatingPid}
                           compactLayout
                           rescanLabel="重新检测占用"
                           onRescan={(elevated) => void handlePlanShrink(elevated, forceDismount)}
-                          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+                          onTerminateProcess={(pid, name, ct) => void handleTerminateOccupyingProcess(pid, name, ct)}
                           onForceDetach={() => void handleForceDetachVhdx()}
                         />
                       )}
@@ -1509,7 +1725,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 checked={reTrimBeforeCompact}
                 onChange={(e) => {
                   setReTrimBeforeCompact(e.target.checked);
-                  setCompactPlan(null);
+                  invalidatePlans();
                 }}
               />
               压缩前执行 SlabConsolidate + ReTrim（NTFS 强烈推荐，需管理员权限）
@@ -1520,7 +1736,7 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                 checked={zeroScan}
                 onChange={(e) => {
                   setZeroScan(e.target.checked);
-                  setCompactPlan(null);
+                  invalidatePlans();
                 }}
               />
               启用零块扫描（Full 模式）
@@ -1578,16 +1794,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
                       {(compactPlan.occupyingProcesses.length > 0 || compactPlan.lockReport) && (
                         <OccupancyDiagnosticsPanel
                           title="阻塞压缩的占用进程与句柄明细"
+                          targetPath={vhdxPath}
                           lockReport={compactPlan.lockReport ?? lockReport}
                           fallbackProcesses={compactPlan.occupyingProcesses}
                           loading={planLoading || lockLoading}
                           detaching={detaching}
-                          busy={running}
+                          busy={anyMutatingBusy}
                           terminatingPid={terminatingPid}
                           compactLayout
                           rescanLabel="重新检测占用"
                           onRescan={(elevated) => void handlePlanCompact(elevated, forceDismount)}
-                          onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+                          onTerminateProcess={(pid, name, ct) => void handleTerminateOccupyingProcess(pid, name, ct)}
                           onForceDetach={() => void handleForceDetachVhdx()}
                         />
                       )}
@@ -1808,16 +2025,17 @@ export function WorkspaceView({ bridge, vhdxPath, onBack, onBusyChange }: Worksp
           {execError.occupyingProcesses && execError.occupyingProcesses.length > 0 && (
             <OccupancyDiagnosticsPanel
               title="导致执行中止的占用进程明细"
+              targetPath={vhdxPath}
               fallbackProcesses={execError.occupyingProcesses}
               loading={planLoading || lockLoading}
               detaching={detaching}
-              busy={running}
+              busy={anyMutatingBusy}
               terminatingPid={terminatingPid}
               compactLayout
               onRescan={(elevated) =>
                 void (mode === 'shrink' ? handlePlanShrink(elevated, forceDismount) : handlePlanCompact(elevated, forceDismount))
               }
-              onTerminateProcess={(pid, name) => void handleTerminateOccupyingProcess(pid, name)}
+              onTerminateProcess={(pid, name, ct) => void handleTerminateOccupyingProcess(pid, name, ct)}
               onForceDetach={() => void handleForceDetachVhdx()}
             />
           )}

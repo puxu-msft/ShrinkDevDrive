@@ -656,6 +656,87 @@ public sealed class ElevatedVhdxE2ETests
         }
     }
 
+    [ElevatedFact]
+    public void MountedReFsVhdx_ForceOfflineThenCompensatedOnline_RestoresFullVolumeAccessibility()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-OfflineOnlineComp");
+        var vhdxPath = sandbox.GetVhdxPath("refs-offline-online.vhdx");
+        var mountDir = sandbox.CreateFolderMountPoint("mnt-offline-online");
+
+        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2UL * 1024 * 1024 * 1024, Dynamic: true));
+        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false,
+            NoDriveLetter: true,
+            PermanentLifetime: true));
+        Thread.Sleep(500);
+
+        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
+            DiskNumber: diskNum,
+            FileSystemKind: TargetFileSystemKind.ReFs,
+            Label: "CompOnline",
+            AllocationUnitSizeBytes: 4096,
+            AssignDriveLetter: false));
+        sandbox.VolumeService.AddMountPoint(mountDir, vol.VolumeGuidPath);
+        Thread.Sleep(300);
+
+        var testFile = Path.Combine(mountDir, "survives-offline-online.txt");
+        File.WriteAllText(testFile, "COMPENSATION-INTACT-12345");
+
+        // 1. Force-dismount & take volume OFFLINE with verified state (SR-14)
+        var safetyCtx = new ForceDismountSafetyContext(ExpectedDiskNumber: diskNum);
+        var dismountState = sandbox.VolumeService.FlushAndDismountVolumeTracked(vol.VolumeGuidPath, forceDismount: true, safetyCtx);
+        Assert.True(dismountState.Flushed);
+        Assert.True(dismountState.Dismounted);
+        Assert.True(dismountState.Offlined);
+
+        // 2. Simulate pre-detach failure/cancellation compensation: bring volume back ONLINE via SetVolumeOnline!
+        var onlineOutcome = sandbox.VolumeService.SetVolumeOnline(vol.VolumeGuidPath);
+        Assert.True(onlineOutcome.OnlineSucceeded, onlineOutcome.Diagnostic);
+        Thread.Sleep(400);
+
+        // 3. Verify volume and original file are completely accessible again!
+        Assert.Equal("COMPENSATION-INTACT-12345", File.ReadAllText(testFile));
+
+        // Clean unmount & detach
+        sandbox.VolumeService.RemoveMountPoint(mountDir);
+        sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
+        Thread.Sleep(300);
+        sandbox.VhdxService.Detach(vhdxPath);
+        Assert.True(sandbox.VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached);
+    }
+
+    [ElevatedFact]
+    public void MountedVhdx_InitializeAndFormatWithCurlyQuotesUnicodeLabel_SucceedsSafelyWithoutPowerShellInjection()
+    {
+        using var sandbox = new VhdxTestSandbox("E2E-CurlyQuoteLabel");
+        var vhdxPath = sandbox.GetVhdxPath("refs-curly-label.vhdx");
+
+        sandbox.VhdxService.CreateVhdx(new VirtualDiskCreateOptions(vhdxPath, 2UL * 1024 * 1024 * 1024, Dynamic: true));
+        var phys = sandbox.VhdxService.Attach(vhdxPath, new VirtualDiskAttachOptions(
+            ReadOnly: false,
+            NoDriveLetter: true,
+            PermanentLifetime: true));
+        Thread.Sleep(500);
+
+        const string unicodeCurlyLabel = "Dev\u2018s\u2019Lab'1";
+        var diskNum = sandbox.VolumeService.ParseDiskNumber(phys);
+        var vol = sandbox.VolumeService.InitializePartitionAndFormat(new FormatDiskRequest(
+            DiskNumber: diskNum,
+            FileSystemKind: TargetFileSystemKind.ReFs,
+            Label: unicodeCurlyLabel,
+            AllocationUnitSizeBytes: 4096,
+            AssignDriveLetter: false));
+
+        Assert.Equal("ReFS", vol.FileSystem);
+        Assert.Equal(unicodeCurlyLabel, vol.Label);
+
+        sandbox.VolumeService.FlushAndDismountVolume(vol.VolumeGuidPath);
+        Thread.Sleep(300);
+        sandbox.VhdxService.Detach(vhdxPath);
+        Assert.True(sandbox.VhdxService.GetAttachStatus(vhdxPath).IsConfirmedDetached);
+    }
+
     private static Process StartExternalHandleHolderProcess(string workingDirectory, string filePathToHold)
     {
         var escapedFile = filePathToHold.Replace("'", "''");

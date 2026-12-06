@@ -1,5 +1,28 @@
 namespace ShrinkDevDrive.Core.Volume;
 
+public sealed record VolumeDismountState(
+    string VolumeGuidPath,
+    bool Flushed,
+    bool Locked,
+    bool Dismounted,
+    bool Offlined,
+    uint? DiskNumber = null,
+    string? Diagnostic = null);
+
+public sealed record VolumeOnlineOutcome(
+    string VolumeGuidPath,
+    bool OnlineSucceeded,
+    int? Win32ErrorCode = null,
+    string? Diagnostic = null);
+
+public sealed record ForceDismountSafetyContext(
+    string? StagingDirectory = null,
+    IReadOnlyList<string>? ActivePagefilePaths = null,
+    IReadOnlyList<string>? NestedMountedVhdxPaths = null,
+    uint? ExpectedDiskNumber = null,
+    bool ActivePagefilesProbeFailed = false,
+    bool NestedVhdxProbeFailed = false);
+
 public interface IVolumeService
 {
     /// <summary>
@@ -33,7 +56,7 @@ public interface IVolumeService
     string ReTrimVolume(string volumeGuidOrDrivePath, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Flushes all file system caches/checkpoints (FlushFileBuffers) and cleanly locks & dismounts
+    /// Flushes all file system caches/checkpoints (FlushFileBuffers) and cleanly locks &amp; dismounts
     /// the volume before DetachVirtualDisk so transactional file systems (especially ReFS / Dev Drive)
     /// commit all pending writes to the VHDX backing file.
     /// </summary>
@@ -44,14 +67,50 @@ public interface IVolumeService
     /// When <paramref name="forceDismount"/> is false, throws <see cref="VolumeInUseException"/> if FSCTL_LOCK_VOLUME is denied.
     /// When <paramref name="forceDismount"/> is true, verifies force-dismount safety guardrails, flushes buffers,
     /// executes FSCTL_DISMOUNT_VOLUME to invalidate all open handles, and takes the volume offline via IOCTL_VOLUME_OFFLINE
-    /// before closing the handle so no process can auto-remount it prior to DetachVirtualDisk.
+    /// (verifying its return code!) before closing the handle.
     /// </summary>
     void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) =>
         FlushAndDismountVolume(volumeGuidPath);
 
     /// <summary>
+    /// Tracked dismount returning exact confirmed per-step state (Flushed / Locked / Dismounted / Offlined)
+    /// and enforcing full <paramref name="safetyContext"/> guardrails (SR-14 &amp; SR-17).
+    /// </summary>
+    VolumeDismountState FlushAndDismountVolumeTracked(
+        string volumeGuidPath,
+        bool forceDismount = false,
+        ForceDismountSafetyContext? safetyContext = null)
+    {
+        FlushAndDismountVolume(volumeGuidPath, forceDismount);
+        return new VolumeDismountState(
+            VolumeGuidPath: volumeGuidPath,
+            Flushed: true,
+            Locked: !forceDismount,
+            Dismounted: true,
+            Offlined: forceDismount,
+            DiskNumber: safetyContext?.ExpectedDiskNumber);
+    }
+
+    /// <summary>
+    /// Brings a single volume back online via IOCTL_VOLUME_ONLINE and returns explicit outcome (SR-14).
+    /// </summary>
+    VolumeOnlineOutcome SetVolumeOnline(string volumeGuidPath) =>
+        new(volumeGuidPath, OnlineSucceeded: true);
+
+    /// <summary>
     /// Ensures any volumes residing on <paramref name="diskNumber"/> that were previously taken offline
-    /// via IOCTL_VOLUME_OFFLINE are brought back online via IOCTL_VOLUME_ONLINE after re-attaching a VHDX.
+    /// via IOCTL_VOLUME_OFFLINE are brought back online via IOCTL_VOLUME_ONLINE after re-attaching a VHDX,
+    /// returning explicit per-volume outcomes (SR-14).
+    /// </summary>
+    IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(uint diskNumber)
+    {
+        EnsureDiskVolumesOnline(diskNumber);
+        return Array.Empty<VolumeOnlineOutcome>();
+    }
+
+    /// <summary>
+    /// Ensures any volumes residing on <paramref name="diskNumber"/> are brought back online via IOCTL_VOLUME_ONLINE.
+    /// Throws if any discovered volume fails to come online.
     /// </summary>
     void EnsureDiskVolumesOnline(uint diskNumber) { }
 

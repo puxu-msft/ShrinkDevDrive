@@ -31,6 +31,7 @@ interface RawInboundMessage {
   progress?: ProgressEventPayload;
   log?: LogEventPayload;
   eventName?: string;
+  terminalState?: string;
 }
 
 interface ChromeWebView {
@@ -53,12 +54,16 @@ export function createBridgeError(
   errorCode: string,
   occupyingProcesses?: OccupyingProcessInfo[],
   data?: unknown,
+  terminalState?: string,
 ): BridgeError {
   const err = new Error(message) as BridgeError;
   err.exitCode = exitCode;
   err.errorCode = errorCode;
   err.occupyingProcesses = occupyingProcesses;
   err.data = data;
+  if (terminalState) {
+    (err as BridgeError & { terminalState?: string }).terminalState = terminalState;
+  }
   return err;
 }
 
@@ -87,6 +92,21 @@ export class WebView2HostBridge implements IHostBridge {
   constructor(webview: ChromeWebView) {
     this.webview = webview;
     this.webview.addEventListener('message', this.handleMessage);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', this.handleWindowUnload);
+    }
+  }
+
+  private readonly handleWindowUnload = (): void => {
+    this.failAllPending('宿主连接已关闭，未完成请求的底层状态未知，请下次启动后检查恢复中心。');
+  };
+
+  public failAllPending(reason: string): void {
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const entry of entries) {
+      entry.reject(createBridgeError(reason, 1, 'HOST_DISCONNECTED_STATE_UNKNOWN', undefined, undefined, 'unknown'));
+    }
   }
 
   private readonly handleMessage = (ev: { data: unknown }): void => {
@@ -134,6 +154,7 @@ export class WebView2HostBridge implements IHostBridge {
             msg.errorCode ?? 'EXECUTION_FAILED',
             msg.occupyingProcesses,
             msg.data,
+            msg.terminalState,
           ),
         );
       }
@@ -142,6 +163,12 @@ export class WebView2HostBridge implements IHostBridge {
 
   public invoke<TResult>(action: string, payload?: unknown, callbacks?: InvokeCallbacks): Promise<TResult> {
     const requestId = callbacks?.requestId ?? generateRequestId();
+    // SR-24: Reject duplicate in-flight requestId rather than silently overwriting an active promise!
+    if (this.pending.has(requestId)) {
+      return Promise.reject(
+        createBridgeError(`重复的请求 ID '${requestId}' 仍在执行中。`, 2, 'DUPLICATE_REQUEST_ID'),
+      );
+    }
     return new Promise<TResult>((resolve, reject) => {
       this.pending.set(requestId, {
         resolve: resolve as (value: unknown) => void,
@@ -150,11 +177,16 @@ export class WebView2HostBridge implements IHostBridge {
         onLog: callbacks?.onLog,
       });
 
-      this.webview.postMessage({
-        requestId,
-        action,
-        payload: payload ?? null,
-      });
+      try {
+        this.webview.postMessage({
+          requestId,
+          action,
+          payload: payload ?? null,
+        });
+      } catch (err) {
+        this.pending.delete(requestId);
+        reject(createBridgeError((err as Error).message || '向宿主发送消息失败', 1, 'BRIDGE_POST_FAILED'));
+      }
     });
   }
 

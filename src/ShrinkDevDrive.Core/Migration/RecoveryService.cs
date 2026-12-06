@@ -5,6 +5,13 @@ using ShrinkDevDrive.Core.VirtualDisk;
 
 namespace ShrinkDevDrive.Core.Migration;
 
+public enum RecoveryScanScope
+{
+    Directory,
+    SingleVhdxFile,
+    SingleArtifactFile
+}
+
 public sealed record DiscoveredJournal(
     string JournalPath,
     SwapJournal Journal,
@@ -12,7 +19,10 @@ public sealed record DiscoveredJournal(
     bool NewExists,
     bool BackupExists,
     bool NeedsRollback,
-    string RecommendedAction);
+    string RecommendedAction,
+    bool IsCorrupted = false,
+    bool NeedsManualReview = false,
+    string? CorruptionReason = null);
 
 public sealed record DiscoveredUndoJournal(
     string JournalPath,
@@ -72,13 +82,21 @@ public sealed record RetainedBackupFile(
     ulong SizeBytes,
     DateTimeOffset LastWriteUtc);
 
+public sealed record RecoveryApprovalManifest(
+    IReadOnlyList<string>? ApprovedSwapJournalPaths = null,
+    IReadOnlyList<string>? ApprovedUndoJournalPaths = null,
+    IReadOnlyList<string>? ApprovedStagingFilePaths = null,
+    IReadOnlyList<string>? ApprovedStaleUndoJournalPaths = null,
+    IReadOnlyList<string>? ApprovedResumeCheckpointPaths = null);
+
 public sealed record RecoveryScanResult(
     string ScannedPath,
     IReadOnlyList<DiscoveredJournal> Journals,
     IReadOnlyList<OrphanStagingFile> OrphanStagingFiles,
     IReadOnlyList<RetainedBackupFile> BackupFiles,
     IReadOnlyList<DiscoveredUndoJournal>? UndoJournals = null,
-    IReadOnlyList<DiscoveredResumeCheckpoint>? ResumeCheckpoints = null)
+    IReadOnlyList<DiscoveredResumeCheckpoint>? ResumeCheckpoints = null,
+    RecoveryScanScope Scope = RecoveryScanScope.Directory)
 {
     public IReadOnlyList<DiscoveredUndoJournal> UndoJournalsOrEmpty => UndoJournals ?? Array.Empty<DiscoveredUndoJournal>();
     public IReadOnlyList<DiscoveredResumeCheckpoint> ResumeCheckpointsOrEmpty => ResumeCheckpoints ?? Array.Empty<DiscoveredResumeCheckpoint>();
@@ -107,6 +125,12 @@ public interface IRecoveryService
     RecoveryActionResult CleanupOrphanStagingFiles(
         IReadOnlyList<string> stagingFilePaths,
         IReadOnlySet<string>? protectedPaths = null);
+
+    RecoveryActionResult ApplyApprovedManifest(
+        RecoveryApprovalManifest manifest,
+        bool deleteSwapJournalAfterRollback = false,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Approved-manifest recovery is not implemented by this recovery service.");
 }
 
 /// <summary>
@@ -139,31 +163,34 @@ public sealed class RecoveryService : IRecoveryService
 
         var searchOption = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
         string scanDir;
+        RecoveryScanScope scanScope;
         string? singleJournalFilter = null;
         string? singleUndoFilter = null;
         string? singleCheckpointFilter = null;
+        string? singleVhdxTargetPath = null;
         string? vhdxBasePrefix = null;
 
         if (Directory.Exists(full))
         {
             scanDir = full;
+            scanScope = RecoveryScanScope.Directory;
         }
         else if (full.EndsWith(".shrink-journal.json", StringComparison.OrdinalIgnoreCase) && File.Exists(full))
         {
             scanDir = Path.GetDirectoryName(full)!;
+            scanScope = RecoveryScanScope.SingleArtifactFile;
             singleJournalFilter = full;
         }
         else if (full.EndsWith(ShrinkResumeCheckpoint.DefaultFileExtension, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
         {
             scanDir = Path.GetDirectoryName(full)!;
+            scanScope = RecoveryScanScope.SingleArtifactFile;
             singleCheckpointFilter = full;
         }
-        else if ((full.EndsWith(UndoJournal.DefaultFileExtension, StringComparison.OrdinalIgnoreCase)
-                  || full.EndsWith(UndoJournal.CompactUndoExtension, StringComparison.OrdinalIgnoreCase)
-                  || full.EndsWith(".shrink-undo.journal", StringComparison.OrdinalIgnoreCase))
-                 && File.Exists(full))
+        else if (IsUndoJournalFileName(full) && File.Exists(full))
         {
             scanDir = Path.GetDirectoryName(full)!;
+            scanScope = RecoveryScanScope.SingleArtifactFile;
             singleUndoFilter = full;
         }
         else if (File.Exists(full)
@@ -174,83 +201,97 @@ public sealed class RecoveryService : IRecoveryService
                  || File.Exists(full + ".shrink-undo.journal"))
         {
             scanDir = Path.GetDirectoryName(full)!;
+            scanScope = RecoveryScanScope.SingleVhdxFile;
+            singleVhdxTargetPath = full;
             vhdxBasePrefix = Path.GetFileNameWithoutExtension(full);
-            var directJournal = full + ".shrink-journal.json";
-            if (File.Exists(directJournal))
-            {
-                singleJournalFilter = directJournal;
-            }
-            var directCheckpoint = full + ShrinkResumeCheckpoint.DefaultFileExtension;
-            if (File.Exists(directCheckpoint))
-            {
-                singleCheckpointFilter = directCheckpoint;
-            }
-            var directUndo = full + UndoJournal.DefaultFileExtension;
-            var directCompactUndo = full + UndoJournal.CompactUndoExtension;
-            var legacyUndo = full + ".shrink-undo.journal";
-            if (File.Exists(directUndo))
-            {
-                singleUndoFilter = directUndo;
-            }
-            else if (File.Exists(directCompactUndo))
-            {
-                singleUndoFilter = directCompactUndo;
-            }
-            else if (File.Exists(legacyUndo))
-            {
-                singleUndoFilter = legacyUndo;
-            }
+            searchOption = SearchOption.TopDirectoryOnly; // Single-file scope never recurses into subdirectories!
         }
         else
         {
             throw new FileNotFoundException($"Path not found for recovery scan: {full}", full);
         }
 
-        // 1. Discover rebuild swap journals (.shrink-journal.json)
-        var journalCandidates = singleJournalFilter is not null
-            ? new[] { singleJournalFilter }
-            : (singleUndoFilter is not null || singleCheckpointFilter is not null)
-                ? Array.Empty<string>()
-                : Directory.EnumerateFiles(scanDir, "*.shrink-journal.json", searchOption).ToArray();
+        var singleVhdxIdentity = singleVhdxTargetPath is not null && File.Exists(singleVhdxTargetPath)
+            ? FileIdentityHelper.TryGetFromPath(singleVhdxTargetPath)
+            : default;
+
+        // 1. Discover rebuild swap journals (.shrink-journal.json) strictly scoped (SR-19 & SR-21)
+        IEnumerable<string> journalCandidates;
+        if (singleJournalFilter is not null)
+        {
+            journalCandidates = [singleJournalFilter];
+        }
+        else if (scanScope == RecoveryScanScope.SingleArtifactFile)
+        {
+            journalCandidates = [];
+        }
+        else if (scanScope == RecoveryScanScope.SingleVhdxFile && singleVhdxTargetPath is not null)
+        {
+            var directJ = singleVhdxTargetPath + ".shrink-journal.json";
+            journalCandidates = File.Exists(directJ) ? [directJ] : [];
+        }
+        else
+        {
+            journalCandidates = Directory.EnumerateFiles(scanDir, "*.shrink-journal.json", searchOption).ToArray();
+        }
 
         var activeJournalReferencedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var jPath in journalCandidates)
+        foreach (var jPath in journalCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            SwapJournal? parsed;
-            try
+            if (!TransactionalSwapManager.TryReadAndVerifyJournal(jPath, out var parsed, out var parseErr) || parsed is null)
             {
-                parsed = JsonSerializer.Deserialize<SwapJournal>(File.ReadAllText(jPath), JsonOptions);
-            }
-            catch
-            {
+                // SR-19: Corrupted/unreadable swap journals MUST enter NeedsManualReview isolation (never silently skipped!)
+                var placeholder = new SwapJournal(
+                    OriginalPath: singleVhdxTargetPath ?? jPath,
+                    NewPath: string.Empty,
+                    BackupPath: string.Empty,
+                    State: SwapTransactionState.Prepared,
+                    UpdatedUtc: File.GetLastWriteTimeUtc(jPath));
+                journals.Add(new DiscoveredJournal(
+                    JournalPath: jPath,
+                    Journal: placeholder,
+                    OriginalExists: false,
+                    NewExists: false,
+                    BackupExists: false,
+                    NeedsRollback: false,
+                    RecommendedAction: $"MANUAL REVIEW REQUIRED: Swap journal '{Path.GetFileName(jPath)}' is corrupted or failed CRC verification ({parseErr}); preserved and excluded from automatic cleanup.",
+                    IsCorrupted: true,
+                    NeedsManualReview: true,
+                    CorruptionReason: parseErr));
                 continue;
             }
-
-            if (parsed is null) continue;
 
             var origExists = File.Exists(parsed.OriginalPath);
             var newExists = File.Exists(parsed.NewPath);
             var backupExists = File.Exists(parsed.BackupPath);
 
-            var needsRollback = parsed.State is SwapTransactionState.OriginalBackedUp or SwapTransactionState.Swapped
-                && (!origExists || backupExists);
+            // SR-19: Reconcile actual file positions alongside persisted state (never mark missing original as safe to clean!)
+            var isMidMoveState = parsed.State is SwapTransactionState.MovingOriginalToBackup
+                or SwapTransactionState.OriginalBackedUp
+                or SwapTransactionState.MovingNewToOriginal
+                or SwapTransactionState.Swapped;
+            var needsRollback = (isMidMoveState && (!origExists || backupExists))
+                || (parsed.State == SwapTransactionState.Prepared && !origExists && backupExists);
+            var needsManualReview = (!origExists && !backupExists && parsed.State != SwapTransactionState.Committed);
 
-            if (needsRollback)
+            if (needsRollback || needsManualReview)
             {
-                activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.NewPath));
-                activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.BackupPath));
+                if (!string.IsNullOrWhiteSpace(parsed.NewPath)) activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.NewPath));
+                if (!string.IsNullOrWhiteSpace(parsed.BackupPath)) activeJournalReferencedPaths.Add(Path.GetFullPath(parsed.BackupPath));
             }
 
-            var recommended = parsed.State switch
-            {
-                SwapTransactionState.OriginalBackedUp => "Rollback required: restore backup to original path.",
-                SwapTransactionState.Swapped => "Incomplete post-swap validation: rollback to restore original backup.",
-                SwapTransactionState.Prepared => "Swap never moved original file; safe to clean up staging file and stale journal.",
-                SwapTransactionState.RolledBack => "Already rolled back; safe to delete journal and any leftover staging file.",
-                SwapTransactionState.Committed => "Already committed; stale journal can be deleted.",
-                _ => "Inspect manually."
-            };
+            var recommended = needsManualReview
+                ? "MANUAL REVIEW REQUIRED: Both original and backup VHDX are missing for an uncommitted swap journal; do not delete automatically."
+                : needsRollback
+                    ? $"Rollback required ({parsed.State}): reconcile replacement/backup and restore original VHDX."
+                    : parsed.State switch
+                    {
+                        SwapTransactionState.Prepared => "Swap never moved original file; safe to clean up staging file and stale journal.",
+                        SwapTransactionState.RolledBack => "Already rolled back; safe to delete journal and any leftover staging file.",
+                        SwapTransactionState.Committed => "Already committed; stale journal can be deleted.",
+                        _ => "MANUAL REVIEW REQUIRED: Inspect manually."
+                    };
 
             journals.Add(new DiscoveredJournal(
                 JournalPath: jPath,
@@ -259,23 +300,52 @@ public sealed class RecoveryService : IRecoveryService
                 NewExists: newExists,
                 BackupExists: backupExists,
                 NeedsRollback: needsRollback,
-                RecommendedAction: recommended));
+                RecommendedAction: recommended,
+                IsCorrupted: false,
+                NeedsManualReview: needsManualReview));
         }
 
-        // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal) AND orphaned Stage 2 mini-WALs (*.shrink-compact-undo)
+        // 1b. Discover in-place ReFS undo journals (*.shrink-undo / *.shrink-undo.journal / *.shrink-compact-undo)
+        //     In SingleVhdxFile scope, match ONLY journals whose recorded TargetVhdxPath or FileIdentity belongs to THIS VHDX (SR-21)!
         IEnumerable<string> undoCandidates;
         if (singleUndoFilter is not null)
         {
             undoCandidates = [singleUndoFilter];
         }
-        else if (singleJournalFilter is not null)
+        else if (scanScope == RecoveryScanScope.SingleArtifactFile)
         {
             undoCandidates = [];
         }
-        else if (vhdxBasePrefix is not null)
+        else if (scanScope == RecoveryScanScope.SingleVhdxFile && singleVhdxTargetPath is not null)
         {
-            undoCandidates = Directory.EnumerateFiles(scanDir, $"{vhdxBasePrefix}*.shrink-*undo*", searchOption)
-                .Where(IsUndoJournalFileName);
+            var matchedUndos = new List<string>();
+            var directNames = new[]
+            {
+                singleVhdxTargetPath + UndoJournal.DefaultFileExtension,
+                singleVhdxTargetPath + UndoJournal.CompactUndoExtension,
+                singleVhdxTargetPath + ".shrink-undo.journal"
+            };
+            foreach (var d in directNames)
+            {
+                if (File.Exists(d)) matchedUndos.Add(d);
+            }
+
+            var expectedIsolatedStem = $"{Path.GetFileNameWithoutExtension(singleVhdxTargetPath)}.shrink-inprogress-";
+            foreach (var candidate in Directory.EnumerateFiles(scanDir, "*.shrink-*undo*", SearchOption.TopDirectoryOnly).Where(IsUndoJournalFileName))
+            {
+                if (matchedUndos.Contains(candidate, StringComparer.OrdinalIgnoreCase)) continue;
+                var info = UndoJournal.Inspect(candidate);
+                var matchesPath = !string.IsNullOrWhiteSpace(info.TargetVhdxPath)
+                    && (string.Equals(Path.GetFullPath(info.TargetVhdxPath), singleVhdxTargetPath, StringComparison.OrdinalIgnoreCase)
+                        || (string.Equals(Path.GetDirectoryName(Path.GetFullPath(info.TargetVhdxPath)), scanDir, StringComparison.OrdinalIgnoreCase)
+                            && Path.GetFileName(info.TargetVhdxPath).StartsWith(expectedIsolatedStem, StringComparison.OrdinalIgnoreCase)));
+                var matchesId = singleVhdxIdentity.IsValid && info.TargetFileIdentity.IsValid && singleVhdxIdentity.Matches(info.TargetFileIdentity);
+                if (matchesPath || matchesId)
+                {
+                    matchedUndos.Add(candidate);
+                }
+            }
+            undoCandidates = matchedUndos;
         }
         else
         {
@@ -342,19 +412,31 @@ public sealed class RecoveryService : IRecoveryService
                 JournalKind: info.JournalKind));
         }
 
-        // 1c. Discover resumable in-place shrink checkpoints (*.shrink-resume.json)
+        // 1c. Discover resumable in-place shrink checkpoints (*.shrink-resume.json) strictly scoped (SR-21)
         IEnumerable<string> checkpointCandidates;
         if (singleCheckpointFilter is not null)
         {
             checkpointCandidates = [singleCheckpointFilter];
         }
-        else if (singleJournalFilter is not null || (singleUndoFilter is not null && vhdxBasePrefix is null))
+        else if (scanScope == RecoveryScanScope.SingleArtifactFile)
         {
             checkpointCandidates = [];
         }
-        else if (vhdxBasePrefix is not null)
+        else if (scanScope == RecoveryScanScope.SingleVhdxFile && singleVhdxTargetPath is not null)
         {
-            checkpointCandidates = Directory.EnumerateFiles(scanDir, $"{vhdxBasePrefix}*{ShrinkResumeCheckpoint.DefaultFileExtension}", searchOption);
+            var matchedCps = new List<string>();
+            var directCp = singleVhdxTargetPath + ShrinkResumeCheckpoint.DefaultFileExtension;
+            if (File.Exists(directCp)) matchedCps.Add(directCp);
+            foreach (var candidate in Directory.EnumerateFiles(scanDir, $"*{ShrinkResumeCheckpoint.DefaultFileExtension}", SearchOption.TopDirectoryOnly))
+            {
+                if (matchedCps.Contains(candidate, StringComparer.OrdinalIgnoreCase)) continue;
+                if (ShrinkResumeCheckpoint.TryLoad(candidate, out var cp, out _) && cp is not null
+                    && string.Equals(Path.GetFullPath(cp.VhdxPath), singleVhdxTargetPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedCps.Add(candidate);
+                }
+            }
+            checkpointCandidates = matchedCps;
         }
         else
         {
@@ -367,34 +449,166 @@ public sealed class RecoveryService : IRecoveryService
         }
 
         // 2. Discover orphan staging files (*.shrink-staging-*.vhdx)
-        var stagingPattern = vhdxBasePrefix is not null
-            ? $"{vhdxBasePrefix}.shrink-staging-*.vhdx"
-            : "*.shrink-staging-*.vhdx";
-
-        foreach (var sPath in Directory.EnumerateFiles(scanDir, stagingPattern, searchOption))
+        //    In SingleArtifactFile scope, skip unrelated directory staging files!
+        if (scanScope != RecoveryScanScope.SingleArtifactFile)
         {
-            var fi = new FileInfo(sPath);
-            var isAttached = !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(sPath));
-            stagingFiles.Add(new OrphanStagingFile(
-                Path: sPath,
-                SizeBytes: (ulong)fi.Length,
-                LastWriteUtc: fi.LastWriteTimeUtc,
-                IsAttached: isAttached,
-                ReferencedByActiveJournal: activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath))));
+            var stagingPattern = vhdxBasePrefix is not null
+                ? $"{vhdxBasePrefix}.shrink-staging-*.vhdx"
+                : "*.shrink-staging-*.vhdx";
+
+            foreach (var sPath in Directory.EnumerateFiles(scanDir, stagingPattern, searchOption))
+            {
+                var fi = new FileInfo(sPath);
+                var isAttached = !string.IsNullOrEmpty(_vhdx.TryGetPhysicalPath(sPath));
+                stagingFiles.Add(new OrphanStagingFile(
+                    Path: sPath,
+                    SizeBytes: (ulong)fi.Length,
+                    LastWriteUtc: fi.LastWriteTimeUtc,
+                    IsAttached: isAttached,
+                    ReferencedByActiveJournal: activeJournalReferencedPaths.Contains(Path.GetFullPath(sPath))));
+            }
+
+            // 3. Discover retained backup files (*.shrink-backup-*.vhdx) for visibility (never auto-deleted)
+            var backupPattern = vhdxBasePrefix is not null
+                ? $"{vhdxBasePrefix}.shrink-backup-*.vhdx"
+                : "*.shrink-backup-*.vhdx";
+
+            foreach (var bPath in Directory.EnumerateFiles(scanDir, backupPattern, searchOption))
+            {
+                var fi = new FileInfo(bPath);
+                backups.Add(new RetainedBackupFile(bPath, (ulong)fi.Length, fi.LastWriteTimeUtc));
+            }
         }
 
-        // 3. Discover retained backup files (*.shrink-backup-*.vhdx) for visibility (never auto-deleted)
-        var backupPattern = vhdxBasePrefix is not null
-            ? $"{vhdxBasePrefix}.shrink-backup-*.vhdx"
-            : "*.shrink-backup-*.vhdx";
+        return new RecoveryScanResult(full, journals, stagingFiles, backups, undoJournals, resumeCheckpoints, scanScope);
+    }
 
-        foreach (var bPath in Directory.EnumerateFiles(scanDir, backupPattern, searchOption))
+    /// <summary>
+    /// Executes recovery strictly against an explicit user-approved manifest of paths (SR-21),
+    /// validating each approved item individually without ever re-widening to newly appeared or sibling artifacts!
+    /// </summary>
+    public RecoveryActionResult ApplyApprovedManifest(
+        RecoveryApprovalManifest manifest,
+        bool deleteSwapJournalAfterRollback = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+
+        var rolledJournals = new List<string>();
+        var rolledUndos = new List<string>();
+        var cleanedStaging = new List<string>();
+        var cleanedUndos = new List<string>();
+        var cleanedCheckpoints = new List<string>();
+        var notes = new List<string>();
+        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rawPath in (manifest.ApprovedSwapJournalPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var fi = new FileInfo(bPath);
-            backups.Add(new RetainedBackupFile(bPath, (ulong)fi.Length, fi.LastWriteTimeUtc));
+            cancellationToken.ThrowIfCancellationRequested();
+            var full = Path.GetFullPath(rawPath);
+            if (!File.Exists(full))
+            {
+                notes.Add($"Skipped approved swap journal '{full}' (no longer present).");
+                continue;
+            }
+            var itemScan = Scan(full);
+            var item = itemScan.Journals.FirstOrDefault();
+            if (item is null || item.IsCorrupted || item.NeedsManualReview)
+            {
+                notes.Add($"Skipped swap journal '{full}' (requires manual review: {item?.CorruptionReason ?? "corrupt/invalid"}).");
+                continue;
+            }
+            if (!item.NeedsRollback)
+            {
+                notes.Add($"Skipped swap journal '{full}' (no longer needs rollback; state={item.Journal.State}).");
+                continue;
+            }
+            RollbackJournal(full, deleteJournalAfterRollback: deleteSwapJournalAfterRollback);
+            rolledJournals.Add(full);
+            notes.Add($"Rolled back approved swap journal '{full}'.");
         }
 
-        return new RecoveryScanResult(full, journals, stagingFiles, backups, undoJournals, resumeCheckpoints);
+        foreach (var rawPath in (manifest.ApprovedUndoJournalPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var full = Path.GetFullPath(rawPath);
+            if (!File.Exists(full))
+            {
+                notes.Add($"Skipped approved undo journal '{full}' (no longer present).");
+                continue;
+            }
+            var itemScan = Scan(full);
+            var item = itemScan.UndoJournalsOrEmpty.FirstOrDefault();
+            if (item is null || item.NeedsManualReview)
+            {
+                notes.Add($"Skipped undo journal '{full}' (requires manual review: {item?.RecommendedAction ?? "invalid"}).");
+                continue;
+            }
+            if (!item.NeedsRollback)
+            {
+                notes.Add($"Skipped undo journal '{full}' (0 valid pre-image frames).");
+                continue;
+            }
+            var replayed = RollbackUndoJournal(full, deleteJournalAfterRollback: true);
+            rolledUndos.Add(full);
+            notes.Add($"Rolled back approved undo journal '{full}' ({replayed} frame(s) replayed).");
+        }
+
+        var approvedStaging = (manifest.ApprovedStagingFilePaths ?? Array.Empty<string>())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(File.Exists)
+            .ToList();
+        if (approvedStaging.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var res = CleanupOrphanStagingFiles(approvedStaging, protectedPaths);
+            cleanedStaging.AddRange(res.CleanedStagingFiles);
+            notes.AddRange(res.Notes);
+        }
+
+        foreach (var rawPath in (manifest.ApprovedStaleUndoJournalPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var full = Path.GetFullPath(rawPath);
+            if (!File.Exists(full)) continue;
+            var item = Scan(full).UndoJournalsOrEmpty.FirstOrDefault();
+            if (item is null || item.NeedsRollback || item.NeedsManualReview)
+            {
+                notes.Add($"Preserved undo journal '{full}' (not eligible for automatic cleanup).");
+                continue;
+            }
+            if (CleanupUndoJournal(full))
+            {
+                cleanedUndos.Add(full);
+                notes.Add($"Deleted approved empty undo journal '{full}'.");
+            }
+        }
+
+        foreach (var rawPath in (manifest.ApprovedResumeCheckpointPaths ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var full = Path.GetFullPath(rawPath);
+            if (!File.Exists(full)) continue;
+            var item = Scan(full).ResumeCheckpointsOrEmpty.FirstOrDefault();
+            if (item is null || item.CanResume || item.CanRollback || item.NeedsManualReview)
+            {
+                notes.Add($"Preserved resume checkpoint '{full}' (active or requires manual review).");
+                continue;
+            }
+            if (CleanupResumeCheckpoint(full))
+            {
+                cleanedCheckpoints.Add(full);
+                notes.Add($"Deleted approved stale resume checkpoint '{full}'.");
+            }
+        }
+
+        return new RecoveryActionResult(
+            rolledJournals,
+            cleanedStaging,
+            notes,
+            rolledUndos,
+            cleanedUndos,
+            cleanedCheckpoints);
     }
 
     private DiscoveredResumeCheckpoint InspectResumeCheckpoint(string checkpointPath)

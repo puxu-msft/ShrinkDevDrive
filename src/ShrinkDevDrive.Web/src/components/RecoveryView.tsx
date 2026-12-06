@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   FolderSearch,
   RotateCcw,
@@ -17,6 +17,7 @@ import type {
   DiscoveredResumeCheckpoint,
   ProgressEventPayload,
   RecoveryActionResult,
+  RecoveryApprovalManifest,
   RecoveryScanResult,
   ShrinkResumePhase,
   ShrinkWorkflowResult,
@@ -26,6 +27,7 @@ import { clampPercent, formatBytes } from '../utils/format';
 interface RecoveryViewProps {
   bridge: IHostBridge;
   initialPath?: string;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
@@ -36,6 +38,8 @@ function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
       return '阶段 1B：元数据提交窗口（需回滚）';
     case 'stage2CompactingHost':
       return '阶段 2：宿主机分批紧致';
+    case 'stage2TruncatingTail':
+      return '阶段 2：宿主机尾部截断收尾';
     default:
       return phase;
   }
@@ -43,14 +47,15 @@ function formatResumePhaseLabel(phase: ShrinkResumePhase): string {
 
 function computeCheckpointPercent(cp: DiscoveredResumeCheckpoint): number {
   if (cp.totalSteps <= 0) {
-    return cp.phase === 'stage2CompactingHost' ? 75 : 0;
+    return cp.phase === 'stage2CompactingHost' || cp.phase === 'stage2TruncatingTail' ? 75 : 0;
   }
   return clampPercent((cp.completedSteps / cp.totalSteps) * 100);
 }
 
-export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
+export function RecoveryView({ bridge, initialPath = '', onBusyChange }: RecoveryViewProps) {
   const [scanPath, setScanPath] = useState(initialPath);
   const [recursive, setRecursive] = useState(false);
+  const [scannedRecursive, setScannedRecursive] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [applying, setApplying] = useState(false);
   const [resumingPath, setResumingPath] = useState<string | null>(null);
@@ -64,29 +69,44 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
   const [doCleanup, setDoCleanup] = useState(true);
   const [deleteJournal, setDeleteJournal] = useState(true);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmRollbackCp, setConfirmRollbackCp] = useState<DiscoveredResumeCheckpoint | null>(null);
+
+  // SR-24: Propagate RecoveryView mutating state up to App global busy guard!
+  useEffect(() => {
+    onBusyChange?.(applying || Boolean(resumingPath));
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [applying, resumingPath, onBusyChange]);
 
   const handlePickFolder = async () => {
     try {
       const res = await bridge.invoke<{ path: string | null }>('pickDirectory', { initialDirectory: scanPath || null });
       if (res.path) {
         setScanPath(res.path);
+        setScanResult(null);
+        setConfirmOpen(false);
+        setConfirmRollbackCp(null);
       }
     } catch (err) {
       setError((err as Error).message);
     }
   };
 
-  const handleScan = async (targetOverride?: string) => {
+  const handleScan = async (targetOverride?: string, recursiveOverride?: boolean) => {
     const target = (targetOverride ?? scanPath).trim();
+    const useRecursive = recursiveOverride ?? recursive;
     if (!target) return;
     setScanning(true);
     setError(null);
     setActionResult(null);
     setResumeResult(null);
     setConfirmOpen(false);
+    setConfirmRollbackCp(null);
     try {
-      const res = await bridge.invoke<RecoveryScanResult>('recoverScan', { path: target, recursive });
+      const res = await bridge.invoke<RecoveryScanResult>('recoverScan', { path: target, recursive: useRecursive });
       setScanResult(res);
+      setScannedRecursive(useRecursive);
     } catch (err) {
       setError((err as Error).message);
       setScanResult(null);
@@ -101,6 +121,7 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
     setResumeProgress(null);
     setResumeResult(null);
     setActionResult(null);
+    setConfirmRollbackCp(null);
     setError(null);
     try {
       const res = await bridge.invoke<ShrinkWorkflowResult>(
@@ -116,7 +137,7 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
       setResumeResult(res);
       const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
         path: scanResult.scannedPath,
-        recursive,
+        recursive: scannedRecursive,
       });
       setScanResult(refreshed);
     } catch (err) {
@@ -130,47 +151,26 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
   const handleRollbackCheckpoint = async (cp: DiscoveredResumeCheckpoint) => {
     if (!scanResult || !cp.undoJournalPath || resumingPath || applying) return;
     setApplying(true);
+    setConfirmRollbackCp(null);
     setError(null);
     setResumeResult(null);
     try {
+      // SR-21: Pass explicit single-item approvedManifest for this checkpoint's exact undo journal!
+      const approvedManifest: RecoveryApprovalManifest = {
+        approvedUndoJournalPaths: [cp.undoJournalPath],
+      };
       const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
         path: cp.undoJournalPath,
         recursive: false,
         rollback: true,
         cleanupStaging: false,
         deleteJournal: true,
+        approvedManifest,
       });
       setActionResult(res);
       const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
         path: scanResult.scannedPath,
-        recursive,
-      });
-      setScanResult(refreshed);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setApplying(false);
-    }
-  };
-
-  const handleApply = async () => {
-    if (!scanResult) return;
-    setApplying(true);
-    setError(null);
-    setConfirmOpen(false);
-    try {
-      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
-        path: scanResult.scannedPath,
-        recursive,
-        rollback: doRollback,
-        cleanupStaging: doCleanup,
-        deleteJournal,
-      });
-      setActionResult(res);
-      // Re-scan to reflect clean state
-      const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
-        path: scanResult.scannedPath,
-        recursive,
+        recursive: scannedRecursive,
       });
       setScanResult(refreshed);
     } catch (err) {
@@ -182,14 +182,53 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
 
   const resumeCheckpoints = scanResult?.resumeCheckpoints ?? [];
   const resumableCheckpoints = resumeCheckpoints.filter((c) => c.canResume).length;
-  const staleCheckpoints = resumeCheckpoints.filter((c) => !c.canResume && !c.canRollback).length;
+  const cleanableCheckpointsList = resumeCheckpoints.filter((c) => !c.canResume && !c.canRollback && !c.needsManualReview);
   const undoJournals = scanResult?.undoJournals ?? [];
-  const pendingSwapRollbacks = scanResult?.journals.filter((j) => j.needsRollback).length ?? 0;
-  const pendingUndoRollbacks = undoJournals.filter((u) => u.needsRollback).length;
-  const cleanableStaleUndos = undoJournals.filter((u) => !u.needsRollback).length;
+  const actionableSwapJournals = (scanResult?.journals ?? []).filter((j) => j.needsRollback && !j.isCorrupted && !j.needsManualReview);
+  const actionableUndoJournals = undoJournals.filter((u) => u.needsRollback && !u.needsManualReview);
+  const cleanableStaleUndoList = undoJournals.filter((u) => !u.needsRollback && !u.needsManualReview);
+  const cleanableStagingList = (scanResult?.orphanStagingFiles ?? []).filter((s) => !s.referencedByActiveJournal || doRollback);
+
+  const pendingSwapRollbacks = actionableSwapJournals.length;
+  const pendingUndoRollbacks = actionableUndoJournals.length;
   const pendingRollbacks = pendingSwapRollbacks + pendingUndoRollbacks;
-  const cleanableStaging = (scanResult?.orphanStagingFiles.length ?? 0) + cleanableStaleUndos + staleCheckpoints;
+  const cleanableStaging = cleanableStagingList.length + cleanableStaleUndoList.length + cleanableCheckpointsList.length;
   const hasActionable = (doRollback && pendingRollbacks > 0) || (doCleanup && cleanableStaging > 0);
+
+  const handleApply = async () => {
+    if (!scanResult) return;
+    setApplying(true);
+    setError(null);
+    setConfirmOpen(false);
+    try {
+      // SR-21: Build explicit item-by-item approved manifest from the exact previewed scanResult!
+      const approvedManifest: RecoveryApprovalManifest = {
+        approvedSwapJournalPaths: doRollback ? actionableSwapJournals.map((j) => j.journalPath) : [],
+        approvedUndoJournalPaths: doRollback ? actionableUndoJournals.map((u) => u.journalPath) : [],
+        approvedStagingFilePaths: doCleanup ? cleanableStagingList.map((s) => s.path) : [],
+        approvedStaleUndoJournalPaths: doCleanup ? cleanableStaleUndoList.map((u) => u.journalPath) : [],
+        approvedResumeCheckpointPaths: doCleanup ? cleanableCheckpointsList.map((c) => c.checkpointPath) : [],
+      };
+      const res = await bridge.invoke<RecoveryActionResult>('recoverApply', {
+        path: scanResult.scannedPath,
+        recursive: scannedRecursive,
+        rollback: doRollback,
+        cleanupStaging: doCleanup,
+        deleteJournal,
+        approvedManifest,
+      });
+      setActionResult(res);
+      const refreshed = await bridge.invoke<RecoveryScanResult>('recoverScan', {
+        path: scanResult.scannedPath,
+        recursive: scannedRecursive,
+      });
+      setScanResult(refreshed);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setApplying(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -205,15 +244,21 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
           <input
             type="text"
             value={scanPath}
-            onChange={(e) => setScanPath(e.target.value)}
+            onChange={(e) => {
+              setScanPath(e.target.value);
+              setScanResult(null);
+              setConfirmOpen(false);
+              setConfirmRollbackCp(null);
+            }}
             placeholder="输入 VHDX 路径或所在目录，例如 D:\DevDrive"
             aria-label="恢复扫描路径"
             className="font-mono-data flex-1 min-w-[260px] rounded-md border border-[var(--border-subtle)] bg-transparent px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40"
           />
           <button
             type="button"
+            disabled={scanning || applying || Boolean(resumingPath)}
             onClick={handlePickFolder}
-            className="inline-flex items-center gap-1.5 rounded-md fluent-subtle px-3 py-1.5 text-xs font-medium hover:opacity-85 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-md fluent-subtle px-3 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-45 cursor-pointer"
           >
             <FolderSearch className="h-3.5 w-3.5" />
             选择目录
@@ -221,7 +266,7 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
           <button
             type="button"
             onClick={() => handleScan()}
-            disabled={scanning || !scanPath.trim()}
+            disabled={scanning || applying || Boolean(resumingPath) || !scanPath.trim()}
             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-45 cursor-pointer"
           >
             {scanning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderSearch className="h-3.5 w-3.5" />}
@@ -230,8 +275,19 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
         </div>
 
         <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-          <input type="checkbox" checked={recursive} onChange={(e) => setRecursive(e.target.checked)} />
-          递归扫描子目录
+          <input
+            type="checkbox"
+            checked={recursive}
+            disabled={scanning || applying || Boolean(resumingPath)}
+            onChange={(e) => {
+              // SR-21: Toggling recursive IMMEDIATELY invalidates previous scan preview so stale counts cannot be applied!
+              setRecursive(e.target.checked);
+              setScanResult(null);
+              setConfirmOpen(false);
+              setConfirmRollbackCp(null);
+            }}
+          />
+          递归扫描子目录（切换范围后需重新扫描）
         </label>
       </div>
 
@@ -402,7 +458,7 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
                         <button
                           type="button"
                           disabled={Boolean(resumingPath) || applying}
-                          onClick={() => handleRollbackCheckpoint(cp)}
+                          onClick={() => setConfirmRollbackCp(cp)}
                           className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
@@ -410,6 +466,38 @@ export function RecoveryView({ bridge, initialPath = '' }: RecoveryViewProps) {
                         </button>
                       )}
                     </div>
+
+                    {confirmRollbackCp?.checkpointPath === cp.checkpointPath && cp.undoJournalPath && (
+                      <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 space-y-2 text-xs">
+                        <div className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                          <ShieldAlert className="h-4 w-4 shrink-0" />
+                          二次确认：放弃断点并原子回滚原盘？
+                        </div>
+                        <div className="font-mono-data text-[11px] space-y-0.5 break-all">
+                          <div>目标磁盘：{cp.vhdxPath}</div>
+                          <div>撤销日志：{cp.undoJournalPath}</div>
+                          <div>挂载影响：{cp.targetIsAttached ? '目标盘已挂载，回滚前将先卸载' : '离线回滚，不修改宿主机挂载'}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={applying || Boolean(resumingPath)}
+                            onClick={() => handleRollbackCheckpoint(cp)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 cursor-pointer"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            确认回滚此原盘
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRollbackCp(null)}
+                            className="rounded-md fluent-card px-2.5 py-1 text-xs cursor-pointer"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}

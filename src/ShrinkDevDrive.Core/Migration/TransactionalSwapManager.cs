@@ -1,11 +1,16 @@
+using System.Text;
 using System.Text.Json;
+using ShrinkDevDrive.Core.InPlace;
+using ShrinkDevDrive.Core.InPlace.Vhdx;
 
 namespace ShrinkDevDrive.Core.Migration;
 
 public enum SwapTransactionState
 {
     Prepared,
+    MovingOriginalToBackup,
     OriginalBackedUp,
+    MovingNewToOriginal,
     Swapped,
     Committed,
     RolledBack
@@ -16,15 +21,32 @@ public sealed record SwapJournal(
     string NewPath,
     string BackupPath,
     SwapTransactionState State,
-    DateTimeOffset UpdatedUtc);
+    DateTimeOffset UpdatedUtc,
+    Guid TransactionId = default,
+    ulong OriginalVolumeSerial = 0,
+    ulong OriginalFileIdLow = 0,
+    ulong OriginalFileIdHigh = 0,
+    ulong NewVolumeSerial = 0,
+    ulong NewFileIdLow = 0,
+    ulong NewFileIdHigh = 0,
+    uint? IntegrityCrc32C = null)
+{
+    public FileIdentityInfo OriginalFileIdentity => new(OriginalVolumeSerial, OriginalFileIdLow, OriginalFileIdHigh);
+    public FileIdentityInfo NewFileIdentity => new(NewVolumeSerial, NewFileIdLow, NewFileIdHigh);
+}
 
 /// <summary>
-/// Manages crash-recoverable transactional replacement of a VHDX file with backup retention,
-/// cross-volume staging support, pre-rollback detach hooks, and automatic rollback.
+/// Manages crash-recoverable transactional replacement of a VHDX file with pre-move persisted intents,
+/// OS file-identity reconciliation, atomic .tmp+Flush(true)+Replace CRC-32C journals, backup retention,
+/// cross-volume staging support, pre-rollback detach hooks, and automatic rollback (SR-19).
 /// </summary>
 public sealed class TransactionalSwapManager
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
 
     public SwapJournal ExecuteSwap(
         string originalPath,
@@ -63,28 +85,57 @@ public sealed class TransactionalSwapManager
         }
 
         var journalPath = origFull + ".shrink-journal.json";
+        if (File.Exists(journalPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to start swap on '{origFull}': an existing swap journal '{journalPath}' is present. Recover or clean up the prior swap transaction first.");
+        }
 
-        var journal = new SwapJournal(origFull, newFull, backupFull, SwapTransactionState.Prepared, DateTimeOffset.UtcNow);
-        WriteJournal(journalPath, journal);
+        var origId = FileIdentityHelper.TryGetFromPath(origFull);
+        var newId = FileIdentityHelper.TryGetFromPath(newFull);
+        var txId = Guid.NewGuid();
+
+        var journal = new SwapJournal(
+            OriginalPath: origFull,
+            NewPath: newFull,
+            BackupPath: backupFull,
+            State: SwapTransactionState.Prepared,
+            UpdatedUtc: DateTimeOffset.UtcNow,
+            TransactionId: txId,
+            OriginalVolumeSerial: origId.VolumeSerialNumber,
+            OriginalFileIdLow: origId.FileIdLow,
+            OriginalFileIdHigh: origId.FileIdHigh,
+            NewVolumeSerial: newId.VolumeSerialNumber,
+            NewFileIdLow: newId.FileIdLow,
+            NewFileIdHigh: newId.FileIdHigh);
+        WriteJournalAtomic(journalPath, journal);
 
         try
         {
-            // Step 1: Move original -> backup (atomic rename on same volume; verified copy+delete if cross-volume)
-            MoveFileSafe(origFull, backupFull);
-            journal = journal with { State = SwapTransactionState.OriginalBackedUp, UpdatedUtc = DateTimeOffset.UtcNow };
-            WriteJournal(journalPath, journal);
+            // Step 1: Persist pre-move intent BEFORE moving original -> backup (SR-19)
+            journal = journal with { State = SwapTransactionState.MovingOriginalToBackup, UpdatedUtc = DateTimeOffset.UtcNow };
+            WriteJournalAtomic(journalPath, journal);
 
-            // Step 2: Move replacement -> original
+            MoveFileSafe(origFull, backupFull);
+
+            journal = journal with { State = SwapTransactionState.OriginalBackedUp, UpdatedUtc = DateTimeOffset.UtcNow };
+            WriteJournalAtomic(journalPath, journal);
+
+            // Step 2: Persist pre-move intent BEFORE moving replacement -> original (SR-19)
+            journal = journal with { State = SwapTransactionState.MovingNewToOriginal, UpdatedUtc = DateTimeOffset.UtcNow };
+            WriteJournalAtomic(journalPath, journal);
+
             MoveFileSafe(newFull, origFull);
+
             journal = journal with { State = SwapTransactionState.Swapped, UpdatedUtc = DateTimeOffset.UtcNow };
-            WriteJournal(journalPath, journal);
+            WriteJournalAtomic(journalPath, journal);
 
             // Step 3: Optional post-swap validation (e.g., open/attach VHDX, restore mount points & trust)
             postSwapValidator?.Invoke(origFull);
 
-            // Step 4: Commit
+            // Step 4: Durable commit BEFORE optional backup/journal cleanup
             journal = journal with { State = SwapTransactionState.Committed, UpdatedUtc = DateTimeOffset.UtcNow };
-            WriteJournal(journalPath, journal);
+            WriteJournalAtomic(journalPath, journal);
 
             if (deleteBackupOnCommit && File.Exists(backupFull))
             {
@@ -108,11 +159,49 @@ public sealed class TransactionalSwapManager
     public SwapJournal RecoverOrRollback(string journalPath, Action<string>? preRollbackCleanup = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
-        var json = File.ReadAllText(journalPath);
-        var journal = JsonSerializer.Deserialize<SwapJournal>(json, JsonOptions)
-            ?? throw new InvalidOperationException($"Invalid journal file: {journalPath}");
+        if (!TryReadAndVerifyJournal(journalPath, out var journal, out var err) || journal is null)
+        {
+            throw new InvalidDataException($"Swap journal '{journalPath}' is corrupted or unreadable: {err}");
+        }
 
         return TryRollbackInternal(journalPath, journal, preRollbackCleanup);
+    }
+
+    public static bool TryReadAndVerifyJournal(string journalPath, out SwapJournal? journal, out string? error)
+    {
+        journal = null;
+        error = null;
+        try
+        {
+            var json = File.ReadAllText(journalPath, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<SwapJournal>(json, JsonOptions);
+            if (parsed is null
+                || string.IsNullOrWhiteSpace(parsed.OriginalPath)
+                || string.IsNullOrWhiteSpace(parsed.NewPath)
+                || string.IsNullOrWhiteSpace(parsed.BackupPath))
+            {
+                error = "Swap journal missing required path fields.";
+                return false;
+            }
+
+            if (parsed.IntegrityCrc32C.HasValue)
+            {
+                var expected = ComputeJournalCrc32C(parsed);
+                if (expected != parsed.IntegrityCrc32C.Value)
+                {
+                    error = $"Swap journal CRC-32C mismatch (stored=0x{parsed.IntegrityCrc32C.Value:X8}, computed=0x{expected:X8}).";
+                    return false;
+                }
+            }
+
+            journal = parsed;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     public static bool AreSameVolume(string pathA, string pathB)
@@ -131,7 +220,6 @@ public sealed class TransactionalSwapManager
             return;
         }
 
-        // Cross-volume safe move: stream to a .partial sibling, flush to disk, verify length, rename, then remove source.
         var destDir = Path.GetDirectoryName(destinationPath);
         if (!string.IsNullOrEmpty(destDir))
         {
@@ -178,46 +266,98 @@ public sealed class TransactionalSwapManager
         SwapJournal journal,
         Action<string>? preRollbackCleanup)
     {
-        // Always invoke pre-rollback cleanup first (e.g., detach swapped VHDX if postSwapValidator attached it)
-        // so rollback file moves cannot fail with a sharing violation.
-        if (journal.State is SwapTransactionState.Swapped or SwapTransactionState.OriginalBackedUp)
+        // Clean up any partial cross-volume copy tails first
+        foreach (var partial in new[] { journal.OriginalPath + ".partial", journal.BackupPath + ".partial" })
+        {
+            if (File.Exists(partial))
+            {
+                try { File.Delete(partial); } catch { /* best effort */ }
+            }
+        }
+
+        var origExists = File.Exists(journal.OriginalPath);
+        var backupExists = File.Exists(journal.BackupPath);
+        var newExists = File.Exists(journal.NewPath);
+
+        // Always invoke preRollbackCleanup whenever OriginalPath may hold a mounted swapped VHDX!
+        if (origExists && (backupExists || journal.State is SwapTransactionState.Swapped or SwapTransactionState.MovingNewToOriginal or SwapTransactionState.OriginalBackedUp))
         {
             preRollbackCleanup?.Invoke(journal.OriginalPath);
         }
 
-        var partialOrig = journal.OriginalPath + ".partial";
-        if (File.Exists(partialOrig))
+        // SR-19: Reconcile actual on-disk file positions + OS file identities rather than trusting State blindly!
+        // Case 1: OriginalPath AND BackupPath both exist -> replacement already landed at OriginalPath
+        //         (even if crash happened before Swapped was persisted!). Move replacement out before restoring backup!
+        if (origExists && backupExists)
         {
-            try { File.Delete(partialOrig); } catch { /* best effort */ }
+            var curOrigId = FileIdentityHelper.TryGetFromPath(journal.OriginalPath);
+            var curBackupId = FileIdentityHelper.TryGetFromPath(journal.BackupPath);
+            var origIsConfirmedOriginal = journal.OriginalFileIdentity.IsValid && curOrigId.IsValid && journal.OriginalFileIdentity.Matches(curOrigId);
+            var backupIsConfirmedOriginal = journal.OriginalFileIdentity.IsValid && curBackupId.IsValid && journal.OriginalFileIdentity.Matches(curBackupId);
+
+            if (origIsConfirmedOriginal && !backupIsConfirmedOriginal)
+            {
+                // Original never actually left OriginalPath (e.g. crash during cross-volume copy to backup); remove incomplete backup copy!
+                File.Delete(journal.BackupPath);
+                backupExists = false;
+            }
+            else
+            {
+                // Replacement is currently at OriginalPath while original is in BackupPath!
+                if (!newExists)
+                {
+                    MoveFileSafe(journal.OriginalPath, journal.NewPath);
+                    newExists = true;
+                    origExists = false;
+                }
+                else
+                {
+                    // Duplicate replacement exists at both OriginalPath and NewPath; remove OriginalPath so BackupPath can be restored!
+                    File.Delete(journal.OriginalPath);
+                    origExists = false;
+                }
+            }
         }
 
-        if (journal.State == SwapTransactionState.Swapped && File.Exists(journal.OriginalPath))
-        {
-            if (!File.Exists(journal.NewPath))
-            {
-                MoveFileSafe(journal.OriginalPath, journal.NewPath);
-            }
-            else if (File.Exists(journal.BackupPath))
-            {
-                File.Delete(journal.OriginalPath);
-            }
-        }
-
-        if (journal.State is SwapTransactionState.OriginalBackedUp or SwapTransactionState.Swapped
-            && File.Exists(journal.BackupPath)
-            && !File.Exists(journal.OriginalPath))
+        // Case 2: OriginalPath is missing and BackupPath holds original (covers MovingOriginalToBackup,
+        //         OriginalBackedUp, MovingNewToOriginal, Swapped, or even Prepared if move finished pre-crash!).
+        if (!origExists && backupExists)
         {
             MoveFileSafe(journal.BackupPath, journal.OriginalPath);
+            origExists = true;
+            backupExists = false;
+        }
+
+        // Verify original file is actually back at OriginalPath before writing RolledBack!
+        if (!origExists || !File.Exists(journal.OriginalPath))
+        {
+            throw new InvalidOperationException(
+                $"Swap rollback could not verify restoration of original file '{journal.OriginalPath}' " +
+                $"(backupExists={backupExists}, newExists={newExists}, state={journal.State}). Journal preserved for manual review.");
         }
 
         var rolledBack = journal with { State = SwapTransactionState.RolledBack, UpdatedUtc = DateTimeOffset.UtcNow };
-        WriteJournal(journalPath, rolledBack);
+        WriteJournalAtomic(journalPath, rolledBack);
         return rolledBack;
     }
 
-    private static void WriteJournal(string journalPath, SwapJournal journal)
+    internal static uint ComputeJournalCrc32C(SwapJournal journal)
     {
-        var json = JsonSerializer.Serialize(journal, JsonOptions);
-        File.WriteAllText(journalPath, json);
+        var canonical = journal with { IntegrityCrc32C = null };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(canonical, JsonOptions);
+        return VhdxChecksums.ComputeCrc32C(bytes);
+    }
+
+    internal static void WriteJournalAtomic(string journalPath, SwapJournal journal)
+    {
+        var withCrc = journal with { IntegrityCrc32C = ComputeJournalCrc32C(journal) };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(withCrc, JsonOptions);
+        var tmpPath = journalPath + ".tmp";
+        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096))
+        {
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tmpPath, journalPath, overwrite: true);
     }
 }

@@ -22,6 +22,8 @@ public sealed record VhdxInspectionReport(
     AutoAttachVirtualDiskEntry? AutoAttachEntry,
     ReFsOfflineProbeSummary? ReFsInPlaceSummary = null);
 
+public sealed class NtfsInPlaceUnmovableClusterException(string message) : InvalidOperationException(message);
+
 public sealed record VhdxLockInspectionReport(
     string InputPath,
     string? VhdxPath,
@@ -37,13 +39,16 @@ public sealed record VhdxLockInspectionReport(
     bool RequiresElevationForFullHandleScan,
     bool AnyVolumeInUse,
     bool CanForceDismount,
-    IReadOnlyList<string> ForceDismountSafetyBlockers);
+    IReadOnlyList<string> ForceDismountSafetyBlockers,
+    bool AnyScanIncomplete = false,
+    IReadOnlyList<string>? ScanIncompleteReasons = null);
 
 public sealed record DetachWorkflowOptions(
     string VhdxPath,
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
-    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+    IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
+    string? StagingDirectory = null);
 
 public sealed record DetachWorkflowResult(
     string VhdxPath,
@@ -53,13 +58,15 @@ public sealed record DetachWorkflowResult(
     IReadOnlyList<string> DismountedVolumes,
     IReadOnlyList<OccupyingProcessInfo> DisconnectedProcesses,
     IReadOnlyList<TerminatedProcessOutcome> TerminatedProcesses,
-    IReadOnlyList<string> Notes);
+    IReadOnlyList<string> Notes,
+    IReadOnlyList<VolumeDismountState>? VolumeStates = null);
 
 public sealed record CompactWorkflowOptions(
     string VhdxPath,
     bool ReTrimBeforeCompact = true,
     bool ZeroScan = true,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record CompactWorkflowResult(
     string VhdxPath,
@@ -86,7 +93,8 @@ public sealed record ShrinkWorkflowOptions(
     CancellationToken PauseToken = default,
     int Stage1CheckpointIntervalContainers = 0,
     int Stage2CompactionBatchSizeBlocks = 32,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record ResumeWorkflowOptions(
     string CheckpointOrVhdxPath,
@@ -139,6 +147,16 @@ public interface IShrinkOrchestrator
     VhdxInspectionReport Inspect(string vhdxPath, bool attachReadOnlyIfDetached = false);
 
     VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory = null);
+
+    VhdxLockInspectionReport InspectLocks(string vhdxOrVolumePath, string? stagingDirectory, bool probeActiveVolumeLock) =>
+        InspectLocks(vhdxOrVolumePath, stagingDirectory);
+
+    TerminatedProcessOutcome TerminateOccupyingProcess(
+        string vhdxOrVolumePath,
+        TerminateProcessTarget target,
+        string? stagingDirectory = null,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Verified process termination is not implemented by this orchestrator.");
 
     DetachWorkflowResult DetachVhdx(DetachWorkflowOptions options, CancellationToken cancellationToken = default);
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   HardDrive,
   LayoutDashboard,
@@ -26,7 +26,11 @@ export function App({ bridge: injectedBridge }: AppProps) {
   const [bridge] = useState<IHostBridge>(() => injectedBridge ?? createDefaultHostBridge());
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [selectedVhdx, setSelectedVhdx] = useState<string | null>(null);
-  const [isBusy, setIsBusy] = useState(false);
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const isBusy = workspaceBusy || recoveryBusy;
+  const isBusyRef = useRef(false);
+  isBusyRef.current = isBusy;
 
   const [env, setEnv] = useState<EnvInfo | null>(null);
   const [envLoading, setEnvLoading] = useState(false);
@@ -88,6 +92,8 @@ export function App({ bridge: injectedBridge }: AppProps) {
         const next = ev.data.theme === 'dark' ? 'dark' : 'light';
         setSystemTheme(next);
       } else if (ev.eventName === 'fileDropped' && typeof ev.data?.path === 'string') {
+        // SR-24: Never switch disk / unmount active view while any mutating operation is running!
+        if (isBusyRef.current) return;
         setSelectedVhdx(ev.data.path);
         setActiveTab('workspace');
       }
@@ -147,7 +153,7 @@ export function App({ bridge: injectedBridge }: AppProps) {
               icon={<HardDrive className="h-4 w-4" />}
               label="磁盘规划"
               active={activeTab === 'workspace'}
-              disabled={!selectedVhdx}
+              disabled={!selectedVhdx || (isBusy && activeTab !== 'workspace')}
               onClick={() => setActiveTab('workspace')}
             />
             <NavItem
@@ -217,10 +223,11 @@ export function App({ bridge: injectedBridge }: AppProps) {
               bridge={bridge}
               vhdxPath={selectedVhdx}
               onBack={() => {
+                if (isBusyRef.current) return;
                 setActiveTab('dashboard');
                 void loadDiscovery();
               }}
-              onBusyChange={setIsBusy}
+              onBusyChange={setWorkspaceBusy}
             />
           )}
 
@@ -228,6 +235,7 @@ export function App({ bridge: injectedBridge }: AppProps) {
             <RecoveryView
               bridge={bridge}
               initialPath={selectedVhdx ? selectedVhdx.replace(/\\[^\\]+$/, '') : ''}
+              onBusyChange={setRecoveryBusy}
             />
           )}
 

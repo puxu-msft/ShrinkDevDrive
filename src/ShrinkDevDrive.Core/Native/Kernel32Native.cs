@@ -46,7 +46,13 @@ public static class Kernel32Native
 
     public const uint FileFlagOpenReparsePoint = 0x00200000;
     public const uint FileFlagBackupSemantics = 0x02000000;
+    public const uint FileFlagDeleteOnClose = 0x04000000;
     public const uint FileFlagSequentialScan = 0x08000000;
+    public const uint DeleteAccess = 0x00010000;
+    public const uint Synchronize = 0x00100000;
+    public const uint WaitObject0 = 0x00000000;
+    public const ushort ImageFileMachineUnknown = 0x0000;
+    public const ushort ImageFileMachineAmd64 = 0x8664;
 
     // Reparse tags
     public const uint IoReparseTagMountPoint = 0xA0000003;
@@ -90,11 +96,29 @@ public static class Kernel32Native
 
     // GetFinalPathNameByHandleW flags
     public const uint VolumeNameDos = 0x0;
+    public const uint VolumeNameGuid = 0x1;
     public const uint VolumeNameNt = 0x2;
 
     public const int FileIdInfoClass = 18;
+    public const int FileDispositionInfoClass = 4;
     public const int FileStandardInfoClass = 1;
     public const int FileBasicInfoClass = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SecurityAttributes
+    {
+        public uint Length;
+        public nint SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FileDispositionInfoNative
+    {
+        [MarshalAs(UnmanagedType.U1)]
+        public bool DeleteFile;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FileId128Native
@@ -250,6 +274,68 @@ public static class Kernel32Native
         int fileInformationClass,
         ref FileBasicInfoNative lpFileInformation,
         uint dwBufferSize);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetFileInformationByHandle(
+        SafeFileHandle hFile,
+        int fileInformationClass,
+        ref FileDispositionInfoNative lpFileInformation,
+        uint dwBufferSize);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetFileInformationByHandleEx(
+        nint hFile,
+        int fileInformationClass,
+        out FileStandardInfoNative lpFileInformation,
+        uint dwBufferSize);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetVolumePathNameW(
+        string lpszFileName,
+        [Out] char[] lpszVolumePathName,
+        uint cchBufferLength);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetProcessTimes(
+        nint hProcess,
+        out long lpCreationTime,
+        out long lpExitTime,
+        out long lpKernelTime,
+        out long lpUserTime);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsProcessCritical(
+        nint hProcess,
+        [MarshalAs(UnmanagedType.Bool)] out bool critical);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWow64Process2(
+        nint hProcess,
+        out ushort pProcessMachine,
+        out ushort pNativeMachine);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool TerminateProcess(
+        nint hProcess,
+        uint uExitCode);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    public static extern uint WaitForSingleObject(
+        nint hHandle,
+        uint dwMilliseconds);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetNamedPipeClientProcessId(
+        SafePipeHandle pipe,
+        out uint clientProcessId);
 
     [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

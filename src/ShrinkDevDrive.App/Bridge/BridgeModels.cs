@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ShrinkDevDrive.Core.Ipc;
+using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Core.Workflows;
 
@@ -21,7 +22,17 @@ public sealed record BridgeOutboundMessage(
     IReadOnlyList<OccupyingProcessInfo>? OccupyingProcesses = null,
     IpcProgressPayload? Progress = null,
     IpcLogPayload? Log = null,
-    string? EventName = null);
+    string? EventName = null,
+    WorkerTerminalState? TerminalState = null);
+
+public sealed record ExecutionConfirmationSnapshot(
+    string SnapshotId,
+    string Action,
+    string TargetPath,
+    string TargetFileIdentity,
+    string ParametersFingerprint,
+    bool ForceDismount,
+    DateTimeOffset CreatedUtc);
 
 public sealed record BridgeInspectPayload(
     string VhdxPath,
@@ -30,16 +41,22 @@ public sealed record BridgeInspectPayload(
 public sealed record BridgeInspectLocksPayload(
     string VhdxOrVolumePath,
     string? StagingDirectory = null,
-    bool UseElevatedWorker = false);
+    bool UseElevatedWorker = false,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record BridgeDetachPayload(
     string VhdxPath,
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
-    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+    IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
+    string? StagingDirectory = null);
 
 public sealed record BridgeTerminateProcessPayload(
+    string TargetVhdxOrVolumePath,
     int ProcessId,
+    long CreationTimeFileTime,
+    string? ExpectedProcessName = null,
+    string? StagingDirectory = null,
     bool UseElevatedWorker = false);
 
 public sealed record BridgeCompactPayload(
@@ -47,7 +64,9 @@ public sealed record BridgeCompactPayload(
     bool ReTrimBeforeCompact = true,
     bool ZeroScan = true,
     bool UseElevatedWorker = false,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeShrinkPayload(
     string VhdxPath,
@@ -65,7 +84,9 @@ public sealed record BridgeShrinkPayload(
     bool ReclaimExcessMetadataPools = true,
     bool ReclaimFreeLowRegionVhdxBlocks = true,
     bool PreserveCheckpointOnCancel = false,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false,
+    string? ConfirmationSnapshotId = null);
 
 public sealed record BridgeResumePayload(
     string CheckpointOrVhdxPath,
@@ -84,7 +105,8 @@ public sealed record BridgeRecoverApplyPayload(
     bool Rollback = true,
     bool CleanupStaging = true,
     bool DeleteJournal = false,
-    bool Elevated = false);
+    bool Elevated = false,
+    RecoveryApprovalManifest? ApprovedManifest = null);
 
 public sealed record BridgeCancelPayload(string TargetRequestId);
 

@@ -4,18 +4,37 @@ using ShrinkDevDrive.Core.Native;
 
 namespace ShrinkDevDrive.Core.Volume;
 
+public sealed record TerminateProcessTarget(
+    int ProcessId,
+    long CreationTimeFileTime,
+    string? ExpectedProcessName = null);
+
+public sealed record ServiceProcessMapResult(
+    bool Succeeded,
+    IReadOnlyDictionary<int, IReadOnlyList<string>> ServicesByPid,
+    string? ErrorMessage = null);
+
 public sealed record TerminatedProcessOutcome(
     int ProcessId,
     string ProcessName,
     bool Terminated,
-    string StatusMessage);
+    string StatusMessage,
+    long? CreationTimeFileTime = null);
 
 /// <summary>
 /// Enforces strict safety boundaries preventing accidental termination of Windows critical/system
-/// processes, active Windows services, or the current ShrinkDevDrive process and its ancestor chain.
+/// processes, active Windows services, Session 0/SYSTEM-owned processes, PID-reused instances,
+/// or the current ShrinkDevDrive process and its ancestor chain (SR-15).
 /// </summary>
 public static class ProcessSafetyGuard
 {
+    private static readonly HashSet<string> ProtectedSystemSids = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "S-1-5-18", // NT AUTHORITY\SYSTEM
+        "S-1-5-19", // NT AUTHORITY\LOCAL SERVICE
+        "S-1-5-20"  // NT AUTHORITY\NETWORK SERVICE
+    };
+
     public static readonly IReadOnlySet<string> CriticalProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "Idle",
@@ -152,19 +171,146 @@ public static class ProcessSafetyGuard
         }
     }
 
-    public static IReadOnlyDictionary<int, IReadOnlyList<string>> QueryActiveServiceProcessMap()
+    public static bool IsProtectedServiceOrSystemSid(string? ownerSid)
+    {
+        if (string.IsNullOrWhiteSpace(ownerSid))
+        {
+            return false;
+        }
+        var trimmed = ownerSid.Trim();
+        return ProtectedSystemSids.Contains(trimmed)
+            || trimmed.StartsWith("S-1-5-80-", StringComparison.OrdinalIgnoreCase) // NT SERVICE\* (including TrustedInstaller)
+            || trimmed.StartsWith("S-1-5-90-", StringComparison.OrdinalIgnoreCase); // Window Manager\DWM-*
+    }
+
+    public static long? TryGetProcessCreationTimeFileTime(nint processHandle)
+    {
+        if (processHandle == nint.Zero)
+        {
+            return null;
+        }
+        return Kernel32Native.GetProcessTimes(processHandle, out var creationTime, out _, out _, out _) && creationTime > 0
+            ? creationTime
+            : null;
+    }
+
+    public static long? TryGetProcessCreationTimeFileTime(int processId)
+    {
+        if (processId <= 4)
+        {
+            return null;
+        }
+        var handle = Kernel32Native.OpenProcess(Kernel32Native.ProcessQueryLimitedInformation, false, (uint)processId);
+        if (handle == nint.Zero)
+        {
+            return null;
+        }
+        try
+        {
+            return TryGetProcessCreationTimeFileTime(handle);
+        }
+        finally
+        {
+            Kernel32Native.CloseHandle(handle);
+        }
+    }
+
+    public static bool? TryIsWindowsCriticalProcess(nint processHandle)
+    {
+        if (processHandle == nint.Zero)
+        {
+            return null;
+        }
+        return Kernel32Native.IsProcessCritical(processHandle, out var critical) ? critical : null;
+    }
+
+    public static string? TryGetProcessOwnerSid(nint processHandle)
+    {
+        if (processHandle == nint.Zero)
+        {
+            return null;
+        }
+        if (!AdvApi32Native.OpenProcessToken(processHandle, AdvApi32Native.TokenQuery, out var tokenHandle) || tokenHandle == nint.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            _ = AdvApi32Native.GetTokenInformation(tokenHandle, AdvApi32Native.TokenInformationClassUser, nint.Zero, 0, out var len);
+            if (len == 0 || len > 65536)
+            {
+                return null;
+            }
+            var buf = Marshal.AllocHGlobal((int)len);
+            try
+            {
+                if (!AdvApi32Native.GetTokenInformation(tokenHandle, AdvApi32Native.TokenInformationClassUser, buf, len, out _))
+                {
+                    return null;
+                }
+                var sidPtr = Marshal.ReadIntPtr(buf, 0);
+                if (sidPtr == nint.Zero)
+                {
+                    return null;
+                }
+                if (!AdvApi32Native.ConvertSidToStringSidW(sidPtr, out var strPtr) || strPtr == nint.Zero)
+                {
+                    return null;
+                }
+                try
+                {
+                    return Marshal.PtrToStringUni(strPtr);
+                }
+                finally
+                {
+                    Kernel32Native.LocalFree(strPtr);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        finally
+        {
+            Kernel32Native.CloseHandle(tokenHandle);
+        }
+    }
+
+    public static int? TryGetProcessSessionId(int processId)
+    {
+        if (processId <= 0)
+        {
+            return null;
+        }
+        return Kernel32Native.ProcessIdToSessionId((uint)processId, out var sessionId) ? (int)sessionId : null;
+    }
+
+    public static IReadOnlyDictionary<int, IReadOnlyList<string>> QueryActiveServiceProcessMap() =>
+        QueryActiveServiceProcessMapChecked().ServicesByPid;
+
+    /// <summary>
+    /// Queries Windows SCM for all active Win32 service PIDs, explicitly returning Succeeded=false on
+    /// any SCM error so process-termination safety guards fail closed instead of assuming "no services" (SR-15).
+    /// </summary>
+    public static ServiceProcessMapResult QueryActiveServiceProcessMapChecked()
     {
         var result = new Dictionary<int, List<string>>();
         var scManager = AdvApi32Native.OpenSCManagerW(null, null, AdvApi32Native.ScManagerEnumerateService);
         if (scManager == nint.Zero)
         {
-            return new Dictionary<int, IReadOnlyList<string>>();
+            var err = Marshal.GetLastWin32Error();
+            return new ServiceProcessMapResult(
+                Succeeded: false,
+                ServicesByPid: new Dictionary<int, IReadOnlyList<string>>(),
+                ErrorMessage: $"OpenSCManagerW failed with Win32 error {err}.");
         }
 
         try
         {
             uint resumeHandle = 0;
-            _ = AdvApi32Native.EnumServicesStatusExW(
+            var firstOk = AdvApi32Native.EnumServicesStatusExW(
                 scManager,
                 AdvApi32Native.ScEnumProcessInfo,
                 AdvApi32Native.ServiceWin32,
@@ -175,13 +321,21 @@ public static class ProcessSafetyGuard
                 out _,
                 ref resumeHandle,
                 null);
+            var firstErr = Marshal.GetLastWin32Error();
+            if (!firstOk && firstErr != Win32ExceptionHelper.ErrorMoreData && bytesNeeded == 0)
+            {
+                return new ServiceProcessMapResult(
+                    Succeeded: false,
+                    ServicesByPid: new Dictionary<int, IReadOnlyList<string>>(),
+                    ErrorMessage: $"EnumServicesStatusExW sizing query failed with Win32 error {firstErr}.");
+            }
 
             if (bytesNeeded == 0)
             {
-                return new Dictionary<int, IReadOnlyList<string>>();
+                return new ServiceProcessMapResult(true, new Dictionary<int, IReadOnlyList<string>>());
             }
 
-            var bufSize = bytesNeeded + 4096;
+            var bufSize = checked(bytesNeeded + 8192);
             var buffer = Marshal.AllocHGlobal((int)bufSize);
             try
             {
@@ -198,7 +352,11 @@ public static class ProcessSafetyGuard
                         ref resumeHandle,
                         null))
                 {
-                    return new Dictionary<int, IReadOnlyList<string>>();
+                    var secondErr = Marshal.GetLastWin32Error();
+                    return new ServiceProcessMapResult(
+                        Succeeded: false,
+                        ServicesByPid: new Dictionary<int, IReadOnlyList<string>>(),
+                        ErrorMessage: $"EnumServicesStatusExW failed with Win32 error {secondErr}.");
                 }
 
                 var entrySize = Marshal.SizeOf<AdvApi32Native.EnumServiceStatusProcess>();
@@ -238,7 +396,225 @@ public static class ProcessSafetyGuard
             AdvApi32Native.CloseServiceHandle(scManager);
         }
 
-        return result.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value);
+        return new ServiceProcessMapResult(
+            Succeeded: true,
+            ServicesByPid: result.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value));
+    }
+
+    /// <summary>
+    /// Verifies and terminates a user-mode process strictly bound to:
+    ///   (1) a live volume occupancy confirmation on the target volume,
+    ///   (2) exact (ProcessId, CreationTimeFileTime) instance identity verified on the SAME OS handle used to terminate,
+    ///   (3) fail-closed SCM service attribution, Windows IsProcessCritical check, Session &gt; 0 &amp; non-SYSTEM owner SID check (SR-15).
+    /// </summary>
+    public static TerminatedProcessOutcome TryTerminateVerifiedProcess(
+        TerminateProcessTarget target,
+        IReadOnlyDictionary<int, OccupyingProcessInfo> liveVolumeOccupiers,
+        IReadOnlySet<int>? protectedAncestors = null,
+        ServiceProcessMapResult? serviceMapResult = null,
+        string? callerOwnerSid = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(liveVolumeOccupiers);
+
+        var pid = target.ProcessId;
+        var labelName = string.IsNullOrWhiteSpace(target.ExpectedProcessName) ? $"PID {pid}" : target.ExpectedProcessName;
+
+        if (pid <= 4)
+        {
+            return new TerminatedProcessOutcome(pid, "System", false,
+                "Refused: PID <= 4 is a protected Windows kernel/system process.");
+        }
+
+        if (target.CreationTimeFileTime <= 0)
+        {
+            return new TerminatedProcessOutcome(pid, labelName, false,
+                $"Refused: termination request for PID {pid} is missing a verified process creation timestamp (bare PID kill is forbidden).");
+        }
+
+        // Fail-closed if SCM service attribution could not be queried!
+        serviceMapResult ??= QueryActiveServiceProcessMapChecked();
+        if (!serviceMapResult.Succeeded)
+        {
+            return new TerminatedProcessOutcome(pid, labelName, false,
+                $"Refused (fail-closed): cannot verify Windows service ownership because SCM query failed ({serviceMapResult.ErrorMessage}).");
+        }
+
+        // Require live occupancy confirmation on the target volume right now!
+        if (!liveVolumeOccupiers.TryGetValue(pid, out var liveOcc))
+        {
+            return new TerminatedProcessOutcome(pid, labelName, false,
+                $"Refused: process '{labelName}' (PID {pid}) is no longer holding handles on the target volume.");
+        }
+
+        if (liveOcc.CreationTimeFileTime.HasValue && liveOcc.CreationTimeFileTime.Value != target.CreationTimeFileTime)
+        {
+            return new TerminatedProcessOutcome(pid, liveOcc.ProcessName, false,
+                $"Refused: PID {pid} instance mismatch (live creation time {liveOcc.CreationTimeFileTime.Value} != approved {target.CreationTimeFileTime}; PID may have been reused).");
+        }
+
+        protectedAncestors ??= GetCurrentProcessAndAncestors();
+        serviceMapResult.ServicesByPid.TryGetValue(pid, out var services);
+
+        // Open ONE handle with QUERY_LIMITED | TERMINATE | SYNCHRONIZE and verify ALL invariants on this exact handle
+        // before terminating on the SAME handle so PID reuse between check and kill is impossible!
+        var procHandle = Kernel32Native.OpenProcess(
+            Kernel32Native.ProcessQueryLimitedInformation | Kernel32Native.ProcessTerminate | Kernel32Native.Synchronize,
+            false,
+            (uint)pid);
+
+        if (procHandle == nint.Zero)
+        {
+            var openErr = Marshal.GetLastWin32Error();
+            const int errorInvalidParameter = 87;
+            if (openErr == errorInvalidParameter)
+            {
+                return new TerminatedProcessOutcome(pid, liveOcc.ProcessName, true,
+                    $"Process '{liveOcc.ProcessName}' (PID {pid}) has already exited.");
+            }
+            return new TerminatedProcessOutcome(pid, liveOcc.ProcessName, false,
+                $"Refused: failed to open handle for '{liveOcc.ProcessName}' (PID {pid}, Win32 error {openErr}).");
+        }
+
+        try
+        {
+            var actualCreation = TryGetProcessCreationTimeFileTime(procHandle);
+            if (!actualCreation.HasValue)
+            {
+                return new TerminatedProcessOutcome(pid, liveOcc.ProcessName, false,
+                    $"Refused (fail-closed): could not verify creation timestamp on open handle for PID {pid}.");
+            }
+            if (actualCreation.Value != target.CreationTimeFileTime)
+            {
+                return new TerminatedProcessOutcome(pid, liveOcc.ProcessName, false,
+                    $"Refused: PID {pid} was reused by another process (handle creation time {actualCreation.Value} != approved {target.CreationTimeFileTime}).",
+                    actualCreation.Value);
+            }
+
+            var procName = liveOcc.ProcessName;
+            var imagePath = TryQueryProcessImagePath(procHandle);
+            if (!string.IsNullOrWhiteSpace(imagePath))
+            {
+                procName = Path.GetFileNameWithoutExtension(imagePath);
+            }
+
+            // Verify Windows critical process flag directly on the open handle (fail-closed if query fails!)
+            var isWinCritical = TryIsWindowsCriticalProcess(procHandle);
+            if (!isWinCritical.HasValue)
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused (fail-closed): unable to query IsProcessCritical for '{procName}' (PID {pid}).",
+                    actualCreation.Value);
+            }
+            if (isWinCritical.Value)
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: '{procName}' (PID {pid}) is marked as a Windows critical process (IsProcessCritical=true).",
+                    actualCreation.Value);
+            }
+
+            if (IsSystemOrCriticalProcess(pid, procName, services, protectedAncestors))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: '{procName}' (PID {pid}) is a protected system, service, or ancestor process.",
+                    actualCreation.Value);
+            }
+
+            // Session 0 hosts system services/daemons, never interactive user apps
+            var sessionId = TryGetProcessSessionId(pid);
+            if (!sessionId.HasValue || sessionId.Value == 0)
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: '{procName}' (PID {pid}) runs in Session {sessionId?.ToString() ?? "unknown"} (Session 0 system/service processes cannot be terminated).",
+                    actualCreation.Value);
+            }
+
+            // Verify process owner SID (fail-closed on unknown SID or SYSTEM/service SIDs)
+            var ownerSid = TryGetProcessOwnerSid(procHandle);
+            if (string.IsNullOrWhiteSpace(ownerSid))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused (fail-closed): unable to verify owner SID of '{procName}' (PID {pid}).",
+                    actualCreation.Value);
+            }
+            if (IsProtectedServiceOrSystemSid(ownerSid))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: '{procName}' (PID {pid}) is owned by protected system/service SID '{ownerSid}'.",
+                    actualCreation.Value);
+            }
+            if (!string.IsNullOrWhiteSpace(callerOwnerSid)
+                && !string.Equals(ownerSid, callerOwnerSid, StringComparison.OrdinalIgnoreCase))
+            {
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"Refused: '{procName}' (PID {pid}) belongs to a different user SID ('{ownerSid}') than the requesting user ('{callerOwnerSid}').",
+                    actualCreation.Value);
+            }
+
+            // Try graceful CloseMainWindow ONLY if the process is still the exact same creation-time instance
+            try
+            {
+                using var managedProc = Process.GetProcessById(pid);
+                if (TryGetProcessCreationTimeFileTime(procHandle) == target.CreationTimeFileTime
+                    && managedProc.MainWindowHandle != nint.Zero
+                    && managedProc.CloseMainWindow())
+                {
+                    if (Kernel32Native.WaitForSingleObject(procHandle, 1500) == Kernel32Native.WaitObject0)
+                    {
+                        return new TerminatedProcessOutcome(pid, procName, true,
+                            $"Closed verified user process '{procName}' (PID {pid}) gracefully via CloseMainWindow.",
+                            actualCreation.Value);
+                    }
+                }
+            }
+            catch
+            {
+                // Fall through to handle-bound TerminateProcess.
+            }
+
+            // Check if already exited before calling TerminateProcess
+            if (Kernel32Native.WaitForSingleObject(procHandle, 0) == Kernel32Native.WaitObject0)
+            {
+                return new TerminatedProcessOutcome(pid, procName, true,
+                    $"Verified user process '{procName}' (PID {pid}) exited.",
+                    actualCreation.Value);
+            }
+
+            // Terminate directly via the ALREADY-VERIFIED OS handle (zero PID-reuse TOCTOU!)
+            if (!Kernel32Native.TerminateProcess(procHandle, 1))
+            {
+                var termErr = Marshal.GetLastWin32Error();
+                if (Kernel32Native.WaitForSingleObject(procHandle, 0) == Kernel32Native.WaitObject0)
+                {
+                    return new TerminatedProcessOutcome(pid, procName, true,
+                        $"Verified user process '{procName}' (PID {pid}) exited.",
+                        actualCreation.Value);
+                }
+                return new TerminatedProcessOutcome(pid, procName, false,
+                    $"TerminateProcess failed for '{procName}' (PID {pid}) with Win32 error {termErr}.",
+                    actualCreation.Value);
+            }
+
+            var exited = Kernel32Native.WaitForSingleObject(procHandle, 3000) == Kernel32Native.WaitObject0;
+            return new TerminatedProcessOutcome(pid, procName, exited,
+                exited
+                    ? $"Terminated verified user process '{procName}' (PID {pid})."
+                    : $"Termination requested for '{procName}' (PID {pid}), but process did not exit within timeout.",
+                actualCreation.Value);
+        }
+        finally
+        {
+            Kernel32Native.CloseHandle(procHandle);
+        }
+    }
+
+    private static string? TryQueryProcessImagePath(nint processHandle)
+    {
+        var buf = new char[1024];
+        var len = (uint)buf.Length;
+        return Kernel32Native.QueryFullProcessImageNameW(processHandle, 0, buf, ref len) && len > 0
+            ? new string(buf, 0, (int)len)
+            : null;
     }
 
     public static TerminatedProcessOutcome TryTerminateUserProcess(
@@ -246,71 +622,39 @@ public static class ProcessSafetyGuard
         IReadOnlySet<int>? protectedAncestors = null,
         IReadOnlyDictionary<int, IReadOnlyList<string>>? activeServices = null)
     {
-        protectedAncestors ??= GetCurrentProcessAndAncestors();
-        activeServices ??= QueryActiveServiceProcessMap();
-        activeServices.TryGetValue(processId, out var services);
-
-        if (processId <= 4)
+        var svcMap = activeServices is not null
+            ? new ServiceProcessMapResult(true, activeServices)
+            : QueryActiveServiceProcessMapChecked();
+        var creationTime = TryGetProcessCreationTimeFileTime(processId);
+        if (!creationTime.HasValue)
         {
-            return new TerminatedProcessOutcome(processId, "System", false,
-                "Refused: PID <= 4 is a protected Windows kernel/system process.");
+            if (processId <= 4)
+            {
+                return new TerminatedProcessOutcome(processId, "System", false,
+                    "Refused: PID <= 4 is a protected Windows kernel/system process.");
+            }
+            return new TerminatedProcessOutcome(processId, $"PID {processId}", false,
+                $"Refused: unable to verify process instance for PID {processId}.");
         }
 
-        Process? proc = null;
+        string procName = $"PID {processId}";
         try
         {
-            proc = Process.GetProcessById(processId);
-            var procName = proc.ProcessName;
-
-            if (IsSystemOrCriticalProcess(processId, procName, services, protectedAncestors))
-            {
-                return new TerminatedProcessOutcome(processId, procName, false,
-                    $"Refused: '{procName}' (PID {processId}) is a protected system, service, or ancestor process and cannot be terminated.");
-            }
-
-            // First try graceful window close for interactive GUI processes.
-            try
-            {
-                if (proc.MainWindowHandle != nint.Zero && proc.CloseMainWindow())
-                {
-                    if (proc.WaitForExit(1500))
-                    {
-                        return new TerminatedProcessOutcome(processId, procName, true,
-                            $"Closed '{procName}' (PID {processId}) gracefully via CloseMainWindow.");
-                    }
-                }
-            }
-            catch
-            {
-                // Fall through to Kill.
-            }
-
-            if (!proc.HasExited)
-            {
-                proc.Kill(entireProcessTree: false);
-                proc.WaitForExit(3000);
-            }
-
-            return new TerminatedProcessOutcome(processId, procName, proc.HasExited,
-                proc.HasExited
-                    ? $"Terminated user process '{procName}' (PID {processId})."
-                    : $"Termination requested for '{procName}' (PID {processId}), but process did not exit within timeout.");
+            using var p = Process.GetProcessById(processId);
+            procName = p.ProcessName;
         }
-        catch (ArgumentException)
+        catch
         {
-            return new TerminatedProcessOutcome(processId, $"PID {processId}", true,
-                $"Process PID {processId} has already exited.");
         }
-        catch (Exception ex)
+
+        var syntheticOcc = new Dictionary<int, OccupyingProcessInfo>
         {
-            var name = $"PID {processId}";
-            try { if (proc is not null) name = proc.ProcessName; } catch { /* ignore */ }
-            return new TerminatedProcessOutcome(processId, name, false,
-                $"Failed to terminate '{name}' (PID {processId}): {ex.Message}");
-        }
-        finally
-        {
-            proc?.Dispose();
-        }
+            [processId] = new OccupyingProcessInfo(processId, procName, null, null, "DirectCall", CreationTimeFileTime: creationTime)
+        };
+        return TryTerminateVerifiedProcess(
+            new TerminateProcessTarget(processId, creationTime.Value, procName),
+            syntheticOcc,
+            protectedAncestors,
+            svcMap);
     }
 }

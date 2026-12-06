@@ -22,7 +22,8 @@ public sealed record WorkerExecutionOutcome(
     IReadOnlyList<OccupyingProcessInfo>? OccupyingProcesses,
     PrivilegeHardeningReport? WorkerPrivileges,
     IReadOnlyList<IpcProgressPayload> ProgressHistory,
-    IReadOnlyList<IpcLogPayload> Logs)
+    IReadOnlyList<IpcLogPayload> Logs,
+    WorkerTerminalState TerminalState = WorkerTerminalState.Unknown)
 {
     public T? DeserializeResult<T>() =>
         Result is { } elem ? elem.Deserialize<T>(IpcFrameCodec.JsonOptions) : default;
@@ -30,11 +31,13 @@ public sealed record WorkerExecutionOutcome(
 
 /// <summary>
 /// Host-side Named Pipe IPC server and short-lived worker launcher (supports both non-elevated
-/// and UAC-elevated `Verb = "runas"` workers with zero local TCP ports).
+/// and UAC-elevated `Verb = "runas"` workers with zero local TCP ports, peer PID/SID verification,
+/// async bounded control-frame delivery, and overall cancel/pause terminal-state deadlines, SR-18 &amp; SR-26).
 /// </summary>
 public sealed class WorkerIpcClient
 {
     private const int Win32ErrorCancelled = 1223;
+    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
 
     public async Task<WorkerExecutionOutcome> ExecuteAsync(
         IpcCommand command,
@@ -56,10 +59,15 @@ public sealed class WorkerIpcClient
         try
         {
             using var server = PipeSecurityHelper.CreateRestrictedServerStream(pipeName);
+            var needUac = launchOptions.Elevated && !PrivilegeManager.IsAdministrator();
             workerProcess = LaunchWorkerProcess(launchOptions, pipeName, tokenFilePath);
 
             var connectTimeout = launchOptions.ConnectTimeout ?? TimeSpan.FromSeconds(launchOptions.Elevated ? 60 : 15);
             await WaitForWorkerConnectionAsync(server, workerProcess, connectTimeout, cancellationToken).ConfigureAwait(false);
+
+            // SR-26: Verify local peer PID immediately on connect (exact match on non-UAC direct spawn),
+            // then verify peer SID via ImpersonateNamedPipeClient right after reading the auth frame (before auth_ok)!
+            _ = PipeSecurityHelper.VerifyConnectedPipeClientPid(server, expectedChildPid: needUac ? null : workerProcess.Id);
 
             var request = new IpcRequestFrame(
                 RequestId: Guid.NewGuid().ToString("N"),
@@ -73,7 +81,8 @@ public sealed class WorkerIpcClient
                 onProgress,
                 onLog,
                 cancellationToken,
-                pauseToken).ConfigureAwait(false);
+                pauseToken,
+                afterAuthReadHook: () => PipeSecurityHelper.VerifyConnectedPipePeerSid(server)).ConfigureAwait(false);
         }
         finally
         {
@@ -101,7 +110,7 @@ public sealed class WorkerIpcClient
 
     /// <summary>
     /// Executes the authenticated NDJSON protocol over an already-connected server stream.
-    /// Exposed for deterministic unit testing of auth rejection, framing, and cancellation.
+    /// Exposed for deterministic unit testing of auth rejection, framing, and cancellation deadlines (SR-18).
     /// </summary>
     public static async Task<WorkerExecutionOutcome> RunServerSessionAsync(
         Stream serverStream,
@@ -110,12 +119,16 @@ public sealed class WorkerIpcClient
         Action<IpcProgressPayload>? onProgress = null,
         Action<IpcLogPayload>? onLog = null,
         CancellationToken cancellationToken = default,
-        CancellationToken pauseToken = default)
+        CancellationToken pauseToken = default,
+        TimeSpan? cancelGraceTimeout = null,
+        TimeSpan? pauseGraceTimeout = null,
+        Action? afterAuthReadHook = null)
     {
         using var writeLock = new SemaphoreSlim(1, 1);
 
-        // 1. First frame MUST be a valid auth frame matching expectedAuthToken (constant-time comparison).
         var authFrame = await IpcFrameCodec.ReadFrameAsync<IpcAuthFrame>(serverStream, cancellationToken: cancellationToken).ConfigureAwait(false);
+        // Verify peer SID via ImpersonateNamedPipeClient now that the first pipe read completed (before auth_ok!)
+        afterAuthReadHook?.Invoke();
         if (authFrame is null
             || !string.Equals(authFrame.Type, "auth", StringComparison.OrdinalIgnoreCase)
             || !IpcFrameCodec.VerifyAuthToken(expectedAuthToken, authFrame.AuthToken))
@@ -129,85 +142,110 @@ public sealed class WorkerIpcClient
             writeLock,
             cancellationToken).ConfigureAwait(false);
 
-        // 2. Dispatch the single business request.
         await IpcFrameCodec.WriteFrameAsync(serverStream, request, writeLock, cancellationToken).ConfigureAwait(false);
 
-        // 3. Forward caller cancellation / pause as graceful IPC frames.
-        using var pauseReg = pauseToken.Register(() =>
+        // SR-18: Single overall read deadline CTS activated when Cancel/Pause triggers (NEVER reset by intermediate events!)
+        // AND non-blocking async control-frame send with bounded write deadline (ZERO synchronous GetResult()!).
+        var effectiveCancelGrace = cancelGraceTimeout ?? TimeSpan.FromSeconds(15);
+        var effectivePauseGrace = pauseGraceTimeout ?? TimeSpan.FromSeconds(60);
+        using var readDeadlineCts = new CancellationTokenSource();
+        var deadlineLock = new object();
+        var cancelTriggered = false;
+        var pauseTriggered = false;
+
+        void ActivateOverallDeadline(TimeSpan grace, bool isCancel)
+        {
+            lock (deadlineLock)
+            {
+                if (isCancel)
+                {
+                    if (cancelTriggered) return;
+                    cancelTriggered = true;
+                    try { readDeadlineCts.CancelAfter(grace); } catch (ObjectDisposedException) { }
+                }
+                else
+                {
+                    if (pauseTriggered || cancelTriggered) return;
+                    pauseTriggered = true;
+                    try { readDeadlineCts.CancelAfter(grace); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
+        Task SendControlFrameAsync(IpcCommand ctrlCmd) => Task.Run(async () =>
         {
             try
             {
-                var pauseFrame = new IpcRequestFrame(request.RequestId, IpcCommand.Pause);
-                IpcFrameCodec.WriteFrameAsync(serverStream, pauseFrame, writeLock, CancellationToken.None)
-                    .GetAwaiter().GetResult();
+                using var writeTimeout = new CancellationTokenSource(ControlWriteTimeout);
+                var ctrlFrame = new IpcRequestFrame(request.RequestId, ctrlCmd);
+                await IpcFrameCodec.WriteFrameAsync(serverStream, ctrlFrame, writeLock, writeTimeout.Token).ConfigureAwait(false);
             }
             catch
             {
-                // Pipe may already be closing.
+                // Pipe may already be closing or back-pressured past write deadline.
             }
+        }, CancellationToken.None);
+
+        using var pauseReg = pauseToken.Register(() =>
+        {
+            ActivateOverallDeadline(effectivePauseGrace, isCancel: false);
+            _ = SendControlFrameAsync(IpcCommand.Pause);
         });
 
         using var cancelReg = cancellationToken.Register(() =>
         {
-            try
-            {
-                var cancelFrame = new IpcRequestFrame(request.RequestId, IpcCommand.Cancel);
-                IpcFrameCodec.WriteFrameAsync(serverStream, cancelFrame, writeLock, CancellationToken.None)
-                    .GetAwaiter().GetResult();
-            }
-            catch
-            {
-                // Pipe may already be closing.
-            }
+            ActivateOverallDeadline(effectiveCancelGrace, isCancel: true);
+            _ = SendControlFrameAsync(IpcCommand.Cancel);
         });
 
         var progressList = new List<IpcProgressPayload>();
         var logs = new List<IpcLogPayload>();
 
-        // 4. Stream events until terminal `result` or `error` frame arrives.
         while (true)
         {
             IpcEventFrame? ev;
             try
             {
-                // Once cancel or pause frame is sent, give the worker bounded time to flush checkpoint or roll back cleanly.
-                using var readTimeout = cancellationToken.IsCancellationRequested
-                    ? new CancellationTokenSource(TimeSpan.FromSeconds(15))
-                    : pauseToken.IsCancellationRequested
-                        ? new CancellationTokenSource(TimeSpan.FromSeconds(60))
-                        : null;
+                // Read is bound to the single overall readDeadlineCts — an in-flight read immediately aborts
+                // when the overall cancel/pause grace budget expires, even if the worker floods progress frames or stalls!
                 ev = await IpcFrameCodec.ReadFrameAsync<IpcEventFrame>(
                     serverStream,
-                    cancellationToken: readTimeout?.Token ?? CancellationToken.None).ConfigureAwait(false);
+                    cancellationToken: readDeadlineCts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (readDeadlineCts.IsCancellationRequested)
             {
+                var isCancel = cancellationToken.IsCancellationRequested;
                 return new WorkerExecutionOutcome(
                     Success: false,
-                    ExitCode: 5,
-                    ErrorCode: "CANCELLED",
-                    ErrorMessage: "Operation cancelled.",
+                    ExitCode: isCancel ? 5 : 6,
+                    ErrorCode: isCancel ? "CANCEL_TERMINAL_UNKNOWN" : "PAUSE_TERMINAL_UNKNOWN",
+                    ErrorMessage: isCancel
+                        ? "Cancellation requested, but worker did not report a confirmed terminal state within the grace deadline. Transaction state is unknown; run Recovery to verify."
+                        : "Pause requested, but worker did not confirm a paused checkpoint within the grace deadline. Transaction state is unknown; run Recovery to verify.",
                     Result: null,
                     OccupyingProcesses: null,
                     WorkerPrivileges: null,
                     ProgressHistory: progressList,
-                    Logs: logs);
+                    Logs: logs,
+                    TerminalState: WorkerTerminalState.Unknown);
             }
 
             if (ev is null)
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
+                    // Disconnecting without a terminal frame does NOT prove safe rollback (SR-18)!
                     return new WorkerExecutionOutcome(
                         Success: false,
                         ExitCode: 5,
-                        ErrorCode: "CANCELLED",
-                        ErrorMessage: "Worker exited after cancellation.",
+                        ErrorCode: "CANCEL_TERMINAL_UNKNOWN",
+                        ErrorMessage: "Worker disconnected after cancellation without confirming a terminal rollback/commit state. Inspect Recovery before continuing.",
                         Result: null,
                         OccupyingProcesses: null,
                         WorkerPrivileges: null,
                         ProgressHistory: progressList,
-                        Logs: logs);
+                        Logs: logs,
+                        TerminalState: WorkerTerminalState.Unknown);
                 }
 
                 throw new EndOfStreamException("IPC worker disconnected unexpectedly before sending a terminal result.");
@@ -238,11 +276,19 @@ public sealed class WorkerIpcClient
                     OccupyingProcesses: null,
                     WorkerPrivileges: ev.PrivilegeHardening,
                     ProgressHistory: progressList,
-                    Logs: logs);
+                    Logs: logs,
+                    TerminalState: ev.TerminalState ?? WorkerTerminalState.Committed);
             }
 
             if (string.Equals(ev.Type, "error", StringComparison.OrdinalIgnoreCase))
             {
+                var inferredState = ev.TerminalState ?? ev.ErrorCode switch
+                {
+                    "SHRINK_PAUSED" => WorkerTerminalState.Paused,
+                    "CANCELLED" => WorkerTerminalState.RolledBack,
+                    "PRIVILEGE_HARDENING_FAILED" or "ELEVATION_REQUIRED" or "VOLUME_IN_USE" or "INVALID_INPUT" => WorkerTerminalState.Rejected,
+                    _ => WorkerTerminalState.RecoveryRequired
+                };
                 return new WorkerExecutionOutcome(
                     Success: false,
                     ExitCode: ev.ExitCode ?? 1,
@@ -252,7 +298,8 @@ public sealed class WorkerIpcClient
                     OccupyingProcesses: ev.OccupyingProcesses,
                     WorkerPrivileges: ev.PrivilegeHardening,
                     ProgressHistory: progressList,
-                    Logs: logs);
+                    Logs: logs,
+                    TerminalState: inferredState);
             }
         }
     }

@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.Text.Json;
 using ShrinkDevDrive.Core.Discovery;
 using ShrinkDevDrive.Core.InPlace;
 using ShrinkDevDrive.Core.Ipc;
@@ -52,7 +53,8 @@ public sealed class CliApplication
     {
         if (PrivilegeManager.IsAdministrator())
         {
-            _ = PrivilegeManager.HardenProcessPrivileges();
+            // SR-27: Hard-reject mutating commands if token privilege hardening fails or leaves non-whitelist privileges!
+            _ = PrivilegeManager.HardenProcessPrivilegesOrThrow();
         }
     }
 
@@ -60,6 +62,12 @@ public sealed class CliApplication
 
     public Task<int> InvokeAsync(string[] args, CancellationToken cancellationToken = default)
     {
+        // SR-16: Hidden isolated kernel handle-scan helper mode (reads JSON request from stdin, writes JSON result to stdout).
+        if (args.Length > 0 && string.Equals(args[0], IsolatedHandleScannerClient.InternalCliFlag, StringComparison.Ordinal))
+        {
+            return Task.FromResult(RunInternalHandleScanHelper(cancellationToken));
+        }
+
         var root = BuildRootCommand();
         var parseResult = root.Parse(args);
         if (parseResult.Errors.Count > 0)
@@ -226,25 +234,30 @@ public sealed class CliApplication
             Description = "Path to a .vhdx file or a mounted volume / drive letter (e.g. E:\\ or D:\\DD.vhdx)."
         };
 
-        var cmd = new Command("locks", "Inspect exact processes, open file/directory/CWD handles, Windows services, and system reasons occupying a VHDX or volume (strictly read-only).");
+        var probeLockOpt = new Option<bool>("--probe-lock")
+        {
+            Description = "Actively test FSCTL_LOCK_VOLUME (flushes volume buffers and momentarily acquires an exclusive lock; disabled by default so read-only locks stays strictly passive)."
+        };
+
+        var cmd = new Command("locks", "Inspect exact processes, open file/directory/CWD handles, Windows services, and system reasons occupying a VHDX or volume (strictly passive read-only by default).");
         cmd.Add(targetArg);
+        cmd.Add(probeLockOpt);
 
         cmd.SetAction((parseResult, ct) =>
         {
             _ = ct;
             var target = parseResult.GetValue(targetArg)!;
+            var probeLock = parseResult.GetValue(probeLockOpt);
             var json = parseResult.GetValue(jsonOption);
 
             return ExecuteGuarded(json, () =>
             {
-                // Strictly read-only handle inspection: when elevated, enable SeDebugPrivilege
-                // to inspect service/elevated process handles as well.
-                if (PrivilegeManager.IsAdministrator())
-                {
-                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
-                }
+                // SR-27: Temporarily enable SeDebugPrivilege ONLY within a finally-restored scope!
+                using var debugScope = PrivilegeManager.IsAdministrator()
+                    ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
+                    : null;
 
-                var report = _orchestrator.InspectLocks(target);
+                var report = _orchestrator.InspectLocks(target, stagingDirectory: null, probeActiveVolumeLock: probeLock);
                 _formatter.WriteLockInspection(report, json);
                 return ExitCodes.Success;
             });
@@ -282,12 +295,13 @@ public sealed class CliApplication
 
             return ExecuteGuarded(json, () =>
             {
-                if (PrivilegeManager.IsAdministrator())
+                VhdxLockInspectionReport preLock;
+                using (PrivilegeManager.IsAdministrator()
+                    ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
+                    : null)
                 {
-                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                    preLock = _orchestrator.InspectLocks(vhdxPath, stagingDirectory: null, probeActiveVolumeLock: !force);
                 }
-
-                var preLock = _orchestrator.InspectLocks(vhdxPath);
                 if (!preLock.IsAttached)
                 {
                     var already = new DetachWorkflowResult(
@@ -375,6 +389,7 @@ public sealed class CliApplication
         var noRetrimOpt = new Option<bool>("--no-retrim") { Description = "Skip ReTrim (TRIM/UNMAP) before CompactVirtualDisk." };
         var noZeroScanOpt = new Option<bool>("--no-zero-scan") { Description = "Pass COMPACT_VIRTUAL_DISK_FLAG_NO_ZERO_SCAN (faster trim-only compaction)." };
         var forceDismountOpt = new Option<bool>("--force-dismount") { Description = "Flush buffers, invalidate open volume handles (FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE), and detach if the volume is in use." };
+        var probeLockOpt = new Option<bool>("--probe-lock") { Description = "Actively test FSCTL_LOCK_VOLUME during planning (flushes buffers and momentarily locks the volume)." };
         var dryRunOpt = new Option<bool>("--dry-run") { Description = "Preview the compact plan without modifying the VHDX." };
         var yesOpt = new Option<bool>("--yes", "-y") { Description = "Skip interactive confirmation prompt." };
 
@@ -383,6 +398,7 @@ public sealed class CliApplication
         cmd.Add(noRetrimOpt);
         cmd.Add(noZeroScanOpt);
         cmd.Add(forceDismountOpt);
+        cmd.Add(probeLockOpt);
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
 
@@ -392,23 +408,26 @@ public sealed class CliApplication
             var reTrim = !parseResult.GetValue(noRetrimOpt);
             var zeroScan = !parseResult.GetValue(noZeroScanOpt);
             var forceDismount = parseResult.GetValue(forceDismountOpt);
+            var probeLock = parseResult.GetValue(probeLockOpt);
             var dryRun = parseResult.GetValue(dryRunOpt);
             var yes = parseResult.GetValue(yesOpt);
             var json = parseResult.GetValue(jsonOption);
 
             return ExecuteGuarded(json, () =>
             {
-                if (PrivilegeManager.IsAdministrator())
-                {
-                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
-                }
-
                 var options = new CompactWorkflowOptions(
                     vhdxPath,
                     ReTrimBeforeCompact: reTrim,
                     ZeroScan: zeroScan,
-                    ForceDismount: forceDismount);
-                var plan = _orchestrator.PlanCompact(options, ct);
+                    ForceDismount: forceDismount,
+                    ProbeActiveVolumeLock: probeLock);
+                CompactPlan plan;
+                using (PrivilegeManager.IsAdministrator()
+                    ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
+                    : null)
+                {
+                    plan = _orchestrator.PlanCompact(options, ct);
+                }
 
                 if (dryRun)
                 {
@@ -497,6 +516,10 @@ public sealed class CliApplication
         {
             Description = "If the mounted volume has open handles, flush buffers and force-dismount (FSCTL_DISMOUNT_VOLUME + IOCTL_VOLUME_OFFLINE) before detaching and shrinking."
         };
+        var probeLockOpt = new Option<bool>("--probe-lock")
+        {
+            Description = "Actively test FSCTL_LOCK_VOLUME during planning (flushes buffers and momentarily locks the volume; disabled by default for strictly passive dry-runs)."
+        };
         var noRestoreMountsOpt = new Option<bool>("--no-restore-mounts")
         {
             Description = "Do not automatically restore original drive letters and mount points after shrink."
@@ -524,6 +547,7 @@ public sealed class CliApplication
         cmd.Add(deleteBackupOpt);
         cmd.Add(allowOnlineSourceOpt);
         cmd.Add(forceDismountOpt);
+        cmd.Add(probeLockOpt);
         cmd.Add(noRestoreMountsOpt);
         cmd.Add(dryRunOpt);
         cmd.Add(yesOpt);
@@ -550,6 +574,7 @@ public sealed class CliApplication
             var deleteBackup = parseResult.GetValue(deleteBackupOpt);
             var allowOnline = parseResult.GetValue(allowOnlineSourceOpt);
             var forceDismount = parseResult.GetValue(forceDismountOpt);
+            var probeLock = parseResult.GetValue(probeLockOpt);
             var restoreMounts = !parseResult.GetValue(noRestoreMountsOpt);
             var dryRun = parseResult.GetValue(dryRunOpt);
             var yes = parseResult.GetValue(yesOpt);
@@ -627,11 +652,6 @@ public sealed class CliApplication
                     return ExitCodes.InvalidArgumentsOrPrecheckBlocked;
                 }
 
-                if (PrivilegeManager.IsAdministrator())
-                {
-                    _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
-                }
-
                 var options = new ShrinkWorkflowOptions(
                     VhdxPath: vhdxPath,
                     TargetVirtualSizeBytes: parsedSize.Bytes,
@@ -645,9 +665,16 @@ public sealed class CliApplication
                     ReclaimExcessMetadataPools: reclaimPools,
                     ReclaimFreeLowRegionVhdxBlocks: reclaimLowBlocks,
                     PreserveCheckpointOnCancel: pauseOnCancel,
-                    ForceDismount: forceDismount);
+                    ForceDismount: forceDismount,
+                    ProbeActiveVolumeLock: probeLock);
 
-                var plan = _orchestrator.PlanShrink(options, ct);
+                ShrinkPlan plan;
+                using (PrivilegeManager.IsAdministrator()
+                    ? PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _)
+                    : null)
+                {
+                    plan = _orchestrator.PlanShrink(options, ct);
+                }
 
                 if (dryRun)
                 {
@@ -815,10 +842,10 @@ public sealed class CliApplication
                 }
 
                 var journalsToRollback = doRollback
-                    ? scan.Journals.Where(j => j.NeedsRollback).ToList()
+                    ? scan.Journals.Where(j => j.NeedsRollback && !j.IsCorrupted && !j.NeedsManualReview).ToList()
                     : new List<DiscoveredJournal>();
                 var undoJournalsToRollback = doRollback
-                    ? scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback).ToList()
+                    ? scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback && !u.NeedsManualReview).ToList()
                     : new List<DiscoveredUndoJournal>();
                 var protectedUndoPaths = scan.ResumeCheckpointsOrEmpty
                     .Where(cp => !doRollback && (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
@@ -940,6 +967,38 @@ public sealed class CliApplication
         });
 
         return cmd;
+    }
+
+    private int RunInternalHandleScanHelper(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var jsonOpts = new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                PropertyNameCaseInsensitive = true
+            };
+            var rawIn = Console.In.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(rawIn))
+            {
+                return 2;
+            }
+            var request = JsonSerializer.Deserialize<IsolatedHandleScanRequest>(rawIn, jsonOpts);
+            if (request is null)
+            {
+                return 2;
+            }
+
+            var result = VolumeLockInspector.ExecuteIsolatedHandleScan(request, cancellationToken);
+            _stdout.Write(JsonSerializer.Serialize(result, jsonOpts));
+            _stdout.Flush();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            _stderr.WriteLine(ex.Message);
+            return 1;
+        }
     }
 
     private Task<int> ExecuteGuarded(bool json, Func<int> body)

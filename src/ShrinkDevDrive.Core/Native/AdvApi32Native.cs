@@ -12,7 +12,9 @@ public static class AdvApi32Native
     public const uint SePrivilegeEnabled = 0x00000002;
     public const uint SePrivilegeRemoved = 0x00000004;
 
+    public const int TokenInformationClassUser = 1;
     public const int TokenInformationClassPrivileges = 3;
+    public const uint SddlRevision1 = 1;
 
     // Minimal whitelist privileges required for virtual disk, volume, and high-fidelity migration operations
     public const string SeManageVolumePrivilege = "SeManageVolumePrivilege";
@@ -194,4 +196,27 @@ public static class AdvApi32Native
     [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool CloseServiceHandle(nint hSCObject);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ConvertSidToStringSidW(
+        nint pSid,
+        out nint ptrSid);
+
+    [DllImport(DllName, CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string stringSecurityDescriptor,
+        uint stringSDRevision,
+        out nint securityDescriptor,
+        out uint securityDescriptorSize);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ImpersonateNamedPipeClient(
+        Microsoft.Win32.SafeHandles.SafePipeHandle hNamedPipe);
+
+    [DllImport(DllName, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool RevertToSelf();
 }

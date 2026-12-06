@@ -3,11 +3,22 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ShrinkDevDrive.Core.InPlace;
+using ShrinkDevDrive.Core.Migration;
 using ShrinkDevDrive.Core.Native;
 using ShrinkDevDrive.Core.Volume;
 using ShrinkDevDrive.Core.Workflows;
 
 namespace ShrinkDevDrive.Core.Ipc;
+
+public enum WorkerTerminalState
+{
+    Unknown,
+    Committed,
+    Paused,
+    RolledBack,
+    RecoveryRequired,
+    Rejected
+}
 
 public enum IpcCommand
 {
@@ -46,22 +57,29 @@ public sealed record IpcInspectPayload(
 
 public sealed record IpcInspectLocksPayload(
     string VhdxOrVolumePath,
-    string? StagingDirectory = null);
+    string? StagingDirectory = null,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record IpcDetachPayload(
     string VhdxPath,
     bool ForceDismount = false,
     bool TerminateUserProcesses = false,
-    IReadOnlyList<int>? ProcessIdsToTerminate = null);
+    IReadOnlyList<TerminateProcessTarget>? ProcessTargetsToTerminate = null,
+    string? StagingDirectory = null);
 
 public sealed record IpcTerminateProcessPayload(
-    int ProcessId);
+    string TargetVhdxOrVolumePath,
+    int ProcessId,
+    long CreationTimeFileTime,
+    string? ExpectedProcessName = null,
+    string? StagingDirectory = null);
 
 public sealed record IpcCompactPayload(
     string VhdxPath,
     bool ReTrimBeforeCompact = true,
     bool ZeroScan = true,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record IpcShrinkPayload(
     string VhdxPath,
@@ -77,7 +95,8 @@ public sealed record IpcShrinkPayload(
     bool ReclaimExcessMetadataPools = true,
     bool ReclaimFreeLowRegionVhdxBlocks = true,
     bool PreserveCheckpointOnCancel = false,
-    bool ForceDismount = false);
+    bool ForceDismount = false,
+    bool ProbeActiveVolumeLock = false);
 
 public sealed record IpcResumePayload(
     string CheckpointOrVhdxPath,
@@ -104,7 +123,8 @@ public sealed record IpcRecoverApplyPayload(
     bool Recursive = false,
     bool Rollback = true,
     bool CleanupStaging = true,
-    bool DeleteJournal = false);
+    bool DeleteJournal = false,
+    RecoveryApprovalManifest? ApprovedManifest = null);
 
 public sealed record IpcProgressPayload(
     string Phase,
@@ -133,7 +153,8 @@ public sealed record IpcEventFrame(
     string? ErrorMessage = null,
     IReadOnlyList<OccupyingProcessInfo>? OccupyingProcesses = null,
     JsonElement? Result = null,
-    PrivilegeHardeningReport? PrivilegeHardening = null);
+    PrivilegeHardeningReport? PrivilegeHardening = null,
+    WorkerTerminalState? TerminalState = null);
 
 public sealed record WorkerEnvResult(
     string OsVersion,

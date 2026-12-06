@@ -1071,6 +1071,7 @@ describe('ShrinkDevDrive Web UI', () => {
                 handleCount: 5,
                 totalMatchedHandles: 5,
                 handleKinds: ['currentWorkingDirectory', 'openFile'],
+                creationTimeFileTime: 133500000000000000,
                 occupiedPaths: [
                   'E:\\repos\\a\\b\\c\\file1.log',
                   'E:\\repos\\a\\b\\c\\file2.log',
@@ -1222,5 +1223,271 @@ describe('ShrinkDevDrive Web UI', () => {
     await user.click(screen.getByRole('button', { name: /确认强制卸载 VHDX/ }));
     expect(await screen.findByText(/已完成刷盘并强制卸载 VHDX/)).toBeInTheDocument();
     expect(bridge.calls.some((c) => c.action === 'detach')).toBe(true);
+  });
+
+  it('SR-20: invalidates Dry-Run plan on preset click, resets forceDismount on disk switch, and discards stale async plan responses', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    const buildInspect = (vhdxPath: string): InspectEnvelope => ({
+      report: {
+        diskInfo: {
+          path: vhdxPath,
+          format: 'Vhdx',
+          allocationType: 'Dynamic',
+          virtualSizeBytes: 100 * GIB,
+          physicalSizeBytes: 60 * GIB,
+          hostFileSizeBytes: 60 * GIB,
+          blockSizeBytes: 32 * 1024 * 1024,
+          logicalSectorSizeBytes: 512,
+          physicalSectorSizeBytes: 4096,
+          identifier: '11111111-1111-1111-1111-111111111111',
+          virtualDiskId: '11111111-1111-1111-1111-111111111111',
+          is4kAligned: true,
+          isLoaded: true,
+        },
+        wasAlreadyAttached: true,
+        physicalDrivePath: '\\\\.\\PhysicalDrive4',
+        volumes: [
+          {
+            volumeGuidPath: '\\\\?\\Volume{1111}\\',
+            mountPaths: ['E:\\'],
+            diskNumber: 4,
+            fileSystem: 'ReFS',
+            label: 'Dev',
+            volumeSerialNumber: 1,
+            clusterSizeBytes: 4096,
+            totalBytes: 100 * GIB,
+            freeBytes: 80 * GIB,
+            usedBytes: 20 * GIB,
+            devDrive: { systemDevDriveEnabled: true, isDevDrive: false, isTrusted: false, rawQueryOutput: '' },
+          },
+        ],
+      },
+      estimatedMinimumSafeVirtualSizeBytes: 30 * GIB,
+      minimumSafeBasis: 'ReFS',
+    });
+
+    let resolveSlowPlanA: ((val: unknown) => void) | null = null;
+    bridge.on('inspect', async (payload) => {
+      const p = payload as { vhdxPath: string };
+      return buildInspect(p.vhdxPath);
+    });
+
+    bridge.on('inspectLocks', async (payload) => {
+      const p = payload as { vhdxOrVolumePath: string };
+      return {
+        inputPath: p.vhdxOrVolumePath,
+        vhdxPath: p.vhdxOrVolumePath,
+        isAttached: true,
+        physicalDrivePath: '\\\\.\\PhysicalDrive4',
+        isAdministrator: false,
+        hasElevatedHandleScanPrivilege: false,
+        volumes: [],
+        occupyingProcesses: [],
+        reasons: [],
+        uninspectableProcessCount: 0,
+        uninspectableProcesses: [],
+        requiresElevationForFullHandleScan: false,
+        anyVolumeInUse: false,
+        canForceDismount: true,
+        forceDismountSafetyBlockers: [],
+      };
+    });
+
+    bridge.on('planShrink', async (payload) => {
+      const p = payload as { vhdxPath: string; targetSizeInput: string; forceDismount?: boolean };
+      if (p.vhdxPath.includes('DevDrive.vhdx') && p.targetSizeInput === '75GiB') {
+        return await new Promise((resolve) => {
+          resolveSlowPlanA = resolve;
+        });
+      }
+      return {
+        requestedSize: { bytes: 50 * GIB, originalInput: p.targetSizeInput, unit: 'GiB', isDecimalUnit: false },
+        confirmationSnapshot: {
+          snapshotId: `snap-${p.vhdxPath}-${p.targetSizeInput}`,
+          action: 'shrink',
+          targetPath: p.vhdxPath,
+          targetFileIdentity: `PATH:${p.vhdxPath}`,
+          parametersFingerprint: 'fp',
+          forceDismount: Boolean(p.forceDismount),
+          createdUtc: new Date().toISOString(),
+        },
+        plan: {
+          vhdxPath: p.vhdxPath,
+          inspection: buildInspect(p.vhdxPath).report,
+          recommendedStrategy: 'reFsInPlace',
+          selectedStrategy: 'reFsInPlace',
+          currentVirtualSizeBytes: 100 * GIB,
+          currentHostFileSizeBytes: 60 * GIB,
+          targetVirtualSizeBytes: 50 * GIB,
+          sourceUsedBytes: 20 * GIB,
+          estimatedMinimumSafeVirtualSizeBytes: 30 * GIB,
+          isDevDrive: false,
+          devDriveFloorApplies: false,
+          requiresElevation: true,
+          keepBackup: true,
+          allowOnlineSource: false,
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          occupyingProcesses: [],
+          blockers: [],
+          warnings: [],
+          steps: ['Shrink'],
+          forceDismountEnabled: Boolean(p.forceDismount),
+          canProceed: true,
+        },
+      };
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /检查与收缩规划/ }));
+    expect(await screen.findByRole('button', { name: /Dry-Run 预检规划/ })).toBeInTheDocument();
+
+    // 1. Run Dry-Run -> click preset button "75%" -> plan & execute button MUST immediately invalidate!
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    expect(await screen.findByRole('button', { name: /确认并开始收缩/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '75%' }));
+    expect(screen.queryByRole('button', { name: /确认并开始收缩/ })).not.toBeInTheDocument();
+
+    // 2. Enable forceDismount on Disk A, start a slow plan on Disk A (75GiB), then drop Disk B ->
+    //    forceDismount MUST reset to false AND the late Disk A plan response MUST be discarded!
+    await user.click(screen.getByRole('button', { name: /高级选项/ }));
+    const forceBox = screen.getByLabelText(/强制切断句柄并卸载卷以继续/) as HTMLInputElement;
+    await user.click(forceBox);
+    expect(forceBox.checked).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: /Dry-Run 预检规划/ }));
+    await waitFor(() => expect(resolveSlowPlanA).not.toBeNull());
+
+    // Simulate dropping Disk B while Disk A's planShrink is still in flight
+    act(() => {
+      bridge.emit('fileDropped', { path: 'D:\\Other\\DiskB.vhdx' });
+    });
+    await waitFor(() => expect(screen.getByText('D:\\Other\\DiskB.vhdx')).toBeInTheDocument());
+
+    // Now resolve the stale Disk A plan -> MUST be ignored (execute button must NOT reappear!)
+    act(() => {
+      resolveSlowPlanA!({
+        requestedSize: { bytes: 75 * GIB, originalInput: '75GiB', unit: 'GiB', isDecimalUnit: false },
+        plan: {
+          vhdxPath: 'D:\\Dev\\DevDrive.vhdx',
+          inspection: buildInspect('D:\\Dev\\DevDrive.vhdx').report,
+          recommendedStrategy: 'reFsInPlace',
+          selectedStrategy: 'reFsInPlace',
+          currentVirtualSizeBytes: 100 * GIB,
+          currentHostFileSizeBytes: 60 * GIB,
+          targetVirtualSizeBytes: 75 * GIB,
+          isDevDrive: false,
+          devDriveFloorApplies: false,
+          requiresElevation: false,
+          keepBackup: true,
+          allowOnlineSource: false,
+          stagingDirectory: 'D:\\Dev',
+          backupDirectory: 'D:\\Dev',
+          occupyingProcesses: [],
+          blockers: [],
+          warnings: [],
+          steps: ['Stale A'],
+          canProceed: true,
+        },
+      });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole('button', { name: /确认并开始收缩/ })).not.toBeInTheDocument();
+    expect((screen.getByLabelText(/强制切断句柄并卸载卷以继续/) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('SR-21 & SR-24: RecoveryView invalidates preview on recursive toggle, requires single-checkpoint rollback confirmation, sends approvedManifest, and blocks nav while applying', async () => {
+    const user = userEvent.setup();
+    const bridge = createBaseBridge();
+
+    let resolveApply: ((v: unknown) => void) | null = null;
+    bridge.on('recoverScan', async () => ({
+      scannedPath: 'D:\\Dev',
+      journals: [],
+      orphanStagingFiles: [
+        { path: 'D:\\Dev\\a.shrink-staging-1.vhdx', sizeBytes: 1024, lastWriteUtc: new Date().toISOString(), isAttached: false, referencedByActiveJournal: false },
+      ],
+      backupFiles: [],
+      undoJournals: [],
+      resumeCheckpoints: [
+        {
+          checkpointPath: 'D:\\Dev\\a.vhdx.shrink-resume.json',
+          vhdxPath: 'D:\\Dev\\a.vhdx',
+          phase: 'stage1RelocatingContainers',
+          targetVirtualDiskSizeBytes: 50 * GIB,
+          originalVirtualDiskSizeBytes: 100 * GIB,
+          originalHostFileSizeBytes: 60 * GIB,
+          completedSteps: 1,
+          totalSteps: 4,
+          completedContainers: 1,
+          totalContainers: 4,
+          stage2CompletedBlocks: 0,
+          stage2TotalBlocks: 0,
+          undoJournalPath: 'D:\\Dev\\a.vhdx.shrink-undo',
+          targetExists: true,
+          targetIsAttached: false,
+          fingerprintMatches: true,
+          undoJournalIntact: true,
+          canResume: true,
+          canRollback: true,
+          wasAlreadyAttached: false,
+          originalMountPaths: [],
+          createdUtc: new Date().toISOString(),
+          updatedUtc: new Date().toISOString(),
+          diagnosticMessage: 'Paused cleanly',
+          recommendedAction: 'Resume or rollback',
+        },
+      ],
+    }));
+
+    bridge.on('recoverApply', async () => {
+      return await new Promise((resolve) => {
+        resolveApply = resolve;
+      });
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /崩溃恢复与清理/ }));
+
+    const input = screen.getByLabelText('恢复扫描路径');
+    await user.type(input, 'D:\\Dev');
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+    expect(await screen.findByText(/a\.shrink-staging-1\.vhdx/)).toBeInTheDocument();
+
+    // 1. Toggling recursive MUST invalidate previous scan preview immediately!
+    await user.click(screen.getByLabelText(/递归扫描子目录/));
+    expect(screen.queryByText(/a\.shrink-staging-1\.vhdx/)).not.toBeInTheDocument();
+
+    // 2. Re-scan and test single-checkpoint rollback requires explicit second-step confirmation!
+    await user.click(screen.getByRole('button', { name: /扫描残留/ }));
+    expect(await screen.findByText(/a\.vhdx/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /放弃并回滚原盘/ }));
+    expect(await screen.findByText(/二次确认：放弃断点并原子回滚原盘/)).toBeInTheDocument();
+    expect(bridge.calls.filter((c) => c.action === 'recoverApply')).toHaveLength(0);
+
+    // Confirm single-checkpoint rollback -> sends explicit approvedManifest AND blocks nav tabs while in flight!
+    await user.click(screen.getByRole('button', { name: /确认回滚此原盘/ }));
+    await waitFor(() => expect(resolveApply).not.toBeNull());
+
+    // Global busy guard (SR-24): sidebar dashboard tab MUST be disabled while RecoveryView apply is running!
+    expect(screen.getByRole('button', { name: /工作台与发现/ })).toBeDisabled();
+
+    const applyCall = bridge.calls.find((c) => c.action === 'recoverApply');
+    const manifest = (applyCall?.payload as { approvedManifest?: { approvedUndoJournalPaths?: string[] } })?.approvedManifest;
+    expect(manifest?.approvedUndoJournalPaths).toEqual(['D:\\Dev\\a.vhdx.shrink-undo']);
+
+    act(() => {
+      resolveApply!({
+        rolledBackJournals: [],
+        cleanedStagingFiles: [],
+        notes: ['OK'],
+        rolledBackUndoJournals: ['D:\\Dev\\a.vhdx.shrink-undo'],
+      });
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: /工作台与发现/ })).not.toBeDisabled());
   });
 });

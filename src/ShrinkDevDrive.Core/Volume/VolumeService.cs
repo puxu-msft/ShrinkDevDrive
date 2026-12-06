@@ -186,7 +186,8 @@ public sealed partial class VolumeService : IVolumeService
 
     public DevDriveStatus QueryDevDriveStatus(string? volumePath = null)
     {
-        var globalOutput = RunProcess("fsutil.exe", "devdrv query", throwOnError: false);
+        var fsutil = GetTrustedFsutilPath();
+        var globalOutput = RunProcess(fsutil, ["devdrv", "query"], throwOnError: false);
         var systemEnabled = globalOutput.StdOut.Contains("Developer volumes are enabled", StringComparison.OrdinalIgnoreCase);
 
         if (string.IsNullOrWhiteSpace(volumePath))
@@ -198,8 +199,8 @@ public sealed partial class VolumeService : IVolumeService
                 RawQueryOutput: globalOutput.StdOut.Trim());
         }
 
-        var targetArg = volumePath.TrimEnd('\\');
-        var volOutput = RunProcess("fsutil.exe", $"devdrv query \"{targetArg}\"", throwOnError: false);
+        var targetArg = ValidateVolumeTargetPath(volumePath, nameof(volumePath)).TrimEnd('\\');
+        var volOutput = RunProcess(fsutil, ["devdrv", "query", targetArg], throwOnError: false);
         var combined = (volOutput.StdOut + "\n" + volOutput.StdErr).Trim();
 
         var isDevDrive = volOutput.ExitCode == 0
@@ -318,39 +319,87 @@ public sealed partial class VolumeService : IVolumeService
         || (registeredPath.EndsWith(Path.GetFileName(normalizedFullPath), StringComparison.OrdinalIgnoreCase)
             && normalizedFullPath.EndsWith(registeredPath.TrimStart('\\', '?'), StringComparison.OrdinalIgnoreCase));
 
+    private const string StaticInitializeAndFormatScript = """
+        $ErrorActionPreference = 'Stop'
+        $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
+        $diskNum = [uint32]$p.diskNumber
+        $disk = Get-Disk -Number $diskNum
+        if ($disk.IsOffline) { Set-Disk -Number $diskNum -IsOffline $false }
+        if ($disk.IsReadOnly) { Set-Disk -Number $diskNum -IsReadOnly $false }
+        if ($disk.PartitionStyle -eq 'RAW') {
+            Initialize-Disk -Number $diskNum -PartitionStyle GPT | Out-Null
+        }
+        $partParams = @{ DiskNumber = $diskNum; UseMaximumSize = $true }
+        if ($p.assignDriveLetter) { $partParams['AssignDriveLetter'] = $true }
+        $part = New-Partition @partParams
+        $fmtParams = @{ Partition = $part; FileSystem = [string]$p.fileSystem; Confirm = $false; Force = $true }
+        if ($p.devDrive) { $fmtParams['DevDrive'] = $true }
+        if ($null -ne $p.label -and [string]$p.label -ne '') { $fmtParams['NewFileSystemLabel'] = [string]$p.label }
+        if ($null -ne $p.allocationUnitSize -and [uint32]$p.allocationUnitSize -gt 0) { $fmtParams['AllocationUnitSize'] = [uint32]$p.allocationUnitSize }
+        $vol = Format-Volume @fmtParams
+        [PSCustomObject]@{
+            UniqueId = $vol.UniqueId
+            Path = $vol.Path
+            DriveLetter = if ($vol.DriveLetter) { "$($vol.DriveLetter):\" } else { $null }
+            FileSystem = $vol.FileSystem
+        } | ConvertTo-Json -Compress
+        """;
+
+    private const string StaticReTrimScript = """
+        $ErrorActionPreference = 'Stop'
+        $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
+        $out = @()
+        if ($null -ne $p.driveLetter -and [string]$p.driveLetter -ne '') {
+            $letter = [string]$p.driveLetter
+            try {
+                $out += (Optimize-Volume -DriveLetter $letter -SlabConsolidate -ReTrim -Verbose 4>&1 | Out-String)
+            } catch {
+                $out += "SlabConsolidate skipped ($($_.Exception.Message)); running ReTrim."
+                $out += (Optimize-Volume -DriveLetter $letter -ReTrim -Verbose 4>&1 | Out-String)
+            }
+        } else {
+            $target = [string]$p.volumeTarget
+            $vol = Get-Volume | Where-Object { $_.Path -eq $target -or $_.UniqueId -eq $target } | Select-Object -First 1
+            if (-not $vol) { throw "Volume not found for ReTrim: $target" }
+            try {
+                $out += (Optimize-Volume -InputObject $vol -SlabConsolidate -ReTrim -Verbose 4>&1 | Out-String)
+            } catch {
+                $out += "SlabConsolidate skipped ($($_.Exception.Message)); running ReTrim."
+                $out += (Optimize-Volume -InputObject $vol -ReTrim -Verbose 4>&1 | Out-String)
+            }
+        }
+        ($out -join "`n").Trim()
+        """;
+
+    private const string StaticGetPartitionSupportedSizeScript = """
+        $ErrorActionPreference = 'Stop'
+        $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
+        $r = Get-PartitionSupportedSize -DiskNumber ([uint32]$p.diskNumber) -PartitionNumber ([uint32]$p.partitionNumber)
+        [PSCustomObject]@{ SizeMin = [uint64]$r.SizeMin; SizeMax = [uint64]$r.SizeMax } | ConvertTo-Json -Compress
+        """;
+
+    private const string StaticResizePartitionScript = """
+        $ErrorActionPreference = 'Stop'
+        $p = $env:SHRINKDEVDRIVE_PS_PARAMS | ConvertFrom-Json
+        Resize-Partition -DiskNumber ([uint32]$p.diskNumber) -PartitionNumber ([uint32]$p.partitionNumber) -Size ([uint64]$p.newSizeBytes)
+        """;
+
     public VolumeInfo InitializePartitionAndFormat(FormatDiskRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
 
         var fsArg = request.FileSystemKind == TargetFileSystemKind.Ntfs ? "NTFS" : "ReFS";
-        var devDriveSwitch = request.FileSystemKind == TargetFileSystemKind.DevDriveReFs ? "-DevDrive" : string.Empty;
-        var labelArg = string.IsNullOrWhiteSpace(request.Label)
-            ? string.Empty
-            : $"-NewFileSystemLabel '{EscapePowerShellSingleQuoted(request.Label)}'";
-        var allocArg = request.AllocationUnitSizeBytes is > 0
-            ? $"-AllocationUnitSize {request.AllocationUnitSizeBytes.Value}"
-            : string.Empty;
-        var assignLetterSwitch = request.AssignDriveLetter ? "-AssignDriveLetter" : string.Empty;
+        var paramPayload = JsonSerializer.Serialize(new
+        {
+            diskNumber = request.DiskNumber,
+            fileSystem = fsArg,
+            devDrive = request.FileSystemKind == TargetFileSystemKind.DevDriveReFs,
+            label = request.Label,
+            allocationUnitSize = request.AllocationUnitSizeBytes ?? 0u,
+            assignDriveLetter = request.AssignDriveLetter
+        });
 
-        var script = $$"""
-            $ErrorActionPreference = 'Stop'
-            $disk = Get-Disk -Number {{request.DiskNumber}}
-            if ($disk.IsOffline) { Set-Disk -Number {{request.DiskNumber}} -IsOffline $false }
-            if ($disk.IsReadOnly) { Set-Disk -Number {{request.DiskNumber}} -IsReadOnly $false }
-            if ($disk.PartitionStyle -eq 'RAW') {
-                Initialize-Disk -Number {{request.DiskNumber}} -PartitionStyle GPT | Out-Null
-            }
-            $part = New-Partition -DiskNumber {{request.DiskNumber}} -UseMaximumSize {{assignLetterSwitch}}
-            $vol = Format-Volume -Partition $part -FileSystem {{fsArg}} {{devDriveSwitch}} {{labelArg}} {{allocArg}} -Confirm:$false -Force
-            [PSCustomObject]@{
-                UniqueId = $vol.UniqueId
-                Path = $vol.Path
-                DriveLetter = if ($vol.DriveLetter) { "$($vol.DriveLetter):\" } else { $null }
-                FileSystem = $vol.FileSystem
-            } | ConvertTo-Json -Compress
-            """;
-
-        var result = RunPowerShell(script, cancellationToken);
+        var result = RunStaticPowerShell(StaticInitializeAndFormatScript, paramPayload, cancellationToken);
         using var doc = JsonDocument.Parse(result.StdOut.Trim());
         var volPath = doc.RootElement.GetProperty("Path").GetString()
             ?? throw new InvalidOperationException("Format-Volume did not return a volume GUID path.");
@@ -358,6 +407,7 @@ public sealed partial class VolumeService : IVolumeService
         // Wait briefly for MountMgr / volume handle to become ready.
         for (var attempt = 0; attempt < 10; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var info = GetVolumeInfo(volPath, queryDevDrive: true);
             if (info is not null && !string.IsNullOrEmpty(info.FileSystem))
             {
@@ -372,52 +422,33 @@ public sealed partial class VolumeService : IVolumeService
 
     public string ReTrimVolume(string volumeGuidOrDrivePath, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(volumeGuidOrDrivePath);
-        var escaped = EscapePowerShellSingleQuoted(volumeGuidOrDrivePath);
-        string script;
-
-        // Run SlabConsolidate + ReTrim on thin-provisioned volumes (e.g. NTFS on VHDX) to consolidate and free
-        // 32 MiB slabs; fall back cleanly to ReTrim-only when SlabConsolidate is unsupported (e.g. ReFS).
-        if (volumeGuidOrDrivePath.Length >= 2 && char.IsLetter(volumeGuidOrDrivePath[0]) && volumeGuidOrDrivePath[1] == ':')
+        var validated = ValidateVolumeTargetPath(volumeGuidOrDrivePath, nameof(volumeGuidOrDrivePath));
+        string? driveLetter = null;
+        if (validated.Length is 2 or 3 && char.IsLetter(validated[0]) && validated[1] == ':' && (validated.Length == 2 || validated[2] == '\\'))
         {
-            var letter = volumeGuidOrDrivePath[0];
-            script = $$"""
-                $ErrorActionPreference = 'Stop'
-                $out = @()
-                try {
-                    $out += (Optimize-Volume -DriveLetter '{{letter}}' -SlabConsolidate -ReTrim -Verbose 4>&1 | Out-String)
-                } catch {
-                    $out += "SlabConsolidate skipped ($($_.Exception.Message)); running ReTrim."
-                    $out += (Optimize-Volume -DriveLetter '{{letter}}' -ReTrim -Verbose 4>&1 | Out-String)
-                }
-                ($out -join "`n").Trim()
-                """;
-        }
-        else
-        {
-            script = $$"""
-                $ErrorActionPreference = 'Stop'
-                $vol = Get-Volume | Where-Object { $_.Path -eq '{{escaped}}' -or $_.UniqueId -eq '{{escaped}}' } | Select-Object -First 1
-                if (-not $vol) { throw "Volume not found for ReTrim: {{escaped}}" }
-                $out = @()
-                try {
-                    $out += (Optimize-Volume -InputObject $vol -SlabConsolidate -ReTrim -Verbose 4>&1 | Out-String)
-                } catch {
-                    $out += "SlabConsolidate skipped ($($_.Exception.Message)); running ReTrim."
-                    $out += (Optimize-Volume -InputObject $vol -ReTrim -Verbose 4>&1 | Out-String)
-                }
-                ($out -join "`n").Trim()
-                """;
+            driveLetter = validated[0].ToString();
         }
 
-        var result = RunPowerShell(script, cancellationToken);
+        var paramPayload = JsonSerializer.Serialize(new
+        {
+            driveLetter,
+            volumeTarget = validated
+        });
+
+        var result = RunStaticPowerShell(StaticReTrimScript, paramPayload, cancellationToken);
         return result.StdOut.Trim();
     }
 
     public void FlushAndDismountVolume(string volumeGuidPath) =>
-        FlushAndDismountVolume(volumeGuidPath, forceDismount: false);
+        _ = FlushAndDismountVolumeTracked(volumeGuidPath, forceDismount: false, safetyContext: null);
 
-    public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount)
+    public void FlushAndDismountVolume(string volumeGuidPath, bool forceDismount) =>
+        _ = FlushAndDismountVolumeTracked(volumeGuidPath, forceDismount, safetyContext: null);
+
+    public VolumeDismountState FlushAndDismountVolumeTracked(
+        string volumeGuidPath,
+        bool forceDismount = false,
+        ForceDismountSafetyContext? safetyContext = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(volumeGuidPath);
         var devicePath = volumeGuidPath.TrimEnd('\\');
@@ -426,22 +457,46 @@ public sealed partial class VolumeService : IVolumeService
             devicePath = @"\\.\" + devicePath;
         }
 
+        var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
+
         if (forceDismount)
         {
+            // SR-17: Verify target volume still belongs to the expected virtual disk before force-dismounting!
+            if (safetyContext?.ExpectedDiskNumber is { } expectedDisk)
+            {
+                if (extent is null || extent.Value.DiskNumber != expectedDisk)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to force-dismount '{volumeGuidPath}': volume disk extent ({extent?.DiskNumber.ToString() ?? "unknown"}) does not match expected virtual disk {expectedDisk}.");
+                }
+            }
+
             var volInfo = GetVolumeInfo(volumeGuidPath, queryDevDrive: false);
             var mountPaths = volInfo?.MountPaths ?? GetVolumeMountPaths(
                 volumeGuidPath.EndsWith('\\') ? volumeGuidPath : volumeGuidPath + "\\");
             var ntDevice = volInfo is not null ? VolumeLockInspector.TryResolveNtDevicePath(volInfo) : null;
+
+            // Never drop active pagefile or nested VHDX probes at the low-level gate (SR-17)!
+            var pagefileProbe = safetyContext?.ActivePagefilePaths is not null
+                ? new CheckedProbeResult<string>(!safetyContext.ActivePagefilesProbeFailed, safetyContext.ActivePagefilePaths)
+                : VolumeLockInspector.QueryActivePagefilePathsChecked();
+            var nestedProbe = safetyContext?.NestedMountedVhdxPaths is not null
+                ? new CheckedProbeResult<string>(!safetyContext.NestedVhdxProbeFailed, safetyContext.NestedMountedVhdxPaths)
+                : VolumeLockInspector.FindNestedMountedVhdxPathsChecked(volInfo, provider: null);
+
             var (canForce, blockers, _) = VolumeLockInspector.EvaluateForceDismountSafety(
                 volumeGuidPath: volInfo?.VolumeGuidPath ?? volumeGuidPath,
                 mountPaths: mountPaths,
                 ntDevicePath: ntDevice,
                 systemRootPath: Environment.SystemDirectory,
                 currentProcessPath: Environment.ProcessPath ?? AppContext.BaseDirectory,
-                stagingDirectory: null,
-                activePagefilePaths: null,
-                nestedMountedVhdxPaths: null,
-                resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath);
+                stagingDirectory: safetyContext?.StagingDirectory,
+                activePagefilePaths: pagefileProbe.Items,
+                nestedMountedVhdxPaths: nestedProbe.Items,
+                resolvePathVolumeGuid: VolumeLockInspector.TryGetVolumeGuidForPath,
+                activePagefilesProbeFailed: !pagefileProbe.Succeeded,
+                nestedVhdxProbeFailed: !nestedProbe.Succeeded,
+                targetVolumeIdentityUnknown: string.IsNullOrWhiteSpace(volInfo?.VolumeGuidPath ?? volumeGuidPath) && string.IsNullOrWhiteSpace(ntDevice));
 
             if (!canForce)
             {
@@ -468,9 +523,8 @@ public sealed partial class VolumeService : IVolumeService
         {
             Win32ExceptionHelper.ThrowLastWin32Error(nameof(Kernel32Native.FlushFileBuffers), devicePath);
         }
+        var flushed = true;
 
-        // Attempt clean lock (retrying briefly for transient Defender/OS filter handles)
-        // so ReFS / Dev Drive commits its final checkpoint before DetachVirtualDisk tears down the disk.
         ReadOnlySpan<int> backoffMs = forceDismount
             ? [100, 200]
             : [200, 400, 600, 1000];
@@ -505,7 +559,7 @@ public sealed partial class VolumeService : IVolumeService
             if (volInfo is not null)
             {
                 var inspector = new VolumeLockInspector();
-                var occ = inspector.InspectVolumeOccupancy(volInfo);
+                var occ = inspector.InspectVolumeOccupancy(volInfo, safetyContext?.StagingDirectory, probeActiveVolumeLock: false);
                 var procSummary = occ.OccupyingProcesses.Count > 0
                     ? string.Join(", ", occ.OccupyingProcesses.Take(5).Select(p => $"{p.ProcessName} (PID {p.ProcessId})"))
                     : $"Win32 error {lastLockErr}";
@@ -536,21 +590,36 @@ public sealed partial class VolumeService : IVolumeService
             }
             Win32ExceptionHelper.ThrowLastWin32Error("FSCTL_DISMOUNT_VOLUME", devicePath);
         }
+        var dismounted = true;
 
         if (forceDismount)
         {
-            // Critical timing guard: take the volume offline BEFORE closing the volume handle so no
-            // process can immediately touch the drive letter and trigger an auto-remount prior to DetachVirtualDisk.
-            _ = Kernel32Native.DeviceIoControl(
-                handle,
-                Kernel32Native.IoctlVolumeOffline,
-                nint.Zero,
-                0,
-                nint.Zero,
-                0,
-                out _,
-                nint.Zero);
-            return;
+            // SR-14: STRICTLY verify IOCTL_VOLUME_OFFLINE return value! Never ignore failure or continue with a remount race!
+            if (!Kernel32Native.DeviceIoControl(
+                    handle,
+                    Kernel32Native.IoctlVolumeOffline,
+                    nint.Zero,
+                    0,
+                    nint.Zero,
+                    0,
+                    out _,
+                    nint.Zero))
+            {
+                var offlineErr = Marshal.GetLastWin32Error();
+                if (locked)
+                {
+                    _ = Kernel32Native.DeviceIoControl(handle, Kernel32Native.FsctlUnlockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero);
+                }
+                Win32ExceptionHelper.ThrowIfFailed((uint)offlineErr, "IOCTL_VOLUME_OFFLINE", devicePath);
+            }
+
+            return new VolumeDismountState(
+                VolumeGuidPath: volumeGuidPath,
+                Flushed: flushed,
+                Locked: locked,
+                Dismounted: dismounted,
+                Offlined: true,
+                DiskNumber: extent?.DiskNumber);
         }
 
         if (locked)
@@ -565,15 +634,74 @@ public sealed partial class VolumeService : IVolumeService
                 out _,
                 nint.Zero);
         }
+
+        return new VolumeDismountState(
+            VolumeGuidPath: volumeGuidPath,
+            Flushed: flushed,
+            Locked: locked,
+            Dismounted: dismounted,
+            Offlined: false,
+            DiskNumber: extent?.DiskNumber);
     }
 
-    public void EnsureDiskVolumesOnline(uint diskNumber)
+    public VolumeOnlineOutcome SetVolumeOnline(string volumeGuidPath)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(volumeGuidPath);
+        var devicePath = volumeGuidPath.TrimEnd('\\');
+        if (devicePath.Length == 2 && devicePath[1] == ':')
+        {
+            devicePath = @"\\.\" + devicePath;
+        }
+
+        using var handle = Kernel32Native.CreateFileW(
+            devicePath,
+            Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
+            Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
+            nint.Zero,
+            Kernel32Native.OpenExisting,
+            0,
+            nint.Zero);
+
+        if (handle.IsInvalid)
+        {
+            var openErr = Marshal.GetLastWin32Error();
+            return new VolumeOnlineOutcome(
+                volumeGuidPath,
+                OnlineSucceeded: false,
+                Win32ErrorCode: openErr,
+                Diagnostic: $"CreateFileW failed while bringing '{volumeGuidPath}' online (Win32 error {openErr}).");
+        }
+
+        if (!Kernel32Native.DeviceIoControl(
+                handle,
+                Kernel32Native.IoctlVolumeOnline,
+                nint.Zero,
+                0,
+                nint.Zero,
+                0,
+                out _,
+                nint.Zero))
+        {
+            var err = Marshal.GetLastWin32Error();
+            return new VolumeOnlineOutcome(
+                volumeGuidPath,
+                OnlineSucceeded: false,
+                Win32ErrorCode: err,
+                Diagnostic: $"IOCTL_VOLUME_ONLINE failed for '{volumeGuidPath}' (Win32 error {err}).");
+        }
+
+        return new VolumeOnlineOutcome(volumeGuidPath, OnlineSucceeded: true);
+    }
+
+    public IReadOnlyList<VolumeOnlineOutcome> EnsureDiskVolumesOnlineChecked(uint diskNumber)
+    {
+        var outcomes = new List<VolumeOnlineOutcome>();
         var volumeNameBuf = new char[260];
         var findHandle = Kernel32Native.FindFirstVolumeW(volumeNameBuf, (uint)volumeNameBuf.Length);
         if (findHandle == new nint(-1))
         {
-            return;
+            var err = Marshal.GetLastWin32Error();
+            throw new System.ComponentModel.Win32Exception(err, $"FindFirstVolumeW failed while bringing disk {diskNumber} volumes online.");
         }
 
         try
@@ -584,28 +712,7 @@ public sealed partial class VolumeService : IVolumeService
                 var extent = TryGetPrimaryDiskExtent(volumeGuidPath);
                 if (extent is { } ext && ext.DiskNumber == diskNumber)
                 {
-                    var devicePath = volumeGuidPath.TrimEnd('\\');
-                    using var handle = Kernel32Native.CreateFileW(
-                        devicePath,
-                        Kernel32Native.GenericRead | Kernel32Native.GenericWrite,
-                        Kernel32Native.FileShareRead | Kernel32Native.FileShareWrite,
-                        nint.Zero,
-                        Kernel32Native.OpenExisting,
-                        0,
-                        nint.Zero);
-
-                    if (!handle.IsInvalid)
-                    {
-                        _ = Kernel32Native.DeviceIoControl(
-                            handle,
-                            Kernel32Native.IoctlVolumeOnline,
-                            nint.Zero,
-                            0,
-                            nint.Zero,
-                            0,
-                            out _,
-                            nint.Zero);
-                    }
+                    outcomes.Add(SetVolumeOnline(volumeGuidPath));
                 }
             }
             while (Kernel32Native.FindNextVolumeW(findHandle, volumeNameBuf, (uint)volumeNameBuf.Length));
@@ -614,17 +721,29 @@ public sealed partial class VolumeService : IVolumeService
         {
             Kernel32Native.FindVolumeClose(findHandle);
         }
+
+        return outcomes;
+    }
+
+    public void EnsureDiskVolumesOnline(uint diskNumber)
+    {
+        var outcomes = EnsureDiskVolumesOnlineChecked(diskNumber);
+        var failed = outcomes.Where(o => !o.OnlineSucceeded).ToList();
+        if (failed.Count > 0)
+        {
+            var details = string.Join("; ", failed.Select(f => f.Diagnostic ?? f.VolumeGuidPath));
+            throw new InvalidOperationException($"Failed to bring {failed.Count} volume(s) online on disk {diskNumber}: {details}");
+        }
     }
 
     public PartitionSupportedSizeRange GetPartitionSupportedSize(uint diskNumber, uint partitionNumber, CancellationToken cancellationToken = default)
     {
-        var script = $$"""
-            $ErrorActionPreference = 'Stop'
-            $r = Get-PartitionSupportedSize -DiskNumber {{diskNumber}} -PartitionNumber {{partitionNumber}}
-            [PSCustomObject]@{ SizeMin = [uint64]$r.SizeMin; SizeMax = [uint64]$r.SizeMax } | ConvertTo-Json -Compress
-            """;
-
-        var result = RunPowerShell(script, cancellationToken);
+        var paramPayload = JsonSerializer.Serialize(new
+        {
+            diskNumber,
+            partitionNumber
+        });
+        var result = RunStaticPowerShell(StaticGetPartitionSupportedSizeScript, paramPayload, cancellationToken);
         using var doc = JsonDocument.Parse(result.StdOut.Trim());
         return new PartitionSupportedSizeRange(
             MinimumBytes: doc.RootElement.GetProperty("SizeMin").GetUInt64(),
@@ -633,20 +752,25 @@ public sealed partial class VolumeService : IVolumeService
 
     public void ResizePartition(uint diskNumber, uint partitionNumber, ulong newSizeBytes, CancellationToken cancellationToken = default)
     {
-        var script = $$"""
-            $ErrorActionPreference = 'Stop'
-            Resize-Partition -DiskNumber {{diskNumber}} -PartitionNumber {{partitionNumber}} -Size {{newSizeBytes}}
-            """;
-
-        RunPowerShell(script, cancellationToken);
+        var paramPayload = JsonSerializer.Serialize(new
+        {
+            diskNumber,
+            partitionNumber,
+            newSizeBytes
+        });
+        RunStaticPowerShell(StaticResizePartitionScript, paramPayload, cancellationToken);
     }
 
     public void TrustDevDrive(string volumePath, bool forceDismount = false, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(volumePath);
-        var target = volumePath.TrimEnd('\\');
-        var forceArg = forceDismount ? "/f " : string.Empty;
-        RunProcess("fsutil.exe", $"devdrv trust {forceArg}\"{target}\"", throwOnError: true, cancellationToken);
+        var target = ValidateVolumeTargetPath(volumePath, nameof(volumePath)).TrimEnd('\\');
+        var args = new List<string> { "devdrv", "trust" };
+        if (forceDismount)
+        {
+            args.Add("/f");
+        }
+        args.Add(target);
+        RunProcess(GetTrustedFsutilPath(), args, throwOnError: true, cancellationToken: cancellationToken);
     }
 
     public void AddMountPoint(string mountPointPath, string volumeGuidPath)
@@ -831,55 +955,155 @@ public sealed partial class VolumeService : IVolumeService
         return idx >= 0 ? new string(buffer, 0, idx) : new string(buffer);
     }
 
-    private static string EscapePowerShellSingleQuoted(string value) => value.Replace("'", "''");
+    internal static string GetTrustedPowerShellPath() =>
+        Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
 
-    private static ProcessRunResult RunPowerShell(string script, CancellationToken cancellationToken)
+    internal static string GetTrustedFsutilPath() =>
+        Path.Combine(Environment.SystemDirectory, "fsutil.exe");
+
+    /// <summary>
+    /// Validates a volume target path (drive letter, \\?\Volume{GUID}\, or rooted mount directory)
+    /// before passing it to fsutil or Storage PowerShell cmdlets (SR-23).
+    /// </summary>
+    internal static string ValidateVolumeTargetPath(string value, string paramName)
     {
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        return RunProcess(
-            "powershell.exe",
-            $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
-            throwOnError: true,
-            cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+        var trimmed = value.Trim();
+        foreach (var ch in trimmed)
+        {
+            if (char.IsControl(ch))
+            {
+                throw new ArgumentException($"Volume target path contains illegal control character: '{value}'.", paramName);
+            }
+        }
+
+        // 1. Drive letter root: e.g. "E:" or "E:\"
+        if (trimmed.Length is 2 or 3 && char.IsLetter(trimmed[0]) && trimmed[1] == ':' && (trimmed.Length == 2 || trimmed[2] == '\\'))
+        {
+            return trimmed;
+        }
+
+        // 2. Canonical Volume GUID path: \\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\
+        if (trimmed.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
+        {
+            var withoutTrail = trimmed.TrimEnd('\\');
+            if (withoutTrail.EndsWith('}') && Guid.TryParse(withoutTrail[10..], out _))
+            {
+                return trimmed;
+            }
+            throw new ArgumentException($"Malformed Volume GUID path: '{value}'.", paramName);
+        }
+
+        // 3. Rooted folder mount point (e.g. C:\mnt\devdrive)
+        if (Path.IsPathFullyQualified(trimmed) && !trimmed.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        throw new ArgumentException($"Unsupported volume target path format: '{value}'.", paramName);
     }
 
-    private static ProcessRunResult RunProcess(
+    internal static ProcessRunResult RunStaticPowerShell(
+        string staticScript,
+        string jsonParamPayload,
+        CancellationToken cancellationToken)
+    {
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(staticScript));
+        var env = new Dictionary<string, string>
+        {
+            ["SHRINKDEVDRIVE_PS_PARAMS"] = jsonParamPayload
+        };
+        return RunProcess(
+            GetTrustedPowerShellPath(),
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            throwOnError: true,
+            environmentOverrides: env,
+            cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs a trusted system executable via ArgumentList (zero shell interpolation) and GUARANTEES
+    /// terminating the entire child process tree (and waiting for exit!) if cancellation fires (SR-18 &amp; SR-23).
+    /// </summary>
+    internal static ProcessRunResult RunProcess(
         string fileName,
-        string arguments,
+        IReadOnlyList<string> arguments,
         bool throwOnError,
+        IReadOnlyDictionary<string, string>? environmentOverrides = null,
         CancellationToken cancellationToken = default)
     {
-        using var process = new Process
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var psi = new ProcessStartInfo
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            }
+            FileName = fileName,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
+        foreach (var arg in arguments)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+        if (environmentOverrides is not null)
+        {
+            foreach (var (k, v) in environmentOverrides)
+            {
+                psi.Environment[k] = v;
+            }
+        }
 
+        using var process = new Process { StartInfo = psi };
         process.Start();
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
 
-        var stdOut = stdOutTask.GetAwaiter().GetResult();
-        var stdErr = stdErrTask.GetAwaiter().GetResult();
+        var stdOutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stdErrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+        try
+        {
+            process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // SR-18: NEVER abandon a running Format-Volume / Resize-Partition / Optimize-Volume child!
+            // Kill the entire child process tree and wait until the OS confirms exit before returning!
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Process may have exited concurrently.
+            }
+
+            try
+            {
+                process.WaitForExit(5000);
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+
+        var stdOut = stdOutTask.Wait(3000) ? stdOutTask.Result : string.Empty;
+        var stdErr = stdErrTask.Wait(3000) ? stdErrTask.Result : string.Empty;
 
         if (throwOnError && process.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                $"{fileName} exited with code {process.ExitCode}. StdErr: {stdErr.Trim()} StdOut: {stdOut.Trim()}");
+                $"{Path.GetFileName(fileName)} exited with code {process.ExitCode}. StdErr: {stdErr.Trim()} StdOut: {stdOut.Trim()}");
         }
 
         return new ProcessRunResult(process.ExitCode, stdOut, stdErr);
     }
 
-    private readonly record struct ProcessRunResult(int ExitCode, string StdOut, string StdErr);
+    internal readonly record struct ProcessRunResult(int ExitCode, string StdOut, string StdErr);
 }

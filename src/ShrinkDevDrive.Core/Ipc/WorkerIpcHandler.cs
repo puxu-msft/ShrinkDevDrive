@@ -76,35 +76,61 @@ public sealed class WorkerIpcHandler
             or IpcCommand.PlanShrink
             or IpcCommand.PlanCompact;
 
+        var isMutatingCommand = request.Command is IpcCommand.Detach
+            or IpcCommand.TerminateProcess
+            or IpcCommand.Compact
+            or IpcCommand.Shrink
+            or IpcCommand.Resume
+            or IpcCommand.RecoverApply;
+
         PrivilegeHardeningReport hardeningReport;
+        IDisposable? tempDebugScope = null;
         if (isReadOnlyHandleScanCommand)
         {
             if (PrivilegeManager.IsAdministrator())
             {
-                _ = PrivilegeManager.TryEnablePrivilege(AdvApi32Native.SeDebugPrivilege);
+                tempDebugScope = PrivilegeManager.AcquireTemporaryPrivilegeScope(AdvApi32Native.SeDebugPrivilege, out _);
             }
+            var curQuery = PrivilegeManager.GetTokenPrivilegesChecked();
             hardeningReport = new PrivilegeHardeningReport(
                 IsAdministrator: PrivilegeManager.IsAdministrator(),
-                RetainedPrivileges: PrivilegeManager.GetTokenPrivileges().Select(p => p.Name).ToList(),
+                RetainedPrivileges: curQuery.Privileges.Select(p => p.Name).ToList(),
                 RemovedPrivileges: Array.Empty<string>(),
-                FailedToRemovePrivileges: Array.Empty<string>());
+                FailedToRemovePrivileges: Array.Empty<string>(),
+                QuerySucceeded: curQuery.Succeeded,
+                EnforcementVerified: true);
         }
         else
         {
             hardeningReport = PrivilegeManager.HardenProcessPrivileges();
+            // SR-27: Hard-refuse mutating commands if privilege hardening failed or left any non-whitelist privilege!
+            if (isMutatingCommand && !hardeningReport.IsFullyHardened)
+            {
+                await SendErrorAsync(
+                    pipe,
+                    writeLock,
+                    request.RequestId,
+                    1,
+                    "PRIVILEGE_HARDENING_FAILED",
+                    $"Refusing to execute mutating command '{request.Command}': {hardeningReport.FailureReason ?? "token privilege hardening verification failed."}",
+                    hardeningReport,
+                    terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
+                return 1;
+            }
+
             await EmitLogAsync(
                 pipe,
                 writeLock,
                 requestId: request.RequestId,
                 level: "info",
-                $"Worker hardened token (IsAdmin={hardeningReport.IsAdministrator}, Retained={hardeningReport.RetainedPrivileges.Count}, Removed={hardeningReport.RemovedPrivileges.Count}).",
+                $"Worker hardened token (IsAdmin={hardeningReport.IsAdministrator}, Retained={hardeningReport.RetainedPrivileges.Count}, Removed={hardeningReport.RemovedPrivileges.Count}, Verified={hardeningReport.IsFullyHardened}).",
                 outerCancellation).ConfigureAwait(false);
         }
 
         using var commandCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellation);
         using var pauseCts = new CancellationTokenSource();
 
-        // 5. Concurrently listen for a pause or cancel frame while executing the command.
+        // 5. Concurrently listen for a pause or cancel frame bound to THIS EXACT RequestId (SR-26)!
         var cancelListener = Task.Run(async () =>
         {
             try
@@ -116,6 +142,11 @@ public sealed class WorkerIpcHandler
                     {
                         commandCts.Cancel();
                         break;
+                    }
+                    if (!string.Equals(next.RequestId, request.RequestId, StringComparison.Ordinal))
+                    {
+                        // Ignore control frames targeting a different RequestId (SR-26).
+                        continue;
                     }
                     if (next.Command == IpcCommand.Pause)
                     {
@@ -147,6 +178,8 @@ public sealed class WorkerIpcHandler
 
             if (isReadOnlyHandleScanCommand)
             {
+                tempDebugScope?.Dispose();
+                tempDebugScope = null;
                 hardeningReport = PrivilegeManager.HardenProcessPrivileges();
             }
 
@@ -157,7 +190,8 @@ public sealed class WorkerIpcHandler
                     RequestId: request.RequestId,
                     ExitCode: 0,
                     Result: resultPayload,
-                    PrivilegeHardening: hardeningReport),
+                    PrivilegeHardening: hardeningReport,
+                    TerminalState: WorkerTerminalState.Committed),
                 writeLock,
                 CancellationToken.None).ConfigureAwait(false);
 
@@ -182,46 +216,56 @@ public sealed class WorkerIpcHandler
                 ShrinkPausedException.DefaultErrorCode,
                 ex.Message,
                 hardeningReport,
-                result: IpcFrameCodec.SerializePayloadToElement(summary)).ConfigureAwait(false);
+                result: IpcFrameCodec.SerializePayloadToElement(summary),
+                terminalState: WorkerTerminalState.Paused).ConfigureAwait(false);
             return 6;
         }
         catch (ResumeFingerprintMismatchException ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport).ConfigureAwait(false);
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
             return 2;
         }
         catch (ResumeRequiresRollbackException ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport).ConfigureAwait(false);
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, ex.ErrorCode, ex.Message, hardeningReport, terminalState: WorkerTerminalState.RecoveryRequired).ConfigureAwait(false);
             return 2;
         }
         catch (ElevationRequiredException ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 3, "ELEVATION_REQUIRED", ex.Message, hardeningReport).ConfigureAwait(false);
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 3, "ELEVATION_REQUIRED", ex.Message, hardeningReport, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
             return 3;
         }
         catch (VolumeInUseException ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 4, "VOLUME_IN_USE", ex.Message, hardeningReport, ex.OccupyingProcesses).ConfigureAwait(false);
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 4, "VOLUME_IN_USE", ex.Message, hardeningReport, ex.OccupyingProcesses, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
             return 4;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 5, "CANCELLED", "Operation cancelled.", hardeningReport).ConfigureAwait(false);
+            var cancelState = ex.Message.Contains("rolled back", StringComparison.OrdinalIgnoreCase)
+                || !isMutatingCommand
+                ? WorkerTerminalState.RolledBack
+                : WorkerTerminalState.RecoveryRequired;
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 5, "CANCELLED", ex.Message, hardeningReport, terminalState: cancelState).ConfigureAwait(false);
             return 5;
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or FileNotFoundException)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, "INVALID_INPUT", ex.Message, hardeningReport).ConfigureAwait(false);
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 2, "INVALID_INPUT", ex.Message, hardeningReport, terminalState: WorkerTerminalState.Rejected).ConfigureAwait(false);
             return 2;
         }
         catch (Exception ex)
         {
-            await SendErrorAsync(pipe, writeLock, request.RequestId, 1, "EXECUTION_FAILED", ex.Message, hardeningReport).ConfigureAwait(false);
+            var errState = ex.Message.Contains("rolled back", StringComparison.OrdinalIgnoreCase)
+                ? WorkerTerminalState.RolledBack
+                : WorkerTerminalState.RecoveryRequired;
+            await SendErrorAsync(pipe, writeLock, request.RequestId, 1, "EXECUTION_FAILED", ex.Message, hardeningReport, terminalState: errState).ConfigureAwait(false);
             return 1;
         }
         finally
         {
+            // SR-27: Always restore/disable temporary SeDebugPrivilege in finally even on exception!
+            tempDebugScope?.Dispose();
             commandCts.Cancel();
             try { await Task.WhenAny(cancelListener, Task.Delay(100)).ConfigureAwait(false); } catch { /* ignore */ }
         }
@@ -290,7 +334,7 @@ public sealed class WorkerIpcHandler
             case IpcCommand.InspectLocks:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcInspectLocksPayload>(request.Payload);
-                var report = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory), ct).ConfigureAwait(false);
+                var report = await Task.Run(() => _orchestrator.InspectLocks(p.VhdxOrVolumePath, p.StagingDirectory, p.ProbeActiveVolumeLock), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(report);
             }
 
@@ -301,7 +345,8 @@ public sealed class WorkerIpcHandler
                     VhdxPath: p.VhdxPath,
                     ForceDismount: p.ForceDismount,
                     TerminateUserProcesses: p.TerminateUserProcesses,
-                    ProcessIdsToTerminate: p.ProcessIdsToTerminate);
+                    ProcessTargetsToTerminate: p.ProcessTargetsToTerminate,
+                    StagingDirectory: p.StagingDirectory);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Detaching", 20, 0, 1, 0, 0, 0, 0, p.VhdxPath,
                     p.ForceDismount ? "Force-flushing, invalidating open handles, and detaching VHDX..." : "Gently flushing and detaching VHDX..."), ct).ConfigureAwait(false);
@@ -314,14 +359,15 @@ public sealed class WorkerIpcHandler
             case IpcCommand.TerminateProcess:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcTerminateProcessPayload>(request.Payload);
-                var outcome = await Task.Run(() => ProcessSafetyGuard.TryTerminateUserProcess(p.ProcessId), ct).ConfigureAwait(false);
+                var target = new TerminateProcessTarget(p.ProcessId, p.CreationTimeFileTime, p.ExpectedProcessName);
+                var outcome = await Task.Run(() => _orchestrator.TerminateOccupyingProcess(p.TargetVhdxOrVolumePath, target, p.StagingDirectory, ct), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(outcome);
             }
 
             case IpcCommand.PlanCompact:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload);
-                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount);
+                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock);
                 var plan = await Task.Run(() => _orchestrator.PlanCompact(opts, ct), ct).ConfigureAwait(false);
                 return IpcFrameCodec.SerializePayloadToElement(plan);
             }
@@ -337,7 +383,7 @@ public sealed class WorkerIpcHandler
             case IpcCommand.Compact:
             {
                 var p = IpcFrameCodec.DeserializePayload<IpcCompactPayload>(request.Payload);
-                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount);
+                var opts = new CompactWorkflowOptions(p.VhdxPath, p.ReTrimBeforeCompact, p.ZeroScan, p.ForceDismount, p.ProbeActiveVolumeLock);
                 await EmitProgressAsync(pipe, writeLock, request.RequestId, new IpcProgressPayload(
                     "Compacting", 10, 0, 1, 0, 0, 0, 0, p.VhdxPath, "Running ReTrim and CompactVirtualDisk..."), ct).ConfigureAwait(false);
                 var res = await Task.Run(() => _orchestrator.Compact(opts, ct), ct).ConfigureAwait(false);
@@ -383,6 +429,13 @@ public sealed class WorkerIpcHandler
                 var p = IpcFrameCodec.DeserializePayload<IpcRecoverApplyPayload>(request.Payload);
                 var action = await Task.Run(() =>
                 {
+                    // SR-21: When an approved manifest is supplied, execute STRICTLY the user-approved items
+                    // without ever re-widening scope to newly appeared or sibling artifacts!
+                    if (p.ApprovedManifest is not null)
+                    {
+                        return _recoveryService.ApplyApprovedManifest(p.ApprovedManifest, deleteSwapJournalAfterRollback: p.DeleteJournal, ct);
+                    }
+
                     var scan = _recoveryService.Scan(p.Path, p.Recursive);
                     var rolled = new List<string>();
                     var rolledUndo = new List<string>();
@@ -392,14 +445,14 @@ public sealed class WorkerIpcHandler
 
                     if (p.Rollback)
                     {
-                        foreach (var j in scan.Journals.Where(j => j.NeedsRollback))
+                        foreach (var j in scan.Journals.Where(j => j.NeedsRollback && !j.IsCorrupted && !j.NeedsManualReview))
                         {
                             ct.ThrowIfCancellationRequested();
                             _recoveryService.RollbackJournal(j.JournalPath, deleteJournalAfterRollback: p.DeleteJournal);
                             rolled.Add(j.JournalPath);
                         }
 
-                        foreach (var u in scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback))
+                        foreach (var u in scan.UndoJournalsOrEmpty.Where(u => u.NeedsRollback && !u.NeedsManualReview))
                         {
                             ct.ThrowIfCancellationRequested();
                             var entries = _recoveryService.RollbackUndoJournal(u.JournalPath, deleteJournalAfterRollback: true);
@@ -413,12 +466,14 @@ public sealed class WorkerIpcHandler
                     {
                         var refreshed = p.Rollback ? _recoveryService.Scan(p.Path, p.Recursive) : scan;
                         var protectedPaths = refreshed.Journals
-                            .Where(j => j.NeedsRollback)
-                            .SelectMany(j => new[] { Path.GetFullPath(j.Journal.NewPath), Path.GetFullPath(j.Journal.BackupPath) })
+                            .Where(j => j.NeedsRollback || j.NeedsManualReview || j.IsCorrupted)
+                            .SelectMany(j => new[] { j.Journal.NewPath, j.Journal.BackupPath })
+                            .Where(s => !string.IsNullOrWhiteSpace(s))
+                            .Select(Path.GetFullPath)
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
                         var protectedUndoPaths = refreshed.ResumeCheckpointsOrEmpty
-                            .Where(cp => (cp.CanResume || cp.CanRollback) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
+                            .Where(cp => (cp.CanResume || cp.CanRollback || cp.NeedsManualReview) && !string.IsNullOrWhiteSpace(cp.UndoJournalPath))
                             .Select(cp => Path.GetFullPath(cp.UndoJournalPath!))
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -521,7 +576,8 @@ public sealed class WorkerIpcHandler
         ReclaimFreeLowRegionVhdxBlocks: p.ReclaimFreeLowRegionVhdxBlocks,
         PreserveCheckpointOnCancel: p.PreserveCheckpointOnCancel,
         PauseToken: pauseToken,
-        ForceDismount: p.ForceDismount);
+        ForceDismount: p.ForceDismount,
+        ProbeActiveVolumeLock: p.ProbeActiveVolumeLock);
 
     private static Task EmitProgressAsync(
         Stream pipe,
@@ -560,7 +616,8 @@ public sealed class WorkerIpcHandler
         string message,
         PrivilegeHardeningReport hardening,
         IReadOnlyList<OccupyingProcessInfo>? occupyingProcesses = null,
-        JsonElement? result = null) =>
+        JsonElement? result = null,
+        WorkerTerminalState terminalState = WorkerTerminalState.RecoveryRequired) =>
         IpcFrameCodec.WriteFrameAsync(
             pipe,
             new IpcEventFrame(
@@ -571,7 +628,8 @@ public sealed class WorkerIpcHandler
                 ErrorMessage: message,
                 OccupyingProcesses: occupyingProcesses,
                 Result: result,
-                PrivilegeHardening: hardening),
+                PrivilegeHardening: hardening,
+                TerminalState: terminalState),
             writeLock,
             CancellationToken.None);
 

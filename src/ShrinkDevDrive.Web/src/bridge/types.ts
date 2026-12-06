@@ -38,6 +38,8 @@ export interface OccupyingProcessInfo {
   totalMatchedHandles?: number;
   handleKinds?: VolumeHandleKind[] | null;
   serviceNames?: string[] | null;
+  creationTimeFileTime?: number | null;
+  ownerSid?: string | null;
 }
 
 export interface VolumeOccupancyReport {
@@ -54,6 +56,8 @@ export interface VolumeOccupancyReport {
   requiresElevationForFullHandleScan?: boolean;
   canForceDismount?: boolean;
   forceDismountSafetyBlockers?: string[] | null;
+  isScanIncomplete?: boolean;
+  scanIncompleteReason?: string | null;
   isInUse: boolean;
 }
 
@@ -73,6 +77,26 @@ export interface VhdxLockInspectionReport {
   anyVolumeInUse: boolean;
   canForceDismount: boolean;
   forceDismountSafetyBlockers: string[];
+  anyScanIncomplete?: boolean;
+  scanIncompleteReasons?: string[] | null;
+}
+
+export interface ExecutionConfirmationSnapshot {
+  snapshotId: string;
+  action: string;
+  targetPath: string;
+  targetFileIdentity: string;
+  parametersFingerprint: string;
+  forceDismount: boolean;
+  createdUtc: string;
+}
+
+export interface RecoveryApprovalManifest {
+  approvedSwapJournalPaths?: string[];
+  approvedUndoJournalPaths?: string[];
+  approvedStagingFilePaths?: string[];
+  approvedStaleUndoJournalPaths?: string[];
+  approvedResumeCheckpointPaths?: string[];
 }
 
 export interface TerminatedProcessOutcome {
@@ -267,6 +291,7 @@ export interface CompactPlan {
   forceDismountEnabled?: boolean;
   lockReport?: VhdxLockInspectionReport | null;
   canProceed: boolean;
+  confirmationSnapshot?: ExecutionConfirmationSnapshot | null;
 }
 
 export interface InPlaceShrinkPlanSummary {
@@ -327,6 +352,7 @@ export interface PlanShrinkEnvelope {
     isDecimalUnit: boolean;
   };
   plan: ShrinkPlan;
+  confirmationSnapshot?: ExecutionConfirmationSnapshot | null;
 }
 
 export interface CompactWorkflowResult {
@@ -404,7 +430,8 @@ export interface ShrinkWorkflowResult {
 export type ShrinkResumePhase =
   | 'stage1RelocatingContainers'
   | 'stage1CommittingMetadata'
-  | 'stage2CompactingHost';
+  | 'stage2CompactingHost'
+  | 'stage2TruncatingTail';
 
 export interface DiscoveredResumeCheckpoint {
   checkpointPath: string;
@@ -432,6 +459,8 @@ export interface DiscoveredResumeCheckpoint {
   updatedUtc: string;
   diagnosticMessage: string;
   recommendedAction: string;
+  needsManualReview?: boolean;
+  isolatedWorkingVhdxPath?: string | null;
 }
 
 export interface PausedSummaryPayload {
@@ -457,6 +486,8 @@ export interface DiscoveredUndoJournal {
   targetIsAttached: boolean;
   needsRollback: boolean;
   recommendedAction: string;
+  needsManualReview?: boolean;
+  integrityStatus?: string;
 }
 
 export interface DiscoveredJournal {
@@ -473,6 +504,9 @@ export interface DiscoveredJournal {
   backupExists: boolean;
   needsRollback: boolean;
   recommendedAction: string;
+  isCorrupted?: boolean;
+  needsManualReview?: boolean;
+  corruptionReason?: string | null;
 }
 
 export interface OrphanStagingFile {
